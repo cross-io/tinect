@@ -196,7 +196,7 @@ impl FakeTcpSession {
         Self::accept_packet_with_reset_key(syn, initial_sequence, reset_key)
     }
 
-    /// Like [`accept`], but consumes an already-decoded SYN packet.
+    /// Like [`Self::accept`], but consumes an already-decoded SYN packet.
     pub fn accept_packet(
         syn: Packet,
         initial_sequence: u32,
@@ -204,7 +204,7 @@ impl FakeTcpSession {
         Self::accept_packet_with_reset_key(syn, initial_sequence, RESET_KEY)
     }
 
-    /// Like [`accept_with_reset_key`], but consumes an already-decoded SYN.
+    /// Like [`Self::accept_with_reset_key`], but consumes an already-decoded SYN.
     pub fn accept_packet_with_reset_key(
         syn: Packet,
         initial_sequence: u32,
@@ -269,7 +269,7 @@ impl FakeTcpSession {
         self.handle_packet(decode(ip_packet)?)
     }
 
-    /// Like [`handle_inbound`], but consumes an already-decoded packet (avoids a
+    /// Like [`Self::handle_inbound`], but consumes an already-decoded packet (avoids a
     /// second `decode` on the quicp receive hot path).
     pub fn handle_packet(&mut self, packet: Packet) -> Result<SessionEvent, Error> {
         if packet.source != self.remote || packet.destination != self.local {

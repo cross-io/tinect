@@ -90,18 +90,43 @@ async fn up_loaded(
         }
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    // Contexts keep the `nft_healthy_set` keyword: startup tests assert the
-    // Display contains it, so the inner error text is preserved inline.
-    let mut healthy_set_manager = platform::HealthyRouteSetManager::open(
-        c.nft_healthy_set_targets()
-            .map_err(|error| anyhow::anyhow!("resolving nft_healthy_set targets: {error}"))?,
-    )
-    .map_err(|error| anyhow::anyhow!("opening nft_healthy_set manager: {error}"))?;
+    let mut network_resources = NetworkResources::default();
     let socket = c.status_socket();
     let observability = runtime.observability.clone();
     let source_policy = dataplane::SourceAddressPolicy::from_config(&c, observability.clone());
     let state = runtime.state.clone();
+    let status_listener = status::bind_status_socket(&socket).context("binding status socket")?;
+    let status_state = state.clone();
+    let status_cancellation = supervisor.token();
+    supervisor
+        .spawn(async move {
+            if let Err(error) = status::serve_bound_until_cancelled(
+                status_listener,
+                status_state,
+                status_cancellation,
+            )
+            .await
+            {
+                tracing::warn!(error = %error, "status socket stopped");
+            }
+        })
+        .await;
+    #[cfg(target_os = "linux")]
+    // Contexts keep the `nft_healthy_set` keyword: startup tests assert the
+    // Display contains it, so the inner error text is preserved inline.
+    let mut healthy_set_manager = match c
+        .nft_healthy_set_targets()
+        .map_err(|error| anyhow::anyhow!("resolving nft_healthy_set targets: {error}"))
+        .and_then(|targets| {
+            platform::HealthyRouteSetManager::open(targets)
+                .map_err(|error| anyhow::anyhow!("opening nft_healthy_set manager: {error}"))
+        }) {
+        Ok(manager) => manager,
+        Err(error) => {
+            network_resources.rollback(&supervisor, &c).await;
+            return Err(error);
+        }
+    };
     if let Some(bind) = c.runtime.metrics_listen {
         let metrics_state = state.clone();
         let metrics_cancellation = supervisor.token();
@@ -123,8 +148,13 @@ async fn up_loaded(
     // must never re-read the key file at runtime: if the file disappears or
     // is corrupted mid-flight, a worker would fail (or panic) and leave the
     // destination or LSA advertisement permanently unrecoverable.
-    let daemon_key = Arc::new(c.load_identity().context("loading node identity key")?);
-    let mut network_resources = NetworkResources::default();
+    let daemon_key = match c.load_identity().context("loading node identity key") {
+        Ok(key) => Arc::new(key),
+        Err(error) => {
+            network_resources.rollback(&supervisor, &c).await;
+            return Err(error);
+        }
+    };
     let circuit_router = match start_links(&c, &runtime, supervisor.clone(), &daemon_key).await {
         Ok((router, _listen_addr)) => router,
         Err(error) => {
@@ -204,6 +234,7 @@ async fn up_loaded(
             || (!c.connect_to.is_empty() && c.peers.values().any(|peer| !peer.paths.is_empty()))
             || c.peers.values().all(|peer| peer.paths.is_empty()));
     let managed_route_ownership = network_resources.managed_overlay_routes();
+    let overlay_route_ownership = network_resources.overlay_routes();
     if owns_tun {
         // TUN lifetime belongs to the node, not to the first authenticated
         // peer.  A peer-to-peer node always listens; it may be started before
@@ -219,6 +250,7 @@ async fn up_loaded(
                 return Err(anyhow::anyhow!("creating TUN device: {error}"));
             }
         };
+        network_resources.tun_device = Some(device.clone());
         let tun_name = match device.name() {
             Ok(name) => name,
             Err(error) => {
@@ -245,12 +277,16 @@ async fn up_loaded(
         if has_routes && c.managed_routes {
             let underlay = collect_underlay_endpoints(&c, &dns).await;
             let prefixes = managed_overlay_prefixes(&c);
-            match platform::install_overlay_routes(&c.tun.name, &prefixes, &underlay).await {
-                Ok(ownership) => network_resources.underlay_routes = Some(ownership),
-                Err(error) => {
-                    network_resources.rollback(&supervisor, &c).await;
-                    return Err(anyhow::anyhow!("installing overlay routes: {error}"));
-                }
+            let (installed_routes, result) = network_resources
+                .route_operations()
+                .install(&c.tun.name, &prefixes, &underlay)
+                .wait()
+                .await;
+            network_resources.underlay_routes = Some(installed_routes.underlay);
+            *overlay_route_ownership.write().await = installed_routes.overlay;
+            if let Err(error) = result {
+                network_resources.rollback(&supervisor, &c).await;
+                return Err(anyhow::anyhow!("installing overlay routes: {error}"));
             }
             active_managed_overlay_routes = prefixes.into_iter().collect();
             *managed_route_ownership.write().await = active_managed_overlay_routes.clone();
@@ -272,21 +308,21 @@ async fn up_loaded(
             None => None,
         };
         let local_identity = daemon_key.clone();
-        let egress = if has_egress_acl {
-            let names = c
-                .peers
-                .iter()
-                .map(|(name, peer)| (peer.public_key.clone(), name.clone()))
-                .collect();
-            Some(dataplane::EgressPolicy {
+        let egress = {
+            let mut names = std::collections::HashMap::new();
+            for (name, peer) in &c.peers {
+                names.insert(peer.public_key.clone(), name.clone());
+                if let Ok(key) = tinect::identity::decode_public(&peer.public_key) {
+                    names.insert(tinect::identity::node_id(&key), name.clone());
+                }
+            }
+            dataplane::EgressPolicy {
                 names: Arc::new(names),
                 allowed_routes: Arc::new(c.allowed_routes.clone()),
                 allowed_local_ports: Arc::new(c.allowed_local_ports.clone()),
                 local_addresses: Arc::new(c.tun.addresses.clone()),
                 metrics: observability.clone(),
-            })
-        } else {
-            None
+            }
         };
         if has_routes || has_egress_acl || c.direct.is_some() {
             let route_snapshot =
@@ -312,7 +348,7 @@ async fn up_loaded(
                     .collect::<Vec<_>>(),
                 local_identity.clone(),
                 dataplane::RouterEgress {
-                    remote: egress,
+                    remote: egress.clone(),
                     source_policy: source_policy.clone(),
                     direct: direct_egress.clone(),
                     clamp_mss: c.tun.clamp_mss,
@@ -392,7 +428,9 @@ async fn up_loaded(
             let refresh_fake_ip = fake_ip.clone();
             let managed_route_tun = c.tun.name.clone();
             let managed_routes_enabled = c.managed_routes && has_routes;
+            let managed_route_operations = network_resources.route_operations();
             let managed_route_ownership = managed_route_ownership.clone();
+            let mut active_overlay_ownership = overlay_route_ownership.read().await.clone();
             let initial_tun_mtu = initial_tun_mtu(&c);
             // Start at the conservative initial capacity, then allow the
             // route refresher to raise the interface as soon as every hop
@@ -430,18 +468,22 @@ async fn up_loaded(
                             let desired_managed_routes = managed_overlay_prefixes(config)
                                 .into_iter()
                                 .collect::<HashSet<_>>();
-                            if desired_managed_routes != active_managed_overlay_routes {
-                                if let Err(error) = sync_managed_overlay_routes(
+                            if desired_managed_routes != active_managed_overlay_routes
+                                || active_overlay_ownership.has_uncommitted(&active_managed_overlay_routes) {
+                                let sync_result = sync_managed_overlay_routes(
                                     &managed_route_tun,
+                                    &managed_route_operations,
                                     &mut active_managed_overlay_routes,
+                                    &mut active_overlay_ownership,
                                     desired_managed_routes,
                                 )
-                                .await
-                                {
+                                .await;
+                                *managed_route_ownership.write().await =
+                                    active_managed_overlay_routes.clone();
+                                *overlay_route_ownership.write().await =
+                                    active_overlay_ownership.clone();
+                                if let Err(error) = &sync_result {
                                     tracing::warn!(error = %error, "failed to synchronize managed overlay routes");
-                                } else {
-                                    *managed_route_ownership.write().await =
-                                        active_managed_overlay_routes.clone();
                                 }
                             }
                         }
@@ -523,7 +565,13 @@ async fn up_loaded(
             )
             .await
         {
-            dataplane::spawn_tun_link(device, link, source_policy.clone(), supervisor.clone());
+            dataplane::spawn_tun_link(
+                device,
+                link,
+                egress,
+                source_policy.clone(),
+                supervisor.clone(),
+            );
         } else if accepts_transit {
             tracing::info!(
                 tun = %c.tun.name,
@@ -580,22 +628,8 @@ async fn up_loaded(
         tracing::info!(tun = %c.tun.name, "TUN attached; waiting peers and routes reconcile dynamically");
     }
     tracing::info!(node = %c.id, status_socket = %socket, listen = %c.listen, "daemon started");
-    let status_state = state.clone();
-    let status_socket = socket.clone();
-    let status_cancellation = supervisor.token();
-    supervisor
-        .spawn(async move {
-            if let Err(error) =
-                status::serve_until_cancelled(&status_socket, status_state, status_cancellation)
-                    .await
-            {
-                tracing::warn!(error = %error, "status socket stopped");
-            }
-        })
-        .await;
     shutdown.await;
-    let _ = std::fs::remove_file(&socket);
-    let daemon_result: Result<()> = Ok(());
+    // Shutdown must retain cleanup ownership until recovery completes.
     {
         let mut daemon = state.write().await;
         daemon.status.shutting_down = true;
@@ -628,8 +662,10 @@ async fn up_loaded(
     {
         tracing::warn!(error = %error, "pre_down hook failed");
     }
-    network_resources.cleanup().await;
-    daemon_result?;
+    network_resources.cleanup_until_complete().await;
+    if let Some(error) = network_resources.last_cleanup_error() {
+        state.write().await.status.last_shutdown_error = Some(error.to_owned());
+    }
     Ok(())
 }
 
@@ -803,18 +839,29 @@ mod tests {
 
     #[tokio::test]
     async fn startup_reports_identity_and_listener_errors_before_network_setup() {
+        let directory = tempfile::tempdir().unwrap();
         let mut invalid_identity = crate::daemon::test_support::minimal_config();
         invalid_identity.identity_key = Some("not-a-private-key".into());
         invalid_identity.identity_key_path = None;
         invalid_identity.tun.enabled = false;
-        assert!(up_loaded(invalid_identity, false, async {}).await.is_err());
+        invalid_identity.runtime.status_socket =
+            Some(directory.path().join("identity.sock").display().to_string());
+        let identity_error = up_loaded(invalid_identity, false, async {})
+            .await
+            .unwrap_err();
+        assert!(identity_error.to_string().contains("identity"));
 
         let mut invalid_listener = crate::daemon::test_support::minimal_config();
         invalid_listener.identity_key = Some(identity::encode_secret(&identity::generate()));
         invalid_listener.identity_key_path = None;
         invalid_listener.listen = "not-a-carrier://127.0.0.1:1".into();
         invalid_listener.tun.enabled = false;
-        assert!(up_loaded(invalid_listener, false, async {}).await.is_err());
+        invalid_listener.runtime.status_socket =
+            Some(directory.path().join("listener.sock").display().to_string());
+        let listener_error = up_loaded(invalid_listener, false, async {})
+            .await
+            .unwrap_err();
+        assert!(listener_error.to_string().contains("not-a-carrier"));
     }
 
     #[tokio::test]
@@ -837,13 +884,25 @@ mod tests {
 
     #[tokio::test]
     async fn tun_startup_rejects_missing_address_before_device_creation() {
+        let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
         let mut config = crate::daemon::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.listen = "quic://127.0.0.1:0".into();
         config.tun.addresses.clear();
-        assert!(up_loaded(config, false, async {}).await.is_err());
+        config.runtime.status_socket =
+            Some(directory.path().join("tun.sock").display().to_string());
+        let error = up_loaded(config, false, async {}).await.unwrap_err();
+        let message = error.to_string();
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(message.contains("TUN requires an address"), "{message}");
+        } else {
+            assert!(
+                message.contains("network changes require root privileges"),
+                "{message}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -992,11 +1051,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_socket_refusal_is_logged_without_failing_startup() {
+    async fn status_socket_refusal_fails_startup_and_preserves_the_original_file() {
         let directory = tempfile::tempdir().unwrap();
         let socket_path = directory.path().join("daemon.sock");
-        // A pre-existing regular file makes the status server refuse the
-        // path; the worker logs the error and the daemon keeps running.
+        // A pre-existing regular file makes startup fail before Link or host
+        // network setup. Cleanup must not delete the file it refused to own.
         std::fs::write(&socket_path, "not a socket").unwrap();
         let mut config = identity_config(&socket_path);
         config.tun.enabled = false;
@@ -1010,13 +1069,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
 
-        up_loaded(
-            config,
-            false,
-            tokio::time::sleep(std::time::Duration::from_millis(50)),
-        )
-        .await
-        .unwrap();
+        let error = up_loaded(config, false, async {}).await.unwrap_err();
+        assert!(error.to_string().contains("binding status socket"));
+        assert_eq!(
+            std::fs::read_to_string(&socket_path).unwrap(),
+            "not a socket"
+        );
     }
 
     #[cfg(target_os = "linux")]

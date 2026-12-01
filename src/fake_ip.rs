@@ -1021,6 +1021,10 @@ impl UdpSocketPool {
     async fn acquire(&self, server: SocketAddr) -> Result<UdpSocketLease> {
         loop {
             let notified = self.available.notified();
+            tokio::pin!(notified);
+            // Register before inspecting capacity. A release can otherwise
+            // notify before the first poll, and multiple releases can merge.
+            notified.as_mut().enable();
             let can_create = {
                 let slots = self.slots.lock().await;
                 let server_slots = slots.get(&server);
@@ -3158,6 +3162,47 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_socket_pool_wakes_multiple_waiters_after_repeated_releases() {
+        let pool = Arc::new(UdpSocketPool::default());
+        let server: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut leases = Vec::new();
+        for _ in 0..MAX_UPSTREAM_UDP_SOCKETS {
+            leases.push(pool.acquire(server).await.unwrap());
+        }
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+        let waiters = (0..2)
+            .map(|_| {
+                let pool = pool.clone();
+                let start = start.clone();
+                tokio::spawn(async move {
+                    start.wait().await;
+                    pool.acquire(server).await.unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait().await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        drop(leases.pop());
+        drop(leases.pop());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for waiter in waiters {
+                drop(waiter.await.unwrap());
+            }
+        })
+        .await
+        .expect("both released socket slots must admit waiters");
+        assert_eq!(
+            pool.slots.lock().await[&server].len(),
+            MAX_UPSTREAM_UDP_SOCKETS
+        );
+        drop(leases);
+        let final_lease = pool.acquire(server).await.unwrap();
+        drop(final_lease);
     }
 
     #[tokio::test]

@@ -88,7 +88,7 @@ pub fn network_plan(
                     "pfctl-rs".into(),
                     "install".into(),
                     "nat-anchor".into(),
-                    super::PF_ANCHOR.into(),
+                    super::macos_pf_anchor(&tun.name),
                 ]);
             }
         }
@@ -166,6 +166,33 @@ unsafe fn geteuid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_nat_anchors_are_isolated_by_effective_tun_name() {
+        assert_ne!(
+            super::super::macos_pf_anchor("utun7"),
+            super::super::macos_pf_anchor("utun8")
+        );
+        let plan = network_plan(
+            &TunConfig {
+                enabled: true,
+                name: "utun7".into(),
+                addresses: vec!["10.64.0.1/32".parse().unwrap()],
+                mtu: 1280,
+                clamp_mss: true,
+            },
+            true,
+            true,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(plan.iter().any(|step| {
+            step.as_slice() == ["pfctl-rs", "install", "nat-anchor", "com.tinect.utun7"]
+        }));
+    }
 
     #[test]
     fn lifecycle_hooks_run_in_order_and_report_failures() {

@@ -419,9 +419,9 @@ if [[ "$FEC_TEST" == 1 ]]; then
   sudo -n ip netns exec "$NS_A" tc qdisc del dev "$VETH_A" root 2>/dev/null || true
   sudo -n ip netns exec "$NS_B" tc qdisc del dev "$VETH_B" root 2>/dev/null || true
   sudo -n ip netns exec "$NS_A" "$BIN" status "$WORK/a.yaml" |
-    python3 -c 'import json, sys; s=json.load(sys.stdin); assert any((l.get("metrics") or {}).get("fec_tx_repairs", 0) > 0 for l in s["links"])'
+    python3 -c 'import json, sys; s=json.load(sys.stdin); assert any((l.get("metrics") or {}).get("fec_tx_repairs", 0) > 0 for l in s["links"]), f"No FEC repair was transmitted: {s}"'
   sudo -n ip netns exec "$NS_B" "$BIN" status "$WORK/b.yaml" |
-    REQUIRE_FEC_RECOVERY="$REQUIRE_FEC_RECOVERY" python3 -c 'import json, os, sys; s=json.load(sys.stdin); require_recovery = os.environ.get("REQUIRE_FEC_RECOVERY", "1") == "1"; assert any((m := (l.get("metrics") or {})).get("fec_enabled") and m.get("fec_rx_sources", 0) > 0 and m.get("fec_rx_repairs", 0) > 0 and (not require_recovery or m.get("fec_recovered", 0) > 0) and m.get("fec_feedback_sent", 0) > 0 for l in s["links"])'
+    REQUIRE_FEC_RECOVERY="$REQUIRE_FEC_RECOVERY" python3 -c 'import json, os, sys; s=json.load(sys.stdin); require_recovery = os.environ.get("REQUIRE_FEC_RECOVERY", "1") == "1"; assert any((m := (l.get("metrics") or {})).get("fec_enabled") and m.get("fec_rx_sources", 0) > 0 and m.get("fec_rx_repairs", 0) > 0 and (not require_recovery or m.get("fec_recovered", 0) > 0) and m.get("fec_feedback_sent", 0) > 0 for l in s["links"]), f"Missing expected FEC receive state: {s}"'
   echo "datagram FEC survived injected loss and reordering"
 fi
 

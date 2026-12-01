@@ -17,7 +17,9 @@ use forwarding::require_ip_forwarding;
 use forwarding::validate_ip_forwarding;
 pub use plan::{network_plan, run_lifecycle_hooks, run_plan};
 pub use routes::{
-    UnderlayRouteOwnership, cleanup_overlay_routes, cleanup_underlay_routes, install_overlay_routes,
+    OverlayRouteOwnership, RouteInstallOwnership, RouteOperation, UnderlayRouteOwnership,
+    cleanup_overlay_routes, cleanup_owned_overlay_routes, cleanup_underlay_routes,
+    install_overlay_routes, spawn_route_cleanup, spawn_route_install,
 };
 
 #[cfg(all(test, target_os = "linux"))]
@@ -787,8 +789,10 @@ use rtnetlink::{LinkUnspec, RouteMessageBuilder, new_connection};
 use std::ffi::CString;
 
 #[cfg(target_os = "macos")]
-const PF_ANCHOR: &str = "com.tinect";
-#[derive(Debug, Error)]
+fn macos_pf_anchor(tun_name: &str) -> String {
+    format!("com.tinect.{tun_name}")
+}
+#[derive(Debug, Error, Clone)]
 pub enum PlatformError {
     #[error("unsupported OS: {0}")]
     Unsupported(String),
@@ -1830,6 +1834,8 @@ impl Drop for HealthyRouteSetManager {
 pub struct ExitNetworkState {
     #[cfg(target_os = "linux")]
     table_name: String,
+    #[cfg(target_os = "macos")]
+    anchor_name: String,
 }
 
 /// Tinect-owned INPUT exceptions for traffic entering its TUN.
@@ -2304,12 +2310,16 @@ pub fn apply_exit_network(
                 let _ = cleanup_exit_network(&ExitNetworkState {
                     #[cfg(target_os = "linux")]
                     table_name: linux_exit_table_name(&tun.name),
+                    #[cfg(target_os = "macos")]
+                    anchor_name: macos_pf_anchor(&tun.name),
                 });
                 return Err(error);
             }
             Ok(ExitNetworkState {
                 #[cfg(target_os = "linux")]
                 table_name: linux_exit_table_name(&tun.name),
+                #[cfg(target_os = "macos")]
+                anchor_name: macos_pf_anchor(&tun.name),
             })
         }
         other => Err(PlatformError::Unsupported(other.into())),
@@ -2325,7 +2335,7 @@ pub fn cleanup_exit_network(_state: &ExitNetworkState) -> Result<(), PlatformErr
             ipv4.and(ipv6)
         }
         #[cfg(target_os = "macos")]
-        "macos" => cleanup_macos_exit_firewall(),
+        "macos" => cleanup_macos_exit_firewall(&_state.anchor_name),
         other => Err(PlatformError::Unsupported(other.into())),
     }
 }
@@ -2336,10 +2346,11 @@ fn install_macos_exit_firewall(tun: &TunConfig) -> Result<(), PlatformError> {
         AnchorKind, Endpoint, Ip, NatEndpoint, NatRuleAction, NatRuleBuilder, PfCtl, RulesetKind,
     };
 
+    let anchor = macos_pf_anchor(&tun.name);
     let mut pf = PfCtl::new().map_err(|error| PlatformError::Command(error.to_string()))?;
-    pf.try_add_anchor(PF_ANCHOR, AnchorKind::Nat)
+    pf.try_add_anchor(&anchor, AnchorKind::Nat)
         .map_err(|error| PlatformError::Command(error.to_string()))?;
-    pf.flush_rules(PF_ANCHOR, RulesetKind::Nat)
+    pf.flush_rules(&anchor, RulesetKind::Nat)
         .map_err(|error| PlatformError::Command(error.to_string()))?;
 
     for prefix in &tun.addresses {
@@ -2355,22 +2366,22 @@ fn install_macos_exit_firewall(tun: &TunConfig) -> Result<(), PlatformError> {
             .from(Endpoint::from(Ip::from(prefix)))
             .build()
             .map_err(|error| PlatformError::Command(error.to_string()))?;
-        pf.add_nat_rule(PF_ANCHOR, &rule)
+        pf.add_nat_rule(&anchor, &rule)
             .map_err(|error| PlatformError::Command(error.to_string()))?;
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn cleanup_macos_exit_firewall() -> Result<(), PlatformError> {
+fn cleanup_macos_exit_firewall(anchor_name: &str) -> Result<(), PlatformError> {
     use pfctl::{AnchorKind, PfCtl, RulesetKind};
 
     let mut pf = PfCtl::new().map_err(|error| PlatformError::Command(error.to_string()))?;
     let flush = pf
-        .flush_rules(PF_ANCHOR, RulesetKind::Nat)
+        .flush_rules(anchor_name, RulesetKind::Nat)
         .map_err(|error| PlatformError::Command(error.to_string()));
     let remove = pf
-        .try_remove_anchor(PF_ANCHOR, AnchorKind::Nat)
+        .try_remove_anchor(anchor_name, AnchorKind::Nat)
         .map_err(|error| PlatformError::Command(error.to_string()));
     flush.and(remove)
 }
@@ -3019,6 +3030,60 @@ fn netlink_error(error: impl std::fmt::Display) -> PlatformError {
     PlatformError::Command(format!("rtnetlink: {error}"))
 }
 
+#[cfg(target_os = "linux")]
+fn linux_netlink_is_missing(error: &rtnetlink::Error) -> bool {
+    matches!(error, rtnetlink::Error::NetlinkError(message)
+        if matches!(message.code.map(|code| code.get()),
+            Some(code) if code == -libc::ESRCH || code == -libc::ENODEV))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_link_lookup_is_missing(error: &rtnetlink::Error) -> bool {
+    linux_netlink_is_missing(error)
+        || matches!(error, rtnetlink::Error::NetlinkError(message)
+            if message.code.map(|code| code.get()) == Some(-libc::ERANGE))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_netlink_route_exists(error: &rtnetlink::Error) -> bool {
+    matches!(error, rtnetlink::Error::NetlinkError(message)
+        if message.code.map(|code| code.get()) == Some(-libc::EEXIST))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_route_matches_prefix(
+    route: &rtnetlink::packet_route::route::RouteMessage,
+    prefix: &IpNet,
+) -> bool {
+    use rtnetlink::packet_route::{
+        AddressFamily,
+        route::{RouteAddress, RouteAttribute},
+    };
+    let expected_family = match prefix.addr() {
+        IpAddr::V4(_) => AddressFamily::Inet,
+        IpAddr::V6(_) => AddressFamily::Inet6,
+    };
+    if route.header.table != 254
+        || route.header.address_family != expected_family
+        || route.header.destination_prefix_length != prefix.prefix_len()
+    {
+        return false;
+    }
+    let destination = route
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            RouteAttribute::Destination(address) => Some(address),
+            _ => None,
+        });
+    match (prefix.addr(), prefix.prefix_len(), destination) {
+        (IpAddr::V4(_), 0, None) | (IpAddr::V6(_), 0, None) => true,
+        (IpAddr::V4(expected), _, Some(RouteAddress::Inet(actual))) => *actual == expected,
+        (IpAddr::V6(expected), _, Some(RouteAddress::Inet6(actual))) => *actual == expected,
+        _ => false,
+    }
+}
+
 /// Routes are configured through the kernel's stable rtnetlink ABI rather
 /// than by parsing or executing the `ip` utility.  Besides making minimal
 /// images work, this preserves IPv4/IPv6 default-route information separately.
@@ -3027,7 +3092,30 @@ async fn linux_install_overlay_routes(
     tun_name: &str,
     prefixes: &[IpNet],
     underlay: &[IpAddr],
-) -> Result<routes::UnderlayRouteOwnership, PlatformError> {
+    ownership: &mut routes::RouteInstallOwnership,
+) -> Result<(), PlatformError> {
+    linux_install_overlay_routes_inner(
+        tun_name,
+        prefixes,
+        underlay,
+        ownership,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_install_overlay_routes_inner(
+    tun_name: &str,
+    prefixes: &[IpNet],
+    underlay: &[IpAddr],
+    ownership: &mut routes::RouteInstallOwnership,
+    #[cfg(test)] rollback_route_failures: Option<&std::collections::HashSet<IpNet>>,
+    #[cfg(test)] rollback_delete_failures: Option<&std::collections::HashSet<IpNet>>,
+) -> Result<(), PlatformError> {
     use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -3048,6 +3136,7 @@ async fn linux_install_overlay_routes(
     let mut ipv4_default = None;
     let mut ipv6_default = None;
     let mut existing_host_routes = HashSet::new();
+    let mut main_table_routes = Vec::new();
     let mut routes = handle
         .route()
         .get(rtnetlink::packet_route::route::RouteMessage::default())
@@ -3056,6 +3145,7 @@ async fn linux_install_overlay_routes(
         if route.header.table != 254 {
             continue;
         }
+        main_table_routes.push(route.clone());
         let mut gateway = None;
         let mut output_interface = None;
         let mut destination = None;
@@ -3101,7 +3191,6 @@ async fn linux_install_overlay_routes(
     planned_underlay.retain(|route| !existing_host_routes.contains(&route.endpoint));
     planned_underlay.sort_unstable_by_key(|route| route.endpoint);
     planned_underlay.dedup_by_key(|route| route.endpoint);
-    let mut installed_underlay = Vec::new();
     for route in planned_underlay {
         match (route.endpoint, route.gateway) {
             (IpAddr::V4(endpoint), IpAddr::V4(gateway)) => {
@@ -3117,9 +3206,14 @@ async fn linux_install_overlay_routes(
                     .execute()
                     .await
                 {
-                    linux_rollback_installed_routes(&handle, tun_index, &[], &installed_underlay)
-                        .await;
-                    return Err(netlink_error(error));
+                    return Err(linux_rollback_route_install(
+                        &handle,
+                        netlink_error(error),
+                        ownership,
+                        #[cfg(test)]
+                        (rollback_route_failures.is_some() || rollback_delete_failures.is_some()),
+                    )
+                    .await);
                 }
             }
             (IpAddr::V6(endpoint), IpAddr::V6(gateway)) => {
@@ -3135,17 +3229,38 @@ async fn linux_install_overlay_routes(
                     .execute()
                     .await
                 {
-                    linux_rollback_installed_routes(&handle, tun_index, &[], &installed_underlay)
-                        .await;
-                    return Err(netlink_error(error));
+                    return Err(linux_rollback_route_install(
+                        &handle,
+                        netlink_error(error),
+                        ownership,
+                        #[cfg(test)]
+                        (rollback_route_failures.is_some() || rollback_delete_failures.is_some()),
+                    )
+                    .await);
                 }
             }
             _ => unreachable!("underlay route preserves address family"),
         }
-        installed_underlay.push(route);
+        ownership.underlay.routes.push(routes::OwnedUnderlayRoute {
+            endpoint: route.endpoint,
+            gateway: route.gateway.to_string(),
+            output_interface: route.output_interface,
+        });
     }
 
-    let mut installed_prefixes = Vec::new();
+    let mut replacements = prefixes
+        .iter()
+        .map(|prefix| {
+            (
+                *prefix,
+                main_table_routes
+                    .iter()
+                    .filter(|route| linux_route_matches_prefix(route, prefix))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
     for prefix in prefixes {
         let result = match prefix.addr() {
             IpAddr::V4(address) => {
@@ -3176,27 +3291,90 @@ async fn linux_install_overlay_routes(
             }
         };
         if let Err(error) = result {
-            linux_rollback_installed_routes(
-                &handle,
-                tun_index,
-                &installed_prefixes,
-                &installed_underlay,
+            let error = netlink_error(error);
+            let error = match linux_cleanup_overlay_routes_inner(
+                tun_name,
+                &mut ownership.overlay,
+                #[cfg(test)]
+                rollback_route_failures,
+                #[cfg(test)]
+                rollback_delete_failures,
             )
-            .await;
-            return Err(netlink_error(error));
+            .await
+            {
+                Ok(()) => error,
+                Err(cleanup) => {
+                    PlatformError::Command(format!("{error}; overlay rollback failed: {cleanup}"))
+                }
+            };
+            return Err(linux_rollback_route_install(
+                &handle,
+                error,
+                ownership,
+                #[cfg(test)]
+                (rollback_route_failures.is_some() || rollback_delete_failures.is_some()),
+            )
+            .await);
         }
-        installed_prefixes.push(*prefix);
+        ownership.overlay.extend(routes::OverlayRouteOwnership {
+            prefixes: vec![*prefix],
+            predecessors: std::collections::HashMap::from([(
+                *prefix,
+                replacements.remove(prefix).unwrap_or_default(),
+            )]),
+            delete_pending: std::collections::HashSet::from([*prefix]),
+        });
     }
-    Ok(routes::UnderlayRouteOwnership {
-        routes: installed_underlay
-            .into_iter()
-            .map(|route| routes::OwnedUnderlayRoute {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_rollback_route_install(
+    handle: &rtnetlink::Handle,
+    error: PlatformError,
+    ownership: &mut routes::RouteInstallOwnership,
+    #[cfg(test)] fail_underlay: bool,
+) -> PlatformError {
+    let rollback_failures = match linux_owned_underlay_routes(&ownership.underlay.routes) {
+        Ok(underlay) => {
+            #[cfg(test)]
+            if fail_underlay {
+                return PlatformError::Command(format!(
+                    "{error}; delete underlay {}: injected rollback failure",
+                    underlay
+                        .first()
+                        .expect("injected failure requires a route")
+                        .endpoint
+                ));
+            }
+            linux_rollback_installed_routes(handle, 0, &[], &underlay).await
+        }
+        Err(error) => vec![error.to_string()],
+    };
+    if rollback_failures.is_empty() {
+        ownership.underlay = Default::default();
+        error
+    } else {
+        PlatformError::Command(format!("{error}; {}", rollback_failures.join("; ")))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_owned_underlay_routes(
+    routes: &[routes::OwnedUnderlayRoute],
+) -> Result<Vec<routes::UnderlayRoute>, PlatformError> {
+    routes
+        .iter()
+        .map(|route| {
+            Ok(routes::UnderlayRoute {
                 endpoint: route.endpoint,
-                gateway: route.gateway.to_string(),
+                gateway: route.gateway.parse().map_err(|error| {
+                    PlatformError::Command(format!("invalid owned underlay gateway: {error}"))
+                })?,
                 output_interface: route.output_interface,
             })
-            .collect(),
-    })
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -3205,8 +3383,9 @@ async fn linux_rollback_installed_routes(
     tun_index: u32,
     prefixes: &[IpNet],
     underlay: &[routes::UnderlayRoute],
-) {
+) -> Vec<String> {
     use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut failures = Vec::new();
     for prefix in prefixes.iter().rev() {
         let result = match prefix.addr() {
             IpAddr::V4(address) => {
@@ -3234,7 +3413,11 @@ async fn linux_rollback_installed_routes(
                     .await
             }
         };
-        let _ = result;
+        if let Err(error) = result
+            && !linux_netlink_is_missing(&error)
+        {
+            failures.push(format!("delete overlay route during rollback: {error}"));
+        }
     }
     for route in underlay.iter().rev() {
         let result = match (route.endpoint, route.gateway) {
@@ -3266,8 +3449,13 @@ async fn linux_rollback_installed_routes(
             }
             _ => continue,
         };
-        let _ = result;
+        if let Err(error) = result
+            && !linux_netlink_is_missing(&error)
+        {
+            failures.push(format!("delete underlay {}: {error}", route.endpoint));
+        }
     }
+    failures
 }
 
 #[cfg(target_os = "linux")]
@@ -3276,72 +3464,159 @@ async fn linux_cleanup_underlay_routes(
 ) -> Result<(), PlatformError> {
     let (connection, handle, _) = new_connection().map_err(netlink_error)?;
     tokio::spawn(connection);
-    let underlay = underlay
-        .iter()
-        .map(|route| {
-            Ok(routes::UnderlayRoute {
-                endpoint: route.endpoint,
-                gateway: route.gateway.parse().map_err(|error| {
-                    PlatformError::Command(format!("invalid owned underlay gateway: {error}"))
-                })?,
-                output_interface: route.output_interface,
-            })
-        })
-        .collect::<Result<Vec<_>, PlatformError>>()?;
-    linux_rollback_installed_routes(&handle, 0, &[], &underlay).await;
-    Ok(())
+    let failures = match linux_owned_underlay_routes(underlay) {
+        Ok(underlay) => linux_rollback_installed_routes(&handle, 0, &[], &underlay).await,
+        Err(error) => vec![error.to_string()],
+    };
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(PlatformError::Command(failures.join("; ")))
+    }
 }
 
 #[cfg(target_os = "linux")]
-async fn linux_cleanup_overlay_routes(
+async fn linux_cleanup_owned_overlay_routes(
     tun_name: &str,
-    prefixes: &[IpNet],
+    ownership: &mut routes::OverlayRouteOwnership,
+) -> Result<(), PlatformError> {
+    linux_cleanup_overlay_routes_inner(
+        tun_name,
+        ownership,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_cleanup_overlay_routes_inner(
+    tun_name: &str,
+    ownership: &mut routes::OverlayRouteOwnership,
+    #[cfg(test)] fail_predecessors: Option<&std::collections::HashSet<IpNet>>,
+    #[cfg(test)] fail_deletions: Option<&std::collections::HashSet<IpNet>>,
 ) -> Result<(), PlatformError> {
     let (connection, handle, _) = new_connection().map_err(netlink_error)?;
     tokio::spawn(connection);
-    let Some(link) = handle
+    let tun_index = match handle
         .link()
         .get()
         .match_name(tun_name.to_owned())
         .execute()
         .try_next()
         .await
-        .map_err(netlink_error)?
-    else {
-        return Ok(());
+    {
+        Ok(link) => link.map(|link| link.header.index),
+        Err(error) if linux_link_lookup_is_missing(&error) => None,
+        Err(error) => return Err(netlink_error(error)),
     };
-    let tun_index = link.header.index;
-    for prefix in prefixes {
-        let result = match prefix.addr() {
-            IpAddr::V4(address) => {
-                handle
-                    .route()
-                    .del(
-                        RouteMessageBuilder::<std::net::Ipv4Addr>::new()
-                            .destination_prefix(address, prefix.prefix_len())
-                            .output_interface(tun_index)
-                            .build(),
-                    )
-                    .execute()
-                    .await
+    let mut failures = Vec::new();
+    for prefix in ownership.prefixes.clone() {
+        let deleted = if !ownership.delete_pending.contains(&prefix) {
+            true
+        } else if let Some(tun_index) = tun_index {
+            #[cfg(test)]
+            if fail_deletions.is_some_and(|prefixes| prefixes.contains(&prefix)) {
+                failures.push(format!(
+                    "delete overlay {prefix}: injected rollback failure"
+                ));
+                continue;
             }
-            IpAddr::V6(address) => {
-                handle
-                    .route()
-                    .del(
-                        RouteMessageBuilder::<std::net::Ipv6Addr>::new()
-                            .destination_prefix(address, prefix.prefix_len())
-                            .output_interface(tun_index)
-                            .build(),
-                    )
-                    .execute()
-                    .await
+            let result = match prefix.addr() {
+                IpAddr::V4(address) => {
+                    handle
+                        .route()
+                        .del(
+                            RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                                .destination_prefix(address, prefix.prefix_len())
+                                .output_interface(tun_index)
+                                .build(),
+                        )
+                        .execute()
+                        .await
+                }
+                IpAddr::V6(address) => {
+                    handle
+                        .route()
+                        .del(
+                            RouteMessageBuilder::<std::net::Ipv6Addr>::new()
+                                .destination_prefix(address, prefix.prefix_len())
+                                .output_interface(tun_index)
+                                .build(),
+                        )
+                        .execute()
+                        .await
+                }
+            };
+            match result {
+                Ok(()) => true,
+                Err(error) if linux_netlink_is_missing(&error) => true,
+                Err(error) => {
+                    failures.push(format!("delete overlay {prefix}: {error}"));
+                    false
+                }
             }
+        } else {
+            // Removing a TUN also removes its attached routes. Restoration
+            // must still proceed rather than waiting forever for that TUN.
+            true
         };
-        // Routes may already be absent after a partial setup failure.
-        let _ = result;
+        if !deleted {
+            continue;
+        }
+        ownership.delete_pending.remove(&prefix);
+        let predecessors = ownership.predecessors.remove(&prefix).unwrap_or_default();
+        #[cfg(test)]
+        let mut injected_failure =
+            fail_predecessors.is_some_and(|prefixes| prefixes.contains(&prefix));
+        let mut remaining = Vec::new();
+        for route in predecessors.into_iter().rev() {
+            // Keep the persistent route flags from the kernel snapshot;
+            // stripping ONLINK can make the original gateway invalid.
+            let original = route.clone();
+            // Exercise a real netlink error only for the first restored route
+            // in the isolated test netns; production preserves every route.
+            #[cfg(test)]
+            let route = if std::mem::take(&mut injected_failure) {
+                let mut route = route;
+                route.attributes.retain(|attribute| {
+                    !matches!(
+                        attribute,
+                        rtnetlink::packet_route::route::RouteAttribute::Oif(_)
+                    )
+                });
+                route
+                    .attributes
+                    .push(rtnetlink::packet_route::route::RouteAttribute::Oif(
+                        u32::MAX,
+                    ));
+                route
+            } else {
+                route
+            };
+            if let Err(error) = handle.route().add(route).execute().await
+                && !linux_netlink_route_exists(&error)
+            {
+                failures.push(format!("restore predecessor for {prefix}: {error}"));
+                remaining.push(original);
+            }
+        }
+        if !remaining.is_empty() {
+            ownership.predecessors.insert(prefix, remaining);
+        }
+        if !ownership.delete_pending.contains(&prefix)
+            && !ownership.predecessors.contains_key(&prefix)
+        {
+            ownership.prefixes.retain(|owned| *owned != prefix);
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(PlatformError::Command(failures.join("; ")))
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -3364,6 +3639,26 @@ fn run_checked(command: &str, args: &[&str]) -> Result<(), PlatformError> {
 #[cfg(test)]
 mod generic_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn predecessor_default_route_matching_preserves_address_families() {
+        let mut ipv4 = rtnetlink::packet_route::route::RouteMessage::default();
+        ipv4.header.address_family = rtnetlink::packet_route::AddressFamily::Inet;
+        ipv4.header.table = 254;
+        let mut ipv6 = ipv4.clone();
+        ipv6.header.address_family = rtnetlink::packet_route::AddressFamily::Inet6;
+        assert!(linux_route_matches_prefix(
+            &ipv4,
+            &"0.0.0.0/0".parse().unwrap()
+        ));
+        assert!(!linux_route_matches_prefix(&ipv4, &"::/0".parse().unwrap()));
+        assert!(!linux_route_matches_prefix(
+            &ipv6,
+            &"0.0.0.0/0".parse().unwrap()
+        ));
+        assert!(linux_route_matches_prefix(&ipv6, &"::/0".parse().unwrap()));
+    }
 
     #[test]
     fn empty_network_plan_command_returns_an_error() {
@@ -4077,27 +4372,23 @@ mod tests {
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let ownership = install_overlay_routes(
+            let mut ownership = routes::RouteInstallOwnership::default();
+            install_overlay_routes(
                 "lo",
                 &[
                     "192.0.2.0/24".parse().unwrap(),
                     "2001:db8::/32".parse().unwrap(),
                 ],
                 &[],
+                &mut ownership,
             )
             .await
             .unwrap();
-            assert!(ownership.routes.is_empty());
-            cleanup_underlay_routes(&ownership).await.unwrap();
-            cleanup_overlay_routes(
-                "lo",
-                &[
-                    "192.0.2.0/24".parse().unwrap(),
-                    "2001:db8::/32".parse().unwrap(),
-                ],
-            )
-            .await
-            .unwrap();
+            assert!(ownership.underlay.routes.is_empty());
+            cleanup_underlay_routes(&ownership.underlay).await.unwrap();
+            cleanup_overlay_routes("lo", &ownership.overlay)
+                .await
+                .unwrap();
         });
     }
 
@@ -4530,18 +4821,33 @@ mod tests {
             .unwrap();
 
         let prefixes: Vec<IpNet> = vec![
+            "0.0.0.0/0".parse().unwrap(),
             "192.0.2.0/24".parse().unwrap(),
             "2001:db8::/32".parse().unwrap(),
         ];
+        let administrator_index = test_link_index(&handle, "lo").await;
+        handle
+            .route()
+            .add(
+                RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                    .destination_prefix("192.0.2.0".parse().unwrap(), 24)
+                    .output_interface(administrator_index)
+                    .build(),
+            )
+            .execute()
+            .await
+            .unwrap();
         let underlay: Vec<IpAddr> = vec![
             "203.0.113.10".parse().unwrap(),
             "2001:db8::99".parse().unwrap(),
             "198.51.100.7".parse().unwrap(),
         ];
-        let ownership = install_overlay_routes("tincovrt1", &prefixes, &underlay)
+        let mut ownership = routes::RouteInstallOwnership::default();
+        install_overlay_routes("tincovrt1", &prefixes, &underlay, &mut ownership)
             .await
             .unwrap();
         let owned = ownership
+            .underlay
             .routes
             .iter()
             .map(|route| route.endpoint)
@@ -4570,10 +4876,11 @@ mod tests {
         assert!(routes.contains(&(32, Some("2001:db8::".parse().unwrap()), None, Some(index))));
 
         // A second install sees the pinned host routes and owns nothing new.
-        let second = install_overlay_routes("tincovrt1", &prefixes, &underlay)
+        let mut second = routes::RouteInstallOwnership::default();
+        install_overlay_routes("tincovrt1", &prefixes, &underlay, &mut second)
             .await
             .unwrap();
-        assert!(second.routes.is_empty());
+        assert!(second.underlay.routes.is_empty());
 
         // Rollback deletes the overlay prefixes; an entry whose endpoint and
         // gateway families disagree is skipped defensively.
@@ -4587,7 +4894,7 @@ mod tests {
         assert!(!routes.contains(&(24, Some("192.0.2.0".parse().unwrap()), None, Some(index))));
         assert!(!routes.contains(&(32, Some("2001:db8::".parse().unwrap()), None, Some(index))));
 
-        cleanup_underlay_routes(&ownership).await.unwrap();
+        cleanup_underlay_routes(&ownership.underlay).await.unwrap();
         let routes = main_table_routes(&handle).await;
         assert!(!routes.contains(&(
             32,
@@ -4609,16 +4916,32 @@ mod tests {
             Some(index)
         )));
 
-        // Overlay cleanup tolerates absent routes. A completely absent
-        // interface is answered by the kernel with ENODEV before an empty
-        // link listing could be observed.
-        cleanup_overlay_routes("tincovrt1", &prefixes)
+        cleanup_overlay_routes("tincovrt1", &ownership.overlay)
             .await
             .unwrap();
-        let error = cleanup_overlay_routes("tincovnone", &prefixes)
+        let restored = main_table_routes(&handle).await;
+        assert!(restored.contains(&(
+            24,
+            Some("192.0.2.0".parse().unwrap()),
+            None,
+            Some(administrator_index)
+        )));
+        assert!(!restored.contains(&(24, Some("192.0.2.0".parse().unwrap()), None, Some(index))));
+        assert!(restored.contains(&(0, None, Some("10.99.0.2".parse().unwrap()), Some(index))));
+
+        // Overlay cleanup tolerates absent routes. A completely absent
+        // interface and already-absent routes are idempotent.
+        cleanup_overlay_routes("tincovrt1", &ownership.overlay)
             .await
-            .unwrap_err();
-        assert!(matches!(error, PlatformError::Command(_)));
+            .unwrap();
+        // An empty ownership token remains idempotent without a TUN. A token
+        // with unresolved routes cannot be silently discarded on that basis.
+        cleanup_overlay_routes("tincovnone", &Default::default())
+            .await
+            .unwrap();
+        cleanup_overlay_routes("tincovnone", &ownership.overlay)
+            .await
+            .unwrap();
         drop(device);
         task.abort();
     }
@@ -4674,7 +4997,8 @@ mod tests {
             "203.0.113.10".parse().unwrap(),
             "2001:db8::77".parse().unwrap(),
         ];
-        let error = install_overlay_routes("tincovrb1", &prefixes, &underlay)
+        let mut ownership = routes::RouteInstallOwnership::default();
+        let error = install_overlay_routes("tincovrb1", &prefixes, &underlay, &mut ownership)
             .await
             .unwrap_err();
         assert!(matches!(error, PlatformError::Command(_)));
@@ -4744,7 +5068,8 @@ mod tests {
 
         let prefixes: Vec<IpNet> = vec!["192.0.2.0/24".parse().unwrap()];
         let underlay: Vec<IpAddr> = vec!["203.0.113.10".parse().unwrap()];
-        let error = install_overlay_routes("tincovrb2", &prefixes, &underlay)
+        let mut ownership = routes::RouteInstallOwnership::default();
+        let error = install_overlay_routes("tincovrb2", &prefixes, &underlay, &mut ownership)
             .await
             .unwrap_err();
         assert!(matches!(error, PlatformError::Command(_)));
@@ -4784,15 +5109,33 @@ mod tests {
         // route after the IPv4 underlay and overlay routes were installed.
         std::fs::write("/proc/sys/net/ipv6/conf/tincovrb3/disable_ipv6", "1").unwrap();
 
+        let administrator_index = test_link_index(&handle, "lo").await;
+        handle
+            .route()
+            .add(
+                RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                    .destination_prefix("192.0.2.0".parse().unwrap(), 24)
+                    .output_interface(administrator_index)
+                    .build(),
+            )
+            .execute()
+            .await
+            .unwrap();
         let prefixes: Vec<IpNet> = vec![
             "192.0.2.0/24".parse().unwrap(),
             "2001:db8::/32".parse().unwrap(),
         ];
         let underlay: Vec<IpAddr> = vec!["203.0.113.10".parse().unwrap()];
-        let error = install_overlay_routes("tincovrb3", &prefixes, &underlay)
+        let mut ownership = routes::RouteInstallOwnership::default();
+        let error = install_overlay_routes("tincovrb3", &prefixes, &underlay, &mut ownership)
             .await
             .unwrap_err();
         assert!(matches!(error, PlatformError::Command(_)));
+        // Successful rollback removes the ownership debt as well as the
+        // routes. Replaying it must never risk deleting that administrator
+        // route through the same interface again.
+        assert!(ownership.overlay.prefixes.is_empty());
+        assert!(ownership.underlay.routes.is_empty());
         // Both the installed overlay prefix and the underlay host route were
         // rolled back.
         let routes = main_table_routes(&handle).await;
@@ -4803,6 +5146,202 @@ mod tests {
             Some("10.95.0.2".parse().unwrap()),
             Some(index)
         )));
+        assert!(routes.contains(&(
+            24,
+            Some("192.0.2.0".parse().unwrap()),
+            None,
+            Some(administrator_index)
+        )));
+        drop(device);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn cleanup_restores_predecessors_after_tun_is_removed() {
+        if unsafe { libc::geteuid() } != 0
+            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+        {
+            return;
+        }
+        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        let device = create_tun(&TunConfig {
+            enabled: true,
+            name: "tincovrdx0".into(),
+            addresses: vec!["10.93.0.1/32".parse().unwrap()],
+            mtu: 1280,
+            clamp_mss: true,
+        })
+        .unwrap();
+        let name = device.name().unwrap();
+        let (connection, handle, _) = new_connection().unwrap();
+        let task = tokio::spawn(connection);
+        let administrator_index = test_link_index(&handle, "lo").await;
+        let prefix = "192.0.2.0/24".parse().unwrap();
+        handle
+            .route()
+            .add(
+                RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                    .destination_prefix("192.0.2.0".parse().unwrap(), 24)
+                    .output_interface(administrator_index)
+                    .build(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let mut ownership = routes::RouteInstallOwnership::default();
+        install_overlay_routes(&name, &[prefix], &[], &mut ownership)
+            .await
+            .unwrap();
+
+        // The kernel removes routes attached to the deleted interface; it
+        // does not remove the administrator route Tinect displaced.
+        drop(device);
+        cleanup_owned_overlay_routes(&name, &mut ownership.overlay)
+            .await
+            .unwrap();
+        assert!(ownership.overlay.prefixes.is_empty());
+        assert!(main_table_routes(&handle).await.contains(&(
+            24,
+            Some("192.0.2.0".parse().unwrap()),
+            None,
+            Some(administrator_index)
+        )));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_install_retains_ownership_when_rollback_also_fails() {
+        if unsafe { libc::geteuid() } != 0
+            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+        {
+            return;
+        }
+        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        let device = create_tun(&TunConfig {
+            enabled: true,
+            name: "tincovrf0".into(),
+            addresses: vec!["10.94.0.1/24".parse().unwrap()],
+            mtu: 1280,
+            clamp_mss: true,
+        })
+        .unwrap();
+        let (connection, handle, _) = new_connection().unwrap();
+        let task = tokio::spawn(connection);
+        let index = test_link_index(&handle, "tincovrf0").await;
+        add_default_route(&handle, "10.94.0.2".parse().unwrap(), index).await;
+        // The first two prefixes displace administrator routes. The third
+        // prefix then fails, forcing cleanup of the partial install.
+        std::fs::write("/proc/sys/net/ipv6/conf/tincovrf0/disable_ipv6", "1").unwrap();
+        let administrator_gateway: std::net::Ipv4Addr = "10.94.0.254".parse().unwrap();
+        let prefix = "192.0.2.0/24".parse().unwrap();
+        let restore_only_prefix = "198.51.100.0/24".parse().unwrap();
+        let prefixes: Vec<IpNet> = vec![
+            prefix,
+            restore_only_prefix,
+            "2001:db8::/32".parse().unwrap(),
+        ];
+        for prefix in &prefixes[..2] {
+            let IpAddr::V4(address) = prefix.addr() else {
+                unreachable!()
+            };
+            let mut route = RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                .destination_prefix(address, prefix.prefix_len())
+                .gateway(administrator_gateway)
+                .output_interface(index)
+                .build();
+            route.header.flags = rtnetlink::packet_route::route::RouteFlags::Onlink;
+            handle.route().add(route).execute().await.unwrap();
+        }
+        let underlay: Vec<IpAddr> = vec!["203.0.113.77".parse().unwrap()];
+        let mut ownership = routes::RouteInstallOwnership::default();
+        let delete_failures = HashSet::from([prefix]);
+        let restore_failures = HashSet::from([restore_only_prefix]);
+        let error = linux_install_overlay_routes_inner(
+            "tincovrf0",
+            &prefixes,
+            &underlay,
+            &mut ownership,
+            Some(&restore_failures),
+            Some(&delete_failures),
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("overlay rollback failed"), "{message}");
+        assert!(message.contains("restore predecessor"), "{message}");
+        assert!(message.contains("injected rollback failure"), "{message}");
+        assert_eq!(ownership.overlay.prefixes.len(), 2);
+        assert_eq!(ownership.underlay.routes.len(), 1);
+        assert!(ownership.overlay.needs_tun_delete(&prefix));
+        assert!(!ownership.overlay.needs_tun_delete(&restore_only_prefix));
+
+        // Failed deletion keeps the Tinect route. Failed restoration has
+        // already deleted it, but must retain only the predecessor debt.
+        let routes = main_table_routes(&handle).await;
+        assert!(routes.contains(&(24, Some("192.0.2.0".parse().unwrap()), None, Some(index))));
+        assert!(!routes.contains(&(24, Some("198.51.100.0".parse().unwrap()), None, Some(index))));
+        assert!(!routes.contains(&(
+            24,
+            Some("198.51.100.0".parse().unwrap()),
+            Some("10.94.0.254".parse().unwrap()),
+            Some(index)
+        )));
+        assert!(routes.contains(&(
+            32,
+            Some("203.0.113.77".parse().unwrap()),
+            Some("10.94.0.2".parse().unwrap()),
+            Some(index)
+        )));
+
+        cleanup_owned_overlay_routes("tincovrf0", &mut ownership.overlay)
+            .await
+            .unwrap();
+        cleanup_underlay_routes(&ownership.underlay).await.unwrap();
+        let routes = main_table_routes(&handle).await;
+        assert!(!routes.contains(&(24, Some("192.0.2.0".parse().unwrap()), None, Some(index))));
+        assert!(routes.contains(&(
+            24,
+            Some("192.0.2.0".parse().unwrap()),
+            Some("10.94.0.254".parse().unwrap()),
+            Some(index)
+        )));
+        assert!(routes.contains(&(
+            24,
+            Some("198.51.100.0".parse().unwrap()),
+            Some("10.94.0.254".parse().unwrap()),
+            Some(index)
+        )));
+        assert!(!routes.contains(&(24, Some("198.51.100.0".parse().unwrap()), None, Some(index))));
+        assert!(!routes.contains(&(
+            32,
+            Some("203.0.113.77".parse().unwrap()),
+            Some("10.94.0.2".parse().unwrap()),
+            Some(index)
+        )));
+        assert!(ownership.overlay.prefixes.is_empty());
+        let mut dumped = handle
+            .route()
+            .get(rtnetlink::packet_route::route::RouteMessage::default())
+            .execute();
+        let mut onlink_restored = false;
+        while let Some(route) = dumped.try_next().await.unwrap() {
+            if linux_route_matches_prefix(&route, &prefix)
+                && route.attributes.iter().any(|attribute| {
+                    matches!(
+                        attribute,
+                        rtnetlink::packet_route::route::RouteAttribute::Gateway(
+                            rtnetlink::packet_route::route::RouteAddress::Inet(gateway)
+                        ) if *gateway == administrator_gateway
+                    )
+                })
+            {
+                onlink_restored = route
+                    .header
+                    .flags
+                    .contains(rtnetlink::packet_route::route::RouteFlags::Onlink);
+            }
+        }
+        assert!(onlink_restored, "restoration must preserve ONLINK");
         drop(device);
         task.abort();
     }
@@ -5519,15 +6058,21 @@ mod builder_tests {
             .unwrap_err();
         assert!(!missing.to_string().is_empty());
         assert!(
-            install_overlay_routes("definitely-no-such-tinect-link", &[], &[])
-                .await
-                .is_err()
+            install_overlay_routes(
+                "definitely-no-such-tinect-link",
+                &[],
+                &[],
+                &mut routes::RouteInstallOwnership::default(),
+            )
+            .await
+            .is_err()
         );
-        assert!(
-            cleanup_overlay_routes("definitely-no-such-tinect-link", &[])
-                .await
-                .is_err()
-        );
+        cleanup_overlay_routes(
+            "definitely-no-such-tinect-link",
+            &routes::OverlayRouteOwnership::default(),
+        )
+        .await
+        .expect("an absent interface is idempotent route cleanup");
 
         let invalid_owned = routes::UnderlayRouteOwnership {
             routes: vec![routes::OwnedUnderlayRoute {

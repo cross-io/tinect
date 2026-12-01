@@ -1717,12 +1717,15 @@ impl Config {
                 }
             }
         }
-        for destination in self.path_policies.keys() {
+        for (destination, constraint) in &self.path_policies {
             if !self.peers.contains_key(destination) {
                 return Err(ConfigError::Invalid(format!(
                     "path policy destination {destination} is not a configured peer"
                 )));
             }
+            constraint.validate().map_err(|error| {
+                ConfigError::Invalid(format!("path policy for {destination}: {error}"))
+            })?;
         }
         for route in self.route_imports() {
             if route.candidates.is_empty() {
@@ -2197,6 +2200,12 @@ fn validate_path(
     path: &[String],
     peers: &BTreeMap<String, Peer>,
 ) -> Result<(), ConfigError> {
+    if path.len() > crate::circuit::MAX_OPEN_PATH_HOPS {
+        return Err(ConfigError::Invalid(format!(
+            "path to {dest} exceeds {} nodes",
+            crate::circuit::MAX_OPEN_PATH_HOPS
+        )));
+    }
     if path.len() < 2
         || path.first().map(String::as_str) != Some(local)
         || path.last().map(String::as_str) != Some(dest)
@@ -2906,6 +2915,36 @@ paths:
         configured
             .path_policies
             .insert("b".into(), crate::topology::PathConstraint::default());
+        assert!(configured.validate().is_ok());
+    }
+
+    #[test]
+    fn path_limits_match_the_open_protocol_boundary() {
+        let mut configured = config();
+        let mut path = (1..=15)
+            .map(|index| format!("relay-{index}"))
+            .collect::<Vec<_>>();
+        path.insert(0, "a".into());
+        path.push("b".into());
+        configured.peers.get_mut("b").unwrap().paths = vec![ConfiguredPath {
+            path,
+            override_routes: Vec::new(),
+            override_upstream_dns: None,
+        }];
+        let error = configured.validate().unwrap_err();
+        assert!(error.to_string().contains("exceeds 16 nodes"));
+
+        configured.peers.get_mut("b").unwrap().paths.clear();
+        configured.path_policies.insert(
+            "b".into(),
+            crate::topology::PathConstraint {
+                max_hops: Some(crate::circuit::MAX_OPEN_PATH_HOPS),
+                ..Default::default()
+            },
+        );
+        assert!(configured.validate().is_err());
+        configured.path_policies.get_mut("b").unwrap().max_hops =
+            Some(crate::circuit::MAX_OPEN_PATH_HOPS - 1);
         assert!(configured.validate().is_ok());
     }
 

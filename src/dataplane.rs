@@ -1001,27 +1001,22 @@ pub async fn apply_topology(
     incoming: &Link,
     advertisements: Vec<crate::topology::LinkStateAdvertisement>,
     topology: &Arc<RwLock<Topology>>,
-) -> Vec<crate::topology::LinkStateAdvertisement> {
+) -> crate::topology::TopologyApplyResult {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut accepted = Vec::new();
+    let mut result = crate::topology::TopologyApplyResult::default();
     {
         let mut database = topology.write().await;
-        database.prune(now);
+        result.generation_changed = database.prune(now);
         for advertisement in advertisements {
             let generation_before = database.generation();
             match database.apply(advertisement.clone(), now) {
-                // A refreshed LSA with the same neighbor/capacity set only
-                // advances the anti-replay sequence.  Reconcile and fanout
-                // only for records that actually change the path set, so a
-                // keepalive-driven advertisement stream cannot wake the
-                // control plane on every tick.
-                Ok(true) if database.generation() != generation_before => {
-                    accepted.push(advertisement)
+                Ok(true) => {
+                    result.generation_changed |= database.generation() != generation_before;
+                    result.fanout.push(advertisement);
                 }
-                Ok(true) => {}
                 Ok(false) => {}
                 Err(crate::topology::TopologyError::Replay) => {
                     tracing::debug!(
@@ -1036,7 +1031,7 @@ pub async fn apply_topology(
             }
         }
     }
-    accepted
+    result
 }
 
 /// Snapshot application is all-or-nothing for malformed records. A sender's
@@ -1046,17 +1041,23 @@ pub async fn apply_topology_snapshot(
     incoming: &Link,
     advertisements: Vec<crate::topology::LinkStateAdvertisement>,
     topology: &Arc<RwLock<Topology>>,
-) -> Result<Vec<crate::topology::LinkStateAdvertisement>, crate::topology::TopologyError> {
+) -> Result<crate::topology::TopologyApplyResult, crate::topology::TopologyError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let mut database = topology.write().await;
-    database.prune(now);
-    database.apply_snapshot(advertisements, now).map_err(|error| {
-        tracing::warn!(peer_name = %incoming.peer, peer_identity = %incoming.peer_identity, error = %error, "reliable topology snapshot rejected");
-        error
-    })
+    let generation_changed = database.prune(now);
+    database
+        .apply_snapshot(advertisements, now)
+        .map(|mut result| {
+            result.generation_changed |= generation_changed;
+            result
+        })
+        .map_err(|error| {
+            tracing::warn!(peer_name = %incoming.peer, peer_identity = %incoming.peer_identity, error = %error, "reliable topology snapshot rejected");
+            error
+        })
 }
 
 /// Connects a TUN device to a single authenticated Link. Routing policy is
@@ -4768,7 +4769,7 @@ mod path_mtu_tests {
     }
 
     #[tokio::test]
-    async fn topology_application_skips_refreshed_lsas_with_unchanged_path_sets() {
+    async fn topology_application_fans_out_refreshed_lsas_without_changing_generation() {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let key = identity::generate();
         let origin = identity::node_id(&key.verifying_key());
@@ -4799,25 +4800,18 @@ mod path_mtu_tests {
         let topology = Arc::new(tokio::sync::RwLock::new(
             crate::topology::Topology::default(),
         ));
-        assert_eq!(
-            apply_topology(&link, vec![first.clone()], &topology)
-                .await
-                .len(),
-            1
-        );
-        // A higher sequence with the identical neighbor set only advances
-        // anti-replay; it must not fan out to the control plane.
-        assert!(
-            apply_topology(&link, vec![refreshed], &topology)
-                .await
-                .is_empty()
-        );
-        // Replaying the older record is rejected without fanout.
-        assert!(
-            apply_topology(&link, vec![first], &topology)
-                .await
-                .is_empty()
-        );
+        let first_result = apply_topology(&link, vec![first.clone()], &topology).await;
+        assert_eq!(first_result.fanout.len(), 1);
+        assert!(first_result.generation_changed);
+        let generation = topology.read().await.generation();
+        let renewal = apply_topology(&link, vec![refreshed], &topology).await;
+        assert_eq!(renewal.fanout.len(), 1);
+        assert!(!renewal.generation_changed);
+        assert_eq!(topology.read().await.generation(), generation);
+        // Replaying the older record is rejected without fanout or a generation change.
+        let replay = apply_topology(&link, vec![first], &topology).await;
+        assert!(replay.fanout.is_empty());
+        assert!(!replay.generation_changed);
     }
 
     #[tokio::test]
@@ -5272,25 +5266,19 @@ mod path_mtu_tests {
         let topology = Arc::new(tokio::sync::RwLock::new(
             crate::topology::Topology::default(),
         ));
-        assert_eq!(
-            apply_topology(&link, vec![valid.clone()], &topology)
-                .await
-                .len(),
-            1
-        );
-        assert!(
-            apply_topology(&link, vec![valid.clone()], &topology)
-                .await
-                .is_empty()
-        );
+        let initial = apply_topology(&link, vec![valid.clone()], &topology).await;
+        assert_eq!(initial.fanout.len(), 1);
+        assert!(initial.generation_changed);
+        let generation = topology.read().await.generation();
+        let replay = apply_topology(&link, vec![valid.clone()], &topology).await;
+        assert!(replay.fanout.is_empty());
+        assert!(!replay.generation_changed);
 
         let expired =
             crate::topology::LinkStateAdvertisement::new(origin.clone(), &key, 2, 0, Vec::new());
-        assert!(
-            apply_topology(&link, vec![expired], &topology)
-                .await
-                .is_empty()
-        );
+        let expired_result = apply_topology(&link, vec![expired], &topology).await;
+        assert!(expired_result.fanout.is_empty());
+        assert!(!expired_result.generation_changed);
 
         let refreshed = crate::topology::LinkStateAdvertisement::new(
             origin.clone(),
@@ -5299,11 +5287,12 @@ mod path_mtu_tests {
             expires_at,
             Vec::new(),
         );
-        assert!(
-            apply_topology_snapshot(&link, vec![refreshed], &topology)
-                .await
-                .is_ok()
-        );
+        let refreshed = apply_topology_snapshot(&link, vec![refreshed], &topology)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.fanout.len(), 1);
+        assert!(!refreshed.generation_changed);
+        assert_eq!(topology.read().await.generation(), generation);
         let identity_mismatch = crate::topology::LinkStateAdvertisement::new(
             "00".repeat(16),
             &key,

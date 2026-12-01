@@ -254,11 +254,13 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             .await;
                             continue;
                         }
-                        let accepted =
+                        let result =
                             dataplane::apply_topology(link.as_ref(), advertisements, &topology)
                                 .await;
-                        if !accepted.is_empty() {
-                            fanout_topology_delta(link.instance(), accepted, &links).await;
+                        if !result.fanout.is_empty() {
+                            fanout_topology_delta(link.instance(), result.fanout, &links).await;
+                        }
+                        if result.generation_changed {
                             control_plane.opens.request_reconcile();
                         }
                     }
@@ -523,7 +525,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                         match dataplane::apply_topology_snapshot(link.as_ref(), complete, &topology)
                             .await
                         {
-                            Ok(accepted) => {
+                            Ok(result) => {
                                 topology_sync.applied(sync_id);
                                 if completed_snapshots.len() == RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS
                                 {
@@ -531,11 +533,10 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                 }
                                 completed_snapshots.push_back(sync_id);
                                 let became_ready = link.mark_topology_snapshot_received();
-                                let topology_changed = !accepted.is_empty();
-                                if topology_changed {
-                                    fanout_topology_delta(link.instance(), accepted, &links).await;
+                                if !result.fanout.is_empty() {
+                                    fanout_topology_delta(link.instance(), result.fanout, &links).await;
                                 }
-                                if became_ready || topology_changed {
+                                if became_ready || result.generation_changed {
                                     control_plane.opens.request_reconcile();
                                 }
                                 if !send_topology_snapshot_ack(link.as_ref(), sync_id).await {

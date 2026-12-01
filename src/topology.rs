@@ -6,13 +6,18 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ed25519_dalek::{Signer, Verifier};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     sync::Arc,
 };
 use thiserror::Error;
 use tokio::sync::Notify;
 
 pub const MAX_NEIGHBORS_PER_LSA: usize = 1024;
+pub const MAX_TOPOLOGY_LSAS: usize = 65_536;
+pub const MAX_TOPOLOGY_NEIGHBORS: usize = 262_144;
+const MAX_PATH_SEARCH_EXPANSIONS: usize = 65_536;
+const MAX_PATH_WAYPOINTS: usize = crate::circuit::MAX_OPEN_PATH_HOPS;
 
 fn node_bytes(value: &str) -> [u8; 16] {
     let mut out = [0; 16];
@@ -152,10 +157,52 @@ pub struct PathConstraint {
     pub max_hops: Option<usize>,
 }
 
+impl PathConstraint {
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .max_hops
+            .is_some_and(|hops| hops == 0 || hops >= crate::circuit::MAX_OPEN_PATH_HOPS)
+        {
+            return Err(format!(
+                "max_hops must be in 1..={}",
+                crate::circuit::MAX_OPEN_PATH_HOPS - 1
+            ));
+        }
+        for (field, nodes) in [
+            ("prefer_via", &self.prefer_via),
+            ("require_via", &self.require_via),
+            ("avoid", &self.avoid),
+        ] {
+            if nodes.len() > MAX_PATH_WAYPOINTS {
+                return Err(format!("{field} exceeds {MAX_PATH_WAYPOINTS} entries"));
+            }
+            let unique = nodes.iter().collect::<HashSet<_>>();
+            if unique.len() != nodes.len() {
+                return Err(format!("{field} contains duplicate nodes"));
+            }
+        }
+        Ok(())
+    }
+
+    fn effective_max_hops(&self) -> usize {
+        self.max_hops
+            .unwrap_or(crate::circuit::MAX_OPEN_PATH_HOPS - 1)
+            .clamp(1, crate::circuit::MAX_OPEN_PATH_HOPS - 1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputedPath {
     pub nodes: Vec<String>,
     pub cost: u64,
+}
+
+/// Result of accepting one topology batch. Renewals must propagate without
+/// waking consumers that only care about changes to the reachable path set.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TopologyApplyResult {
+    pub fanout: Vec<LinkStateAdvertisement>,
+    pub generation_changed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -165,6 +212,8 @@ pub struct Topology {
     /// These versions intentionally survive LSA refreshes and expiry so an
     /// old asynchronous capacity event can never move a path budget back.
     capacity_generations: HashMap<(String, String), u64>,
+    next_capacity_generation: u64,
+    neighbor_count: usize,
     generation: u64,
     /// Fired whenever the reachable path set may have changed.  Consumers
     /// (circuit workers, the reconciler) wait on this instead of polling the
@@ -182,21 +231,65 @@ pub enum TopologyError {
     Replay,
     #[error("topology origin cannot list itself as a neighbor")]
     SelfNeighbor,
+    #[error("topology advertisement contains a duplicate neighbor")]
+    DuplicateNeighbor,
+    #[error("topology capacity exhausted")]
+    Capacity,
 }
 
 impl Topology {
-    pub fn insert_local(&mut self, advertisement: LinkStateAdvertisement) {
+    fn check_admission(&self, advertisement: &LinkStateAdvertisement) -> Result<(), TopologyError> {
+        let unique = advertisement
+            .neighbors
+            .iter()
+            .map(|neighbor| &neighbor.node)
+            .collect::<HashSet<_>>();
+        if unique.len() != advertisement.neighbors.len() {
+            return Err(TopologyError::DuplicateNeighbor);
+        }
+        let previous = self.advertisements.get(&advertisement.origin);
+        if previous.is_none() && self.advertisements.len() >= MAX_TOPOLOGY_LSAS {
+            return Err(TopologyError::Capacity);
+        }
+        let projected = self
+            .neighbor_count
+            .saturating_sub(previous.map_or(0, |previous| previous.neighbors.len()))
+            .saturating_add(advertisement.neighbors.len());
+        if projected > MAX_TOPOLOGY_NEIGHBORS {
+            return Err(TopologyError::Capacity);
+        }
+        Ok(())
+    }
+
+    fn install_advertisement(&mut self, advertisement: LinkStateAdvertisement) {
+        self.neighbor_count = self
+            .neighbor_count
+            .saturating_sub(
+                self.advertisements
+                    .get(&advertisement.origin)
+                    .map_or(0, |previous| previous.neighbors.len()),
+            )
+            .saturating_add(advertisement.neighbors.len());
+        self.advertisements
+            .insert(advertisement.origin.clone(), advertisement);
+    }
+
+    pub fn insert_local(
+        &mut self,
+        advertisement: LinkStateAdvertisement,
+    ) -> Result<(), TopologyError> {
+        self.check_admission(&advertisement)?;
         let previous = self.advertisements.get(&advertisement.origin).cloned();
         let changed = self
             .advertisements
             .get(&advertisement.origin)
             .is_none_or(|previous| previous.neighbors != advertisement.neighbors);
         self.update_capacity_generations(&advertisement.origin, previous.as_ref(), &advertisement);
-        self.advertisements
-            .insert(advertisement.origin.clone(), advertisement);
+        self.install_advertisement(advertisement);
         if changed {
             self.bump_generation();
         }
+        Ok(())
     }
 
     pub fn generation(&self) -> u64 {
@@ -351,6 +444,7 @@ impl Topology {
                 "topology advertisement has too many neighbors".into(),
             ));
         }
+        self.check_admission(&advertisement)?;
         if self
             .advertisements
             .get(&advertisement.origin)
@@ -362,13 +456,17 @@ impl Topology {
         let changed = self
             .advertisements
             .get(&advertisement.origin)
-            .is_none_or(|previous| previous.neighbors != advertisement.neighbors);
+            .is_none_or(|previous| {
+                previous.expires_at <= now || previous.neighbors != advertisement.neighbors
+            });
         if let Some(previous) = previous
             .as_ref()
             .filter(|previous| previous.expires_at <= now)
         {
             for neighbor in &previous.neighbors {
                 self.bump_capacity_generation(&advertisement.origin, &neighbor.node);
+                self.capacity_generations
+                    .remove(&(advertisement.origin.clone(), neighbor.node.clone()));
             }
         }
         self.update_capacity_generations(
@@ -378,8 +476,7 @@ impl Topology {
                 .filter(|previous| previous.expires_at > now),
             &advertisement,
         );
-        self.advertisements
-            .insert(advertisement.origin.clone(), advertisement);
+        self.install_advertisement(advertisement);
         if changed {
             self.bump_generation();
         }
@@ -417,16 +514,20 @@ impl Topology {
                 .map(|candidate| candidate.inner_mtu);
             if previous_capacity != next_capacity {
                 self.bump_capacity_generation(origin, &neighbor);
+                if next_capacity.is_none() {
+                    self.capacity_generations
+                        .remove(&(origin.to_owned(), neighbor.clone()));
+                }
             }
         }
     }
 
     fn bump_capacity_generation(&mut self, origin: &str, neighbor: &str) {
-        let generation = self
-            .capacity_generations
-            .entry((origin.to_owned(), neighbor.to_owned()))
-            .or_insert(0);
-        *generation = generation.saturating_add(1).max(1);
+        self.next_capacity_generation = self.next_capacity_generation.saturating_add(1).max(1);
+        self.capacity_generations.insert(
+            (origin.to_owned(), neighbor.to_owned()),
+            self.next_capacity_generation,
+        );
     }
 
     /// Validate and install a complete topology Snapshot as one database
@@ -437,27 +538,22 @@ impl Topology {
         &mut self,
         advertisements: Vec<LinkStateAdvertisement>,
         now: u64,
-    ) -> Result<Vec<LinkStateAdvertisement>, TopologyError> {
+    ) -> Result<TopologyApplyResult, TopologyError> {
         let mut staged = self.clone();
-        let mut accepted = Vec::new();
+        let mut result = TopologyApplyResult::default();
         for advertisement in advertisements {
             let generation_before = staged.generation();
             match staged.apply(advertisement.clone(), now) {
-                // Only records that actually change the reachable path set
-                // (including capacity) are accepted for fanout and
-                // reconciliation.  A refreshed LSA with an identical
-                // neighbor/capacity set only advances the anti-replay
-                // sequence and must not wake the control plane.
-                Ok(true) if staged.generation() != generation_before => {
-                    accepted.push(advertisement)
+                Ok(true) => {
+                    result.generation_changed |= staged.generation() != generation_before;
+                    result.fanout.push(advertisement);
                 }
-                Ok(true) => {}
                 Ok(false) | Err(TopologyError::Expired) | Err(TopologyError::Replay) => {}
                 Err(error) => return Err(error),
             }
         }
         *self = staged;
-        Ok(accepted)
+        Ok(result)
     }
 
     pub fn prune(&mut self, now: u64) -> bool {
@@ -478,8 +574,11 @@ impl Topology {
             })
             .collect::<Vec<_>>();
         for (origin, neighbors) in expired {
+            self.neighbor_count = self.neighbor_count.saturating_sub(neighbors.len());
             for neighbor in neighbors {
                 self.bump_capacity_generation(&origin, &neighbor);
+                self.capacity_generations
+                    .remove(&(origin.clone(), neighbor));
             }
         }
         self.advertisements
@@ -498,12 +597,16 @@ impl Topology {
         constraint: &PathConstraint,
         now: u64,
     ) -> Option<ComputedPath> {
-        let max_hops = constraint.max_hops.unwrap_or(16).max(1);
+        let max_hops = constraint.effective_max_hops();
         let forbidden = constraint.avoid.iter().cloned().collect::<HashSet<_>>();
         if forbidden.contains(source) || forbidden.contains(destination) {
             return None;
         }
-        let mut candidates = Vec::new();
+        if constraint.prefer_via.is_empty() && constraint.require_via.is_empty() {
+            return self.dijkstra(source, destination, now, max_hops, &forbidden);
+        }
+        let mut best = None;
+        let mut expansions = 0_usize;
         let mut visited = HashSet::from([source.to_owned()]);
         let mut nodes = vec![source.to_owned()];
         self.walk(
@@ -516,21 +619,60 @@ impl Topology {
             &mut visited,
             &mut nodes,
             0,
-            &mut candidates,
+            &mut best,
+            &mut expansions,
         );
-        candidates.into_iter().min_by_key(|path| {
-            let preferred_missing = constraint
-                .prefer_via
-                .iter()
-                .filter(|node| !path.nodes.contains(node))
-                .count();
-            (
-                preferred_missing,
-                path.cost,
-                path.nodes.len(),
-                path.nodes.clone(),
-            )
-        })
+        best
+    }
+
+    fn dijkstra(
+        &self,
+        source: &str,
+        destination: &str,
+        now: u64,
+        max_hops: usize,
+        forbidden: &HashSet<String>,
+    ) -> Option<ComputedPath> {
+        // Heap entries and the best table use the same deterministic ordering:
+        // cost, hop count, then the complete node sequence.
+        let initial = vec![source.to_owned()];
+        let mut heap = BinaryHeap::from([Reverse((0_u64, initial.len(), initial.clone()))]);
+        let mut best = HashMap::from([(source.to_owned(), (0_u64, initial.len(), initial))]);
+        while let Some(Reverse((cost, _, nodes))) = heap.pop() {
+            let current = nodes.last().expect("nonempty path");
+            if best.get(current) != Some(&(cost, nodes.len(), nodes.clone())) {
+                continue;
+            }
+            if current == destination {
+                return Some(ComputedPath { nodes, cost });
+            }
+            if nodes.len().saturating_sub(1) >= max_hops {
+                continue;
+            }
+            let Some(advertisement) = self.advertisements.get(current) else {
+                continue;
+            };
+            if advertisement.expires_at <= now {
+                continue;
+            }
+            for neighbor in &advertisement.neighbors {
+                if forbidden.contains(&neighbor.node) || nodes.contains(&neighbor.node) {
+                    continue;
+                }
+                let mut next = nodes.clone();
+                next.push(neighbor.node.clone());
+                let next_cost = cost.saturating_add(u64::from(neighbor.cost));
+                let rank = (next_cost, next.len(), next.clone());
+                if best
+                    .get(&neighbor.node)
+                    .is_none_or(|current_best| rank < *current_best)
+                {
+                    best.insert(neighbor.node.clone(), rank.clone());
+                    heap.push(Reverse(rank));
+                }
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -545,18 +687,48 @@ impl Topology {
         visited: &mut HashSet<String>,
         nodes: &mut Vec<String>,
         cost: u64,
-        candidates: &mut Vec<ComputedPath>,
+        best: &mut Option<ComputedPath>,
+        expansions: &mut usize,
     ) {
+        if *expansions >= MAX_PATH_SEARCH_EXPANSIONS {
+            return;
+        }
+        *expansions += 1;
+        if let Some(incumbent) = best.as_ref() {
+            let missing = constraint
+                .prefer_via
+                .iter()
+                .filter(|node| !nodes.contains(node))
+                .count();
+            let best_missing = constraint
+                .prefer_via
+                .iter()
+                .filter(|node| !incumbent.nodes.contains(node))
+                .count();
+            if missing > best_missing
+                || (missing == best_missing && cost > incumbent.cost)
+                || (missing == best_missing
+                    && cost == incumbent.cost
+                    && nodes.len() >= incumbent.nodes.len())
+            {
+                return;
+            }
+        }
         if current == destination {
             if constraint
                 .require_via
                 .iter()
                 .all(|node| nodes.contains(node))
             {
-                candidates.push(ComputedPath {
+                let candidate = ComputedPath {
                     nodes: nodes.clone(),
                     cost,
-                });
+                };
+                if best.as_ref().is_none_or(|incumbent| {
+                    path_rank(constraint, &candidate) < path_rank(constraint, incumbent)
+                }) {
+                    *best = Some(candidate);
+                }
             }
             return;
         }
@@ -569,7 +741,9 @@ impl Topology {
         if advertisement.expires_at <= now {
             return;
         }
-        for neighbor in &advertisement.neighbors {
+        let mut neighbors = advertisement.neighbors.iter().collect::<Vec<_>>();
+        neighbors.sort_by(|left, right| left.node.cmp(&right.node));
+        for neighbor in neighbors {
             if forbidden.contains(&neighbor.node) || !visited.insert(neighbor.node.clone()) {
                 continue;
             }
@@ -583,13 +757,27 @@ impl Topology {
                 forbidden,
                 visited,
                 nodes,
-                cost + u64::from(neighbor.cost),
-                candidates,
+                cost.saturating_add(u64::from(neighbor.cost)),
+                best,
+                expansions,
             );
             nodes.pop();
             visited.remove(&neighbor.node);
         }
     }
+}
+
+fn path_rank(constraint: &PathConstraint, path: &ComputedPath) -> (usize, u64, usize, Vec<String>) {
+    (
+        constraint
+            .prefer_via
+            .iter()
+            .filter(|node| !path.nodes.contains(node))
+            .count(),
+        path.cost,
+        path.nodes.len(),
+        path.nodes.clone(),
+    )
 }
 
 fn dot_node_label(identity: &str, name: Option<&str>) -> String {
@@ -725,13 +913,15 @@ mod tests {
         let key = crate::identity::generate();
         let identity = node_id(&key.verifying_key());
         let mut topology = Topology::default();
-        topology.insert_local(LinkStateAdvertisement::new(
-            identity.clone(),
-            &key,
-            1,
-            100,
-            vec![],
-        ));
+        topology
+            .insert_local(LinkStateAdvertisement::new(
+                identity.clone(),
+                &key,
+                1,
+                100,
+                vec![],
+            ))
+            .unwrap();
 
         let dot =
             topology.dot_with_names(1, |node| (node == identity).then_some("edge-a".to_owned()));
@@ -819,7 +1009,8 @@ mod tests {
             .unwrap();
         assert_eq!(topology.capacity_generation(&a_id, &b_id), 1);
         topology.apply(advertisement(2, 100, vec![]), 1).unwrap();
-        assert_eq!(topology.capacity_generation(&a_id, &b_id), 2);
+        assert_eq!(topology.capacity_generations.len(), 0);
+        assert_eq!(topology.capacity_generation(&a_id, &b_id), 0);
         topology
             .apply(advertisement(3, 100, vec![edge()]), 1)
             .unwrap();
@@ -845,7 +1036,8 @@ mod tests {
             )
             .unwrap();
         assert!(topology.prune(2));
-        assert_eq!(topology.capacity_generation(&a_id, &b_id), 2);
+        assert!(topology.capacity_generations.is_empty());
+        assert_eq!(topology.capacity_generation(&a_id, &b_id), 0);
         topology
             .apply(
                 LinkStateAdvertisement::new(a_id.clone(), &a, 2, 10, vec![edge()]),
@@ -1087,24 +1279,197 @@ mod tests {
     }
 
     #[test]
+    fn topology_admission_is_bounded_but_existing_origins_can_renew() {
+        let key = crate::identity::generate();
+        let peer = crate::identity::generate();
+        let origin = node_id(&key.verifying_key());
+        let peer_id = node_id(&peer.verifying_key());
+        let advertisement = |sequence| {
+            LinkStateAdvertisement::new(
+                origin.clone(),
+                &key,
+                sequence,
+                100,
+                vec![LinkMetric {
+                    node: peer_id.clone(),
+                    cost: 1,
+                    inner_mtu: 1200,
+                }],
+            )
+        };
+        let mut topology = Topology::default();
+        topology.apply(advertisement(1), 1).unwrap();
+        let filler = advertisement(1);
+        for index in 0..MAX_TOPOLOGY_LSAS - 1 {
+            let mut duplicate = filler.clone();
+            duplicate.origin = format!("{index:032x}");
+            topology
+                .advertisements
+                .insert(duplicate.origin.clone(), duplicate);
+        }
+        assert_eq!(topology.advertisements.len(), MAX_TOPOLOGY_LSAS);
+        let unrelated = crate::identity::generate();
+        let unrelated_lsa = LinkStateAdvertisement::new(
+            node_id(&unrelated.verifying_key()),
+            &unrelated,
+            1,
+            100,
+            vec![],
+        );
+        assert_eq!(
+            topology.apply(unrelated_lsa, 1),
+            Err(TopologyError::Capacity)
+        );
+        assert!(topology.apply(advertisement(2), 1).unwrap());
+        topology.neighbor_count = MAX_TOPOLOGY_NEIGHBORS;
+        assert!(topology.apply(advertisement(3), 1).unwrap());
+        let enlarged = LinkStateAdvertisement::new(
+            origin.clone(),
+            &key,
+            4,
+            100,
+            vec![
+                LinkMetric {
+                    node: peer_id.clone(),
+                    cost: 1,
+                    inner_mtu: 1200,
+                },
+                LinkMetric {
+                    node: node_id(&unrelated.verifying_key()),
+                    cost: 1,
+                    inner_mtu: 1200,
+                },
+            ],
+        );
+        assert_eq!(topology.apply(enlarged, 1), Err(TopologyError::Capacity));
+    }
+
+    #[test]
+    fn duplicate_neighbors_and_snapshot_admission_fail_atomically() {
+        let key = crate::identity::generate();
+        let peer = crate::identity::generate();
+        let origin = node_id(&key.verifying_key());
+        let peer_id = node_id(&peer.verifying_key());
+        let edge = || LinkMetric {
+            node: peer_id.clone(),
+            cost: 1,
+            inner_mtu: 1200,
+        };
+        let mut topology = Topology::default();
+        assert_eq!(
+            topology.apply(
+                LinkStateAdvertisement::new(origin.clone(), &key, 1, 100, vec![edge(), edge()],),
+                1,
+            ),
+            Err(TopologyError::DuplicateNeighbor)
+        );
+        assert!(topology.advertisements.is_empty());
+        let valid = LinkStateAdvertisement::new(origin, &key, 1, 100, vec![]);
+        topology.neighbor_count = MAX_TOPOLOGY_NEIGHBORS;
+        assert_eq!(
+            topology.apply_snapshot(
+                vec![valid, {
+                    let peer_key = crate::identity::generate();
+                    LinkStateAdvertisement::new(
+                        node_id(&peer_key.verifying_key()),
+                        &peer_key,
+                        1,
+                        100,
+                        vec![edge()],
+                    )
+                }],
+                1
+            ),
+            Err(TopologyError::Capacity)
+        );
+        assert!(topology.advertisements.is_empty());
+        assert_eq!(topology.neighbor_count, MAX_TOPOLOGY_NEIGHBORS);
+    }
+
+    #[test]
+    fn dense_constrained_search_has_a_fixed_work_bound() {
+        let keys = (0..22)
+            .map(|_| crate::identity::generate())
+            .collect::<Vec<_>>();
+        let ids = keys
+            .iter()
+            .map(|key| node_id(&key.verifying_key()))
+            .collect::<Vec<_>>();
+        let mut topology = Topology::default();
+        for (index, key) in keys.iter().enumerate() {
+            let neighbors = ids
+                .iter()
+                .skip(index + 1)
+                .map(|node| LinkMetric {
+                    node: node.clone(),
+                    cost: 1,
+                    inner_mtu: 1200,
+                })
+                .collect();
+            topology
+                .apply(
+                    LinkStateAdvertisement::new(ids[index].clone(), key, 1, 100, neighbors),
+                    1,
+                )
+                .unwrap();
+        }
+        assert!(
+            topology
+                .best_path(
+                    &ids[0],
+                    ids.last().unwrap(),
+                    &PathConstraint {
+                        require_via: vec![node_id(&crate::identity::generate().verifying_key())],
+                        ..Default::default()
+                    },
+                    1,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn path_constraints_validate_hops_and_waypoints() {
+        assert!(PathConstraint::default().validate().is_ok());
+        for max_hops in [Some(0), Some(crate::circuit::MAX_OPEN_PATH_HOPS)] {
+            assert!(
+                PathConstraint {
+                    max_hops,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        assert!(
+            PathConstraint {
+                prefer_via: vec!["duplicate".into(), "duplicate".into()],
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn default_cost_is_one() {
         assert_eq!(default_cost(), 1);
     }
 
     #[test]
-    fn unchanged_lsa_refresh_is_not_accepted_for_fanout() {
+    fn unchanged_lsa_refresh_fans_out_without_waking_reconciliation() {
         let key = crate::identity::generate();
         let origin = node_id(&key.verifying_key());
         let mut topology = Topology::default();
         let first = LinkStateAdvertisement::new(origin.clone(), &key, 1, 100, vec![]);
         let refreshed = LinkStateAdvertisement::new(origin, &key, 2, 100, vec![]);
-        let accepted = topology.apply_snapshot(vec![first], 1).unwrap();
-        assert_eq!(accepted.len(), 1);
-        // The refreshed LSA has an identical neighbor/capacity set: it only
-        // advances the anti-replay sequence, so it must not be returned for
-        // fanout or wake the reconciler.
-        let accepted = topology.apply_snapshot(vec![refreshed], 1).unwrap();
-        assert!(accepted.is_empty());
-        assert_eq!(topology.generation(), 1);
+        let result = topology.apply_snapshot(vec![first], 1).unwrap();
+        assert_eq!(result.fanout.len(), 1);
+        assert!(result.generation_changed);
+        let generation = topology.generation();
+        let result = topology.apply_snapshot(vec![refreshed], 1).unwrap();
+        assert_eq!(result.fanout.len(), 1);
+        assert!(!result.generation_changed);
+        assert_eq!(topology.generation(), generation);
     }
 }

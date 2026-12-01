@@ -5674,14 +5674,12 @@ mod builder_tests {
                 .await
                 .is_err()
         );
-        assert!(
-            cleanup_overlay_routes(
-                "definitely-no-such-tinect-link",
-                &routes::OverlayRouteOwnership::default(),
-            )
-            .await
-            .is_ok()
-        );
+        cleanup_overlay_routes(
+            "definitely-no-such-tinect-link",
+            &routes::OverlayRouteOwnership::default(),
+        )
+        .await
+        .expect("an absent interface is idempotent route cleanup");
 
         let invalid_owned = routes::UnderlayRouteOwnership {
             routes: vec![routes::OwnedUnderlayRoute {

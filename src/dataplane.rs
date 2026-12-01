@@ -5332,7 +5332,7 @@ mod path_mtu_tests {
                 if snapshot.acl_rejections.contains_key("dns:malformed_query")
                     && snapshot
                         .acl_rejections
-                        .contains_key("egress:dns_no_allowed_routes")
+                        .contains_key("egress:dns_allowed_route_denied")
                     && snapshot
                         .acl_rejections
                         .contains_key("fake_ip:envelope_on_dns")

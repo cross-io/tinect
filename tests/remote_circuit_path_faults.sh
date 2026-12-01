@@ -8,6 +8,7 @@ BIN="${BIN:-$PWD/target/release/tinect}"
 WORK="${WORK:-$PWD/target/test-work/circuit-path-faults}"
 TINECT_NS_PREFIX="${TINECT_NS_PREFIX:-tinect-circuit-path-faults}"
 TINECT_TEST_TIMING_PROFILE="${TINECT_TEST_TIMING_PROFILE:-circuit-fast}"
+REMOTE_RUST_LOG="${REMOTE_RUST_LOG:-tinect=debug}"
 source "$PWD/tests/lib/remote.sh"
 
 remote_init "$WORK"

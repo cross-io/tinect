@@ -7,6 +7,7 @@ BIN="${BIN:-$PWD/target/release/tinect}"
 WORK="${WORK:-$PWD/target/test-work/topology-renewal}"
 TINECT_NS_PREFIX="${TINECT_NS_PREFIX:-tinect-topology-renewal}"
 TINECT_TEST_TIMING_PROFILE="${TINECT_TEST_TIMING_PROFILE:-topology-fast}"
+REMOTE_RUST_LOG="${REMOTE_RUST_LOG:-tinect=debug}"
 source "$PWD/tests/lib/remote.sh"
 
 remote_init "$WORK"

@@ -161,10 +161,13 @@ Failed synchronization publishes retained ownership to the same shutdown ledger
 as successful synchronization.
 
 Cleanup attempts every owned item and reports aggregate failures. Already-absent
-objects are idempotent success. Startup rollback preserves the original failure
-and records cleanup failure, while normal shutdown records and returns cleanup
-failure. macOS exit NAT uses an instance-specific anchor derived from the
-effective TUN name.
+objects are idempotent success. A failed cleanup retains the full owner and TUN
+and retries with bounded backoff until recovery completes; it must not return
+and drop the only handle capable of restoring predecessors. Startup rollback
+preserves the original startup failure while recovery completes. Normal shutdown
+records the most recent cleanup failure and remains in degraded shutdown while
+cleanup is still unable to complete. macOS exit NAT uses an instance-specific
+anchor derived from the effective TUN name.
 
 ### 5. UDP socket-pool notification
 

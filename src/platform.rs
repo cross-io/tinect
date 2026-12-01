@@ -5229,10 +5229,10 @@ mod tests {
         let task = tokio::spawn(connection);
         let index = test_link_index(&handle, "tincovrf0").await;
         add_default_route(&handle, "10.94.0.2".parse().unwrap(), index).await;
-        // The first prefix succeeds and displaces an administrator route. The
-        // second prefix then fails, forcing cleanup of the partial install.
+        // The first two prefixes displace administrator routes. The third
+        // prefix then fails, forcing cleanup of the partial install.
         std::fs::write("/proc/sys/net/ipv6/conf/tincovrf0/disable_ipv6", "1").unwrap();
-        let administrator_index = test_link_index(&handle, "lo").await;
+        let administrator_gateway: std::net::Ipv4Addr = "10.94.0.254".parse().unwrap();
         let prefix = "192.0.2.0/24".parse().unwrap();
         let restore_only_prefix = "198.51.100.0/24".parse().unwrap();
         let prefixes: Vec<IpNet> = vec![
@@ -5246,7 +5246,8 @@ mod tests {
             };
             let mut route = RouteMessageBuilder::<std::net::Ipv4Addr>::new()
                 .destination_prefix(address, prefix.prefix_len())
-                .output_interface(administrator_index)
+                .gateway(administrator_gateway)
+                .output_interface(index)
                 .build();
             route.header.flags = rtnetlink::packet_route::route::RouteFlags::Onlink;
             handle.route().add(route).execute().await.unwrap();
@@ -5282,8 +5283,8 @@ mod tests {
         assert!(!routes.contains(&(
             24,
             Some("198.51.100.0".parse().unwrap()),
-            None,
-            Some(administrator_index)
+            Some("10.94.0.254".parse().unwrap()),
+            Some(index)
         )));
         assert!(routes.contains(&(
             32,
@@ -5301,14 +5302,14 @@ mod tests {
         assert!(routes.contains(&(
             24,
             Some("192.0.2.0".parse().unwrap()),
-            None,
-            Some(administrator_index)
+            Some("10.94.0.254".parse().unwrap()),
+            Some(index)
         )));
         assert!(routes.contains(&(
             24,
             Some("198.51.100.0".parse().unwrap()),
-            None,
-            Some(administrator_index)
+            Some("10.94.0.254".parse().unwrap()),
+            Some(index)
         )));
         assert!(!routes.contains(&(24, Some("198.51.100.0".parse().unwrap()), None, Some(index))));
         assert!(!routes.contains(&(
@@ -5328,8 +5329,9 @@ mod tests {
                 && route.attributes.iter().any(|attribute| {
                     matches!(
                         attribute,
-                        rtnetlink::packet_route::route::RouteAttribute::Oif(index)
-                            if *index == administrator_index
+                        rtnetlink::packet_route::route::RouteAttribute::Gateway(
+                            rtnetlink::packet_route::route::RouteAddress::Inet(gateway)
+                        ) if *gateway == administrator_gateway
                     )
                 })
             {

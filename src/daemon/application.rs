@@ -629,7 +629,7 @@ async fn up_loaded(
     }
     tracing::info!(node = %c.id, status_socket = %socket, listen = %c.listen, "daemon started");
     shutdown.await;
-    let mut daemon_result: Result<()> = Ok(());
+    // Shutdown must retain cleanup ownership until recovery completes.
     {
         let mut daemon = state.write().await;
         daemon.status.shutting_down = true;
@@ -662,11 +662,10 @@ async fn up_loaded(
     {
         tracing::warn!(error = %error, "pre_down hook failed");
     }
-    if let Err(error) = network_resources.cleanup().await {
-        state.write().await.status.last_shutdown_error = Some(error.clone());
-        daemon_result = Err(anyhow::anyhow!("cleaning up daemon resources: {error}"));
+    network_resources.cleanup_until_complete().await;
+    if let Some(error) = network_resources.last_cleanup_error() {
+        state.write().await.status.last_shutdown_error = Some(error.to_owned());
     }
-    daemon_result?;
     Ok(())
 }
 

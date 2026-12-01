@@ -64,7 +64,10 @@ overridden by `runtime.status_socket`). It requires root privileges; to review o
 when there is only one daemon in the default directory), `tinect status <config>`, `tinect status
 --node <node-id>` or ` tinect status --socket <path>` to query it; sending ` Ctrl-C` will cancel the
 supervised task and clean up network resources; `runtime.shutdown_timeout_secs` can set the upper
-limit for waiting for task exit (default 10 seconds, range 1..=60).
+limit for waiting for task exit (default 10 seconds, range 1..=60). After tasks stop, cleanup uses
+bounded backoff and retains the resource owner and TUN until it completes. A persistent cleanup
+failure keeps the daemon in degraded shutdown with the failure recorded, rather than discarding
+route predecessors merely to let the process exit.
 
 `status` will return Link health/failure reason, current Circuit path, number of flows, number of
 known topology nodes and topology generation, as well as the number of supervised tasks, whether it

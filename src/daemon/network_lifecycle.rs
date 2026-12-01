@@ -130,6 +130,9 @@ pub(crate) struct NetworkResources {
     route_operations: RouteOperations,
     managed_overlay_routes: Arc<tokio::sync::RwLock<HashSet<ipnet::IpNet>>>,
     overlay_routes: Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>>,
+    last_cleanup_error: Option<String>,
+    #[cfg(test)]
+    route_cleanup_hook: Option<Arc<dyn Fn() -> Option<platform::PlatformError> + Send + Sync>>,
 }
 
 impl Default for NetworkResources {
@@ -147,6 +150,9 @@ impl Default for NetworkResources {
             route_operations: RouteOperations::new(overlay_routes.clone()),
             managed_overlay_routes: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             overlay_routes,
+            last_cleanup_error: None,
+            #[cfg(test)]
+            route_cleanup_hook: None,
         }
     }
 }
@@ -164,6 +170,32 @@ impl NetworkResources {
         &self,
     ) -> Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>> {
         self.overlay_routes.clone()
+    }
+
+    pub(crate) fn last_cleanup_error(&self) -> Option<&str> {
+        self.last_cleanup_error.as_deref()
+    }
+
+    /// Keep the resource owner alive until recovery actually completes. A
+    /// shutdown error is not permission to silently forget unreachable routes.
+    pub(crate) async fn cleanup_until_complete(&mut self) {
+        let mut attempts = 0_u64;
+        loop {
+            match self.cleanup().await {
+                Ok(()) => return,
+                Err(error) => {
+                    attempts = attempts.saturating_add(1);
+                    tracing::warn!(
+                        attempts,
+                        %error,
+                        "resource cleanup failed; retaining ownership and retrying"
+                    );
+                    self.last_cleanup_error = Some(error);
+                    let delay = std::time::Duration::from_millis(attempts.min(4) * 250);
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
     }
 
     pub(crate) async fn cleanup(&mut self) -> Result<(), String> {
@@ -218,7 +250,15 @@ impl NetworkResources {
                 let mut current = self.overlay_routes.write().await;
                 std::mem::take(&mut *current)
             };
-            match platform::cleanup_owned_overlay_routes(&tun_name, &mut ownership).await {
+            #[cfg(test)]
+            let injected_error = self.route_cleanup_hook.as_ref().and_then(|hook| hook());
+            #[cfg(not(test))]
+            let injected_error = None;
+            let cleanup_result = match injected_error {
+                Some(error) => Err(error),
+                None => platform::cleanup_owned_overlay_routes(&tun_name, &mut ownership).await,
+            };
+            match cleanup_result {
                 Ok(()) => {
                     self.managed_overlay_routes.write().await.clear();
                 }
@@ -255,11 +295,9 @@ impl NetworkResources {
         {
             failures.push(error);
         }
-        if let Err(error) = self.cleanup().await {
-            failures.push(error);
-        }
+        self.cleanup_until_complete().await;
         if !failures.is_empty() {
-            tracing::error!(error = %failures.join("; "), "startup rollback left resources behind");
+            tracing::error!(error = %failures.join("; "), "startup rollback completed after supervision errors");
         }
     }
 }
@@ -567,6 +605,82 @@ mod tests {
         drop(operation);
         resources.cleanup().await.unwrap();
         assert!(has_route_via(&handle, prefix, administrator).await);
+        connection_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cleanup_retries_before_releasing_routes_and_tun() {
+        use futures_util::TryStreamExt as _;
+        if unsafe { libc::geteuid() } != 0
+            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+        {
+            return;
+        }
+        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        let device = platform::create_tun(&tinect::config::TunConfig {
+            enabled: true,
+            name: "tnctrecl0".into(),
+            addresses: vec!["10.91.0.1/32".parse().unwrap()],
+            mtu: 1280,
+            clamp_mss: true,
+        })
+        .unwrap();
+        let name = device.name().unwrap();
+        let (connection, handle, _) = rtnetlink::new_connection().unwrap();
+        let connection_task = tokio::spawn(connection);
+        let administrator = handle
+            .link()
+            .get()
+            .match_name("lo".into())
+            .execute()
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .header
+            .index;
+        let prefix: ipnet::IpNet = "198.51.100.0/24".parse().unwrap();
+        handle
+            .route()
+            .add(
+                rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+                    .destination_prefix("198.51.100.0".parse().unwrap(), 24)
+                    .output_interface(administrator)
+                    .build(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let mut resources = NetworkResources {
+            tun_device: Some(device.clone()),
+            tun_name: Some(name.clone()),
+            ..Default::default()
+        };
+        let (_, result) = resources
+            .route_operations()
+            .install(&name, &[prefix], &[])
+            .wait()
+            .await;
+        result.unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_for_hook = attempts.clone();
+        resources.route_cleanup_hook = Some(Arc::new(move || {
+            (attempts_for_hook.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0).then(|| {
+                platform::PlatformError::Command("injected transient cleanup failure".into())
+            })
+        }));
+        resources.cleanup_until_complete().await;
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(resources.tun_device.is_none());
+        assert!(resources.overlay_routes.read().await.prefixes().is_empty());
+        assert!(has_route_via(&handle, prefix, administrator).await);
+        assert!(
+            resources
+                .last_cleanup_error()
+                .is_some_and(|error| error.contains("injected transient cleanup failure"))
+        );
         connection_task.abort();
     }
 }

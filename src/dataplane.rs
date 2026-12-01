@@ -5353,7 +5353,13 @@ mod path_mtu_tests {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            let snapshot = metrics.snapshot();
+            panic!(
+                "secure receive assertions did not converge: {error}; tun_tx_packets={} acl_rejections={:?}",
+                snapshot.dataplane.tun_tx_packets, snapshot.acl_rejections
+            )
+        });
 
         server_link.close("secure receive test complete");
         client_link.close("secure receive test complete");

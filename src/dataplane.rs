@@ -5175,7 +5175,15 @@ mod path_mtu_tests {
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let context = super::SecureReceiveContext {
             identity: Arc::new(identity::generate()),
-            egress: EgressPolicy::allow_all_for_test(metrics.clone()),
+            egress: {
+                let mut policy = EgressPolicy::allow_all_for_test(metrics.clone());
+                policy.allowed_routes = Arc::new(vec![crate::config::AllowedRoute {
+                    allow: vec!["192.0.2.7/32".parse().unwrap()],
+                    deny: Vec::new(),
+                    r#for: crate::config::RouteSourceSelector::Keyword("any_inc_unknown".into()),
+                }]);
+                policy
+            },
             source_policy: SourceAddressPolicy::default(),
             metrics: metrics.clone(),
             authorizations,

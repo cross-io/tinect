@@ -239,6 +239,9 @@ pub enum TopologyError {
 
 impl Topology {
     fn check_admission(&self, advertisement: &LinkStateAdvertisement) -> Result<(), TopologyError> {
+        if advertisement.neighbors.len() > MAX_NEIGHBORS_PER_LSA {
+            return Err(TopologyError::Capacity);
+        }
         let unique = advertisement
             .neighbors
             .iter()
@@ -1508,6 +1511,41 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn local_lsa_enforces_the_same_per_lsa_neighbor_limit_as_remote_admission() {
+        let key = crate::identity::generate();
+        let origin = node_id(&key.verifying_key());
+        let neighbors = (0..=MAX_NEIGHBORS_PER_LSA)
+            .map(|index| LinkMetric {
+                node: format!("{index:032x}"),
+                cost: 1,
+                inner_mtu: 1200,
+            })
+            .collect::<Vec<_>>();
+        let mut topology = Topology::default();
+        topology
+            .insert_local(LinkStateAdvertisement::new(
+                origin.clone(),
+                &key,
+                1,
+                100,
+                neighbors[..MAX_NEIGHBORS_PER_LSA].to_vec(),
+            ))
+            .unwrap();
+        let generation = topology.generation();
+        let capacity_entries = topology.capacity_generations.len();
+        let neighbor_count = topology.neighbor_count;
+        let before = topology.active_advertisements(1);
+        assert_eq!(
+            topology.insert_local(LinkStateAdvertisement::new(origin, &key, 2, 100, neighbors)),
+            Err(TopologyError::Capacity)
+        );
+        assert_eq!(topology.generation(), generation);
+        assert_eq!(topology.capacity_generations.len(), capacity_entries);
+        assert_eq!(topology.neighbor_count, neighbor_count);
+        assert_eq!(topology.active_advertisements(1), before);
     }
 
     #[test]

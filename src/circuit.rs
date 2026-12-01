@@ -684,6 +684,21 @@ impl Router {
         {
             return Err(CircuitError::Rebinding);
         }
+        let conflicting_reverse = self
+            .relay_labels
+            .read()
+            .expect("relay label table lock")
+            .get(&binding.outgoing.instance())
+            .and_then(|table| {
+                table
+                    .read()
+                    .expect("reverse relay label lock")
+                    .forward(binding.circuit_id)
+            })
+            .is_some_and(|existing| existing.outgoing.instance() != incoming.instance());
+        if conflicting_reverse {
+            return Err(CircuitError::Rebinding);
+        }
         let forward = self.relay_labels_for(incoming.instance());
         forward
             .write()
@@ -858,37 +873,42 @@ impl Router {
             .map_err(|_| CircuitError::Denied)?;
         let rejected = {
             let _commit = self.relay_commit.write().expect("relay commit lock");
-            let matched = self
-                .binding_state
-                .read()
-                .expect("binding state lock")
+            let state = self.binding_state.read().expect("binding state lock");
+            let mut candidates = state
                 .bindings
                 .iter()
-                .find_map(|((incoming_instance, bound_circuit), binding)| {
-                    (*bound_circuit == circuit_id
+                .filter(|((_, bound_circuit), binding)| {
+                    *bound_circuit == circuit_id
                         && binding
                             .outgoing
                             .as_ref()
-                            .is_some_and(|outgoing| outgoing.instance() == outgoing_instance))
-                    .then(|| {
-                        (
-                            *incoming_instance,
-                            binding.path.clone(),
-                            binding.outgoing.clone(),
-                        )
-                    })
+                            .is_some_and(|outgoing| outgoing.instance() == outgoing_instance)
+                })
+                .map(|((incoming_instance, _), binding)| {
+                    let downstream = binding
+                        .path
+                        .iter()
+                        .position(|node| node == &self.local)
+                        .and_then(|position| binding.path.get(position + 1..));
+                    (
+                        downstream.is_some_and(|suffix| suffix.contains(&signer)),
+                        *incoming_instance,
+                        binding.outgoing.clone(),
+                    )
                 });
-            let Some((incoming_instance, path, outgoing)) = matched else {
+            let Some((authorized, incoming_instance, outgoing)) = candidates.next() else {
                 return Ok(None);
             };
-            let authorized = path
-                .iter()
-                .position(|node| node == &self.local)
-                .and_then(|position| path.get(position + 1..))
-                .is_some_and(|suffix| suffix.contains(&signer));
             if !authorized {
                 return Err(CircuitError::Denied);
             }
+            if candidates.next().is_some() {
+                return Err(CircuitError::Rebinding);
+            }
+            // The filtered iterator also borrows the read guard. Release both
+            // before reacquiring the binding state for the exact mutation.
+            drop(candidates);
+            drop(state);
             let outgoing = outgoing.expect("matched bindings always have a relay next hop");
             let previous = self
                 .relay_labels
@@ -903,6 +923,12 @@ impl Router {
                         .map(|binding| binding.outgoing)
                 })
                 .or_else(|| self.links.by_instance(incoming_instance));
+            if previous
+                .as_ref()
+                .is_some_and(|previous| previous.instance() != incoming_instance)
+            {
+                return Err(CircuitError::Rebinding);
+            }
             let mut state = self.binding_state.write().expect("binding state lock");
             let current_outgoing = state
                 .bindings
@@ -1019,7 +1045,13 @@ impl Router {
                 .expect("relay label table lock")
                 .get(&incoming_instance)
             {
-                table.write().expect("relay label lock").remove(circuit_id);
+                let mut table = table.write().expect("relay label lock");
+                if table
+                    .forward(circuit_id)
+                    .is_none_or(|label| label.outgoing.instance() == outgoing_instance)
+                {
+                    table.remove(circuit_id);
+                }
             }
             if let Some(table) = self
                 .relay_labels
@@ -1027,10 +1059,13 @@ impl Router {
                 .expect("relay label table lock")
                 .get(&outgoing_instance)
             {
-                table
-                    .write()
-                    .expect("reverse relay label lock")
-                    .remove(circuit_id);
+                let mut table = table.write().expect("reverse relay label lock");
+                if table
+                    .forward(circuit_id)
+                    .is_none_or(|label| label.outgoing.instance() == incoming_instance)
+                {
+                    table.remove(circuit_id);
+                }
             }
             binding
         };
@@ -2722,6 +2757,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_relay_circuit_id_cannot_displace_another_sources_reverse_path() {
+        let source_a = crate::identity::generate();
+        let source_b = crate::identity::generate();
+        let relay = crate::identity::node_id(&crate::identity::generate().verifying_key());
+        let exit_key = crate::identity::generate();
+        let exit = crate::identity::node_id(&exit_key.verifying_key());
+        let identity_a = crate::identity::node_id(&source_a.verifying_key());
+        let identity_b = crate::identity::node_id(&source_b.verifying_key());
+        let first = TestLink::make("source-a", identity_a.clone(), 1);
+        let second = TestLink::make("source-b", identity_b.clone(), 2);
+        let outgoing = TestLink::make("exit", exit.clone(), 3);
+        let router = Router::new(
+            relay.clone(),
+            TransitPolicy::new(true, HashMap::new()),
+            TestDirectory {
+                links: vec![first.clone(), second.clone(), outgoing.clone()],
+            },
+        );
+        router
+            .set_known_sources(HashSet::from([identity_a.clone(), identity_b.clone()]))
+            .await;
+        let id = CircuitId([123; 16]);
+        let first_open = OpenRequest::new(
+            identity_a.clone(),
+            &source_a,
+            exit,
+            vec![identity_a, relay.clone(), outgoing.peer_identity().into()],
+            id,
+            [11; 32],
+        );
+        let first_binding = router
+            .handle_open(first.as_ref(), &first_open)
+            .await
+            .unwrap()
+            .unwrap();
+        router
+            .install_relay_open(first.clone(), &first_binding)
+            .unwrap();
+        let second_open = OpenRequest::new(
+            identity_b.clone(),
+            &source_b,
+            outgoing.peer_identity().to_owned(),
+            vec![identity_b, relay, outgoing.peer_identity().to_owned()],
+            id,
+            [12; 32],
+        );
+        let second_binding = router
+            .handle_open(second.as_ref(), &second_open)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            router.install_relay_open(second.clone(), &second_binding),
+            Err(CircuitError::Rebinding)
+        );
+        let table = router.relay_labels_for(outgoing.instance());
+        assert_eq!(
+            table
+                .read()
+                .unwrap()
+                .forward(id)
+                .unwrap()
+                .outgoing
+                .instance(),
+            first.instance()
+        );
+        let exit_public = crate::identity::encode_public(&exit_key.verifying_key());
+        assert!(matches!(
+            router
+                .abort_relay_reject(outgoing.instance(), id, &exit_public)
+                .await,
+            Err(CircuitError::Rebinding)
+        ));
+        assert!(
+            router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(first.instance(), id))
+        );
+        assert!(
+            router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(second.instance(), id))
+        );
+
+        // The losing OPEN's abort must not reclaim the winning source's
+        // reverse path just because it shares the outgoing label key.
+        router
+            .abort_relay_open(second.instance(), id, outgoing.instance())
+            .await
+            .unwrap();
+        assert_eq!(
+            table
+                .read()
+                .unwrap()
+                .forward(id)
+                .unwrap()
+                .outgoing
+                .instance(),
+            first.instance()
+        );
+        assert!(
+            router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(first.instance(), id))
+        );
+        assert!(
+            !router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(second.instance(), id))
+        );
+    }
+
+    #[tokio::test]
     async fn relay_reject_accepts_only_authenticated_downstream_signers() {
         let source_key = crate::identity::generate();
         let exit_key = crate::identity::generate();
@@ -2748,9 +2908,13 @@ mod tests {
             CircuitId([23; 16]),
             [24; 32],
         );
-        router
+        let binding = router
             .handle_open(incoming.as_ref(), &request)
             .await
+            .unwrap()
+            .unwrap();
+        router
+            .install_relay_open(incoming.clone(), &binding)
             .unwrap();
         let unrelated = crate::identity::generate();
         let wrong = crate::identity::encode_public(&unrelated.verifying_key());

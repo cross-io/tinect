@@ -536,6 +536,7 @@ pub struct Router {
     relay_labels: RelayLabelTables,
     secure_dataplane: bool,
     binding_state: Arc<std::sync::RwLock<BindingState>>,
+    relay_commit: Arc<std::sync::RwLock<()>>,
     closed: Arc<std::sync::RwLock<HashSet<(u64, CircuitId)>>>,
     lease_notify: Arc<tokio::sync::Notify>,
 }
@@ -576,6 +577,15 @@ pub struct RelayBinding {
     pub circuit_id: CircuitId,
     pub outgoing: LinkRef,
 }
+
+/// An authenticated rejection that already reclaimed its exact relay state.
+pub struct RejectedRelay {
+    pub incoming_instance: u64,
+    pub previous: Option<LinkRef>,
+    pub circuit_id: CircuitId,
+    pub outgoing: LinkRef,
+}
+
 /// A binding that was authenticated and removed by `CircuitClose`.  The
 /// optional next hop is absent at the exit, but every successful close must
 /// still release its local receiver session.
@@ -617,6 +627,7 @@ impl Router {
             relay_labels: Arc::new(std::sync::RwLock::new(HashMap::new())),
             secure_dataplane: false,
             binding_state: Arc::new(std::sync::RwLock::new(BindingState::default())),
+            relay_commit: Arc::new(std::sync::RwLock::new(())),
             closed: Arc::new(std::sync::RwLock::new(HashSet::new())),
             lease_notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -644,6 +655,64 @@ impl Router {
             .or_default()
             .clone()
     }
+    /// Commit both relay directions only while their exact binding and Links
+    /// are still live. Link teardown uses the same commit gate below.
+    pub fn install_relay_open(
+        &self,
+        incoming: LinkRef,
+        binding: &RelayBinding,
+    ) -> Result<(), CircuitError> {
+        let _commit = self.relay_commit.write().expect("relay commit lock");
+        let current = self
+            .binding_state
+            .read()
+            .expect("binding state lock")
+            .bindings
+            .get(&(incoming.instance(), binding.circuit_id))
+            .and_then(|current| current.outgoing.clone());
+        if current.as_ref().map(|link| link.instance()) != Some(binding.outgoing.instance())
+            || current.is_none_or(|link| link.is_closed())
+            || incoming.is_closed()
+        {
+            return Err(CircuitError::Rebinding);
+        }
+        if self
+            .closed
+            .read()
+            .expect("closed circuit lock")
+            .contains(&(incoming.instance(), binding.circuit_id))
+        {
+            return Err(CircuitError::Rebinding);
+        }
+        let forward = self.relay_labels_for(incoming.instance());
+        forward
+            .write()
+            .expect("relay label lock")
+            .install(binding.circuit_id, binding.outgoing.clone())?;
+        let reverse = self.relay_labels_for(binding.outgoing.instance());
+        if let Err(error) = reverse
+            .write()
+            .expect("reverse relay label lock")
+            .install(binding.circuit_id, incoming)
+        {
+            forward
+                .write()
+                .expect("relay label lock")
+                .remove(binding.circuit_id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Atomically reclaim all state pointing at a closing Link before
+    /// best-effort CircuitBroken feedback is emitted by the caller.
+    pub fn remove_link(&self, link_instance: u64) -> Vec<(u64, CircuitId)> {
+        let _commit = self.relay_commit.write().expect("relay commit lock");
+        self.remove_relay_labels(link_instance);
+        self.remove_relay_labels_for_outgoing(link_instance);
+        self.remove_bindings(link_instance)
+    }
+
     pub fn remove_relay_labels(&self, link_instance: u64) {
         let mut tables = self.relay_labels.write().expect("relay label table lock");
         tables.remove(&link_instance);
@@ -776,6 +845,117 @@ impl Router {
     /// Abort the relay binding whose outgoing Link carried a failed or stale
     /// lifecycle message. The lookup is exact on Link instance and CircuitId,
     /// so a replacement Link cannot remove a newer binding.
+    /// Authenticate a downstream rejection and reclaim its exact old relay
+    /// state before the caller performs any fallible forwarding.
+    pub async fn abort_relay_reject(
+        &self,
+        outgoing_instance: u64,
+        circuit_id: CircuitId,
+        public_key: &str,
+    ) -> Result<Option<RejectedRelay>, CircuitError> {
+        let signer = crate::identity::decode_public(public_key)
+            .map(|key| crate::identity::node_id(&key))
+            .map_err(|_| CircuitError::Denied)?;
+        let rejected = {
+            let _commit = self.relay_commit.write().expect("relay commit lock");
+            let matched = self
+                .binding_state
+                .read()
+                .expect("binding state lock")
+                .bindings
+                .iter()
+                .find_map(|((incoming_instance, bound_circuit), binding)| {
+                    (*bound_circuit == circuit_id
+                        && binding
+                            .outgoing
+                            .as_ref()
+                            .is_some_and(|outgoing| outgoing.instance() == outgoing_instance))
+                    .then(|| {
+                        (
+                            *incoming_instance,
+                            binding.path.clone(),
+                            binding.outgoing.clone(),
+                        )
+                    })
+                });
+            let Some((incoming_instance, path, outgoing)) = matched else {
+                return Ok(None);
+            };
+            let authorized = path
+                .iter()
+                .position(|node| node == &self.local)
+                .and_then(|position| path.get(position + 1..))
+                .is_some_and(|suffix| suffix.contains(&signer));
+            if !authorized {
+                return Err(CircuitError::Denied);
+            }
+            let outgoing = outgoing.expect("matched bindings always have a relay next hop");
+            let previous = self
+                .relay_labels
+                .read()
+                .expect("relay label table lock")
+                .get(&outgoing_instance)
+                .and_then(|table| {
+                    table
+                        .read()
+                        .expect("reverse relay label lock")
+                        .forward(circuit_id)
+                        .map(|binding| binding.outgoing)
+                })
+                .or_else(|| self.links.by_instance(incoming_instance));
+            let mut state = self.binding_state.write().expect("binding state lock");
+            let current_outgoing = state
+                .bindings
+                .get(&(incoming_instance, circuit_id))
+                .and_then(|binding| binding.outgoing.as_ref())
+                .map(|outgoing| outgoing.instance());
+            if current_outgoing != Some(outgoing_instance) {
+                return Ok(None);
+            }
+            state
+                .bindings
+                .remove(&(incoming_instance, circuit_id))
+                .expect("matched relay binding");
+            state.deadlines.remove(LeaseKey {
+                incoming_instance,
+                circuit_id,
+            });
+            drop(state);
+            insert_closed_tombstone(&self.closed, (incoming_instance, circuit_id));
+            if let Some(table) = self
+                .relay_labels
+                .read()
+                .expect("relay label table lock")
+                .get(&incoming_instance)
+            {
+                table.write().expect("relay label lock").remove(circuit_id);
+            }
+            if let Some(table) = self
+                .relay_labels
+                .read()
+                .expect("relay label table lock")
+                .get(&outgoing_instance)
+            {
+                table
+                    .write()
+                    .expect("reverse relay label lock")
+                    .remove(circuit_id);
+            }
+            Some(RejectedRelay {
+                incoming_instance,
+                previous,
+                circuit_id,
+                outgoing,
+            })
+        };
+        if let Some(rejected) = &rejected {
+            self.authorizations
+                .remove(rejected.incoming_instance, rejected.circuit_id)
+                .await;
+        }
+        Ok(rejected)
+    }
+
     pub async fn abort_relay_binding_from_outgoing(
         &self,
         outgoing_instance: u64,
@@ -798,6 +978,75 @@ impl Router {
         self.abort_relay_binding(incoming_instance, circuit_id)
             .await
     }
+    /// Abort an OPEN whose exact expected outgoing path may already have been
+    /// removed by Link teardown. Label cleanup still runs for that path.
+    pub async fn abort_relay_open(
+        &self,
+        incoming_instance: u64,
+        circuit_id: CircuitId,
+        outgoing_instance: u64,
+    ) -> Option<RelayBinding> {
+        let binding = {
+            let _commit = self.relay_commit.write().expect("relay commit lock");
+            let matches = self
+                .binding_state
+                .read()
+                .expect("binding state lock")
+                .bindings
+                .get(&(incoming_instance, circuit_id))
+                .is_none_or(|binding| {
+                    binding
+                        .outgoing
+                        .as_ref()
+                        .is_some_and(|outgoing| outgoing.instance() == outgoing_instance)
+                });
+            if !matches {
+                return None;
+            }
+            let mut state = self.binding_state.write().expect("binding state lock");
+            let binding = state.bindings.remove(&(incoming_instance, circuit_id));
+            if binding.is_some() {
+                state.deadlines.remove(LeaseKey {
+                    incoming_instance,
+                    circuit_id,
+                });
+                insert_closed_tombstone(&self.closed, (incoming_instance, circuit_id));
+            }
+            drop(state);
+            if let Some(table) = self
+                .relay_labels
+                .read()
+                .expect("relay label table lock")
+                .get(&incoming_instance)
+            {
+                table.write().expect("relay label lock").remove(circuit_id);
+            }
+            if let Some(table) = self
+                .relay_labels
+                .read()
+                .expect("relay label table lock")
+                .get(&outgoing_instance)
+            {
+                table
+                    .write()
+                    .expect("reverse relay label lock")
+                    .remove(circuit_id);
+            }
+            binding
+        };
+        if binding.is_some() {
+            self.authorizations
+                .remove(incoming_instance, circuit_id)
+                .await;
+        }
+        binding.and_then(|binding| {
+            binding.outgoing.map(|outgoing| RelayBinding {
+                circuit_id,
+                outgoing,
+            })
+        })
+    }
+
     /// Refresh after authenticated DATA or a validated renewal.  Returns
     /// false if the binding has already been removed.
     ///
@@ -2470,6 +2719,143 @@ mod tests {
         }
         let reversed = router.reverse_relay(24, id).await;
         assert_eq!(reversed.unwrap().instance(), 23);
+    }
+
+    #[tokio::test]
+    async fn relay_reject_accepts_only_authenticated_downstream_signers() {
+        let source_key = crate::identity::generate();
+        let exit_key = crate::identity::generate();
+        let source = crate::identity::node_id(&source_key.verifying_key());
+        let exit = crate::identity::node_id(&exit_key.verifying_key());
+        let relay = crate::identity::node_id(&crate::identity::generate().verifying_key());
+        let incoming = TestLink::make("source", source.clone(), 28);
+        let outgoing = TestLink::make("exit", exit.clone(), 29);
+        let router = Router::new(
+            relay.clone(),
+            TransitPolicy::new(true, HashMap::new()),
+            TestDirectory {
+                links: vec![incoming.clone(), outgoing.clone()],
+            },
+        );
+        router
+            .set_known_sources(HashSet::from([source.clone()]))
+            .await;
+        let request = OpenRequest::new(
+            source.clone(),
+            &source_key,
+            exit,
+            vec![source, relay, outgoing.peer_identity().into()],
+            CircuitId([23; 16]),
+            [24; 32],
+        );
+        router
+            .handle_open(incoming.as_ref(), &request)
+            .await
+            .unwrap();
+        let unrelated = crate::identity::generate();
+        let wrong = crate::identity::encode_public(&unrelated.verifying_key());
+        assert!(matches!(
+            router
+                .abort_relay_reject(outgoing.instance(), request.circuit_id, &wrong)
+                .await,
+            Err(CircuitError::Denied)
+        ));
+        assert!(
+            router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(incoming.instance(), request.circuit_id))
+        );
+        let exit_public = crate::identity::encode_public(&exit_key.verifying_key());
+        let rejected = router
+            .abort_relay_reject(outgoing.instance(), request.circuit_id, &exit_public)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.previous.unwrap().instance(), incoming.instance());
+        assert!(
+            !router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(incoming.instance(), request.circuit_id))
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_reclaim_late_labels_even_after_link_teardown_removed_binding() {
+        let source_key = crate::identity::generate();
+        let source = crate::identity::node_id(&source_key.verifying_key());
+        let relay = crate::identity::node_id(&crate::identity::generate().verifying_key());
+        let exit = crate::identity::node_id(&crate::identity::generate().verifying_key());
+        let incoming = TestLink::make("source", source.clone(), 26);
+        let outgoing = TestLink::make("exit", exit.clone(), 27);
+        let router = Router::new(
+            relay.clone(),
+            TransitPolicy::new(true, HashMap::new()),
+            TestDirectory {
+                links: vec![incoming.clone(), outgoing.clone()],
+            },
+        );
+        router
+            .set_known_sources(HashSet::from([source.clone()]))
+            .await;
+        let request = OpenRequest::new(
+            source.clone(),
+            &source_key,
+            exit.clone(),
+            vec![source, relay, exit],
+            CircuitId([22; 16]),
+            [23; 32],
+        );
+        let binding = router
+            .handle_open(incoming.as_ref(), &request)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = router.remove_link(outgoing.instance());
+        // Simulate an OPEN worker that installs labels after teardown already
+        // reclaimed the binding. The expected outgoing instance must still be
+        // enough for abort to reclaim both late tables.
+        let incoming_table = router.relay_labels_for(incoming.instance());
+        let outgoing_table = router.relay_labels_for(outgoing.instance());
+        incoming_table
+            .write()
+            .unwrap()
+            .install(request.circuit_id, outgoing.clone())
+            .unwrap();
+        outgoing_table
+            .write()
+            .unwrap()
+            .install(request.circuit_id, incoming.clone())
+            .unwrap();
+        assert!(
+            router
+                .abort_relay_open(incoming.instance(), request.circuit_id, outgoing.instance())
+                .await
+                .is_none()
+        );
+        assert!(
+            incoming_table
+                .read()
+                .unwrap()
+                .forward(request.circuit_id)
+                .is_none()
+        );
+        assert!(
+            outgoing_table
+                .read()
+                .unwrap()
+                .forward(request.circuit_id)
+                .is_none()
+        );
+        assert_eq!(
+            router.install_relay_open(incoming, &binding),
+            Err(CircuitError::Rebinding)
+        );
     }
 
     #[tokio::test]

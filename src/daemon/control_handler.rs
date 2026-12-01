@@ -662,17 +662,15 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     match router.handle_open(link.as_ref(), &request).await {
                         Ok(Some(binding)) => {
                             tracing::info!(incoming_peer_name = %link.peer, incoming_peer_identity = %link.peer_identity, outgoing_peer_name = %binding.outgoing.peer_name(), outgoing_peer_identity = %binding.outgoing.peer_identity(), circuit_id = ?binding.circuit_id, "circuit relay installed");
-                            let install = {
-                                labels
-                                    .write()
-                                    .expect("relay label lock")
-                                    .install(binding.circuit_id, binding.outgoing.clone())
-                            };
-                            if let Err(error) = install {
+                            if let Err(error) = router.install_relay_open(link.clone(), &binding) {
                                 router
-                                    .abort_relay_binding(link.instance(), circuit_id)
+                                    .abort_relay_open(
+                                        link.instance(),
+                                        circuit_id,
+                                        binding.outgoing.instance(),
+                                    )
                                     .await;
-                                tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "circuit relay not installed");
+                                tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "circuit relay installation was not committed");
                                 state
                                     .read()
                                     .await
@@ -686,32 +684,15 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                 .await;
                                 continue;
                             }
-                            let reverse_labels =
-                                router.relay_labels_for(binding.outgoing.instance());
-                            let reverse_install = {
-                                reverse_labels
-                                    .write()
-                                    .expect("reverse relay label lock")
-                                    .install(binding.circuit_id, link.clone())
-                            };
-                            if let Err(error) = reverse_install {
-                                router
-                                    .abort_relay_binding(link.instance(), circuit_id)
-                                    .await;
-                                tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "reverse circuit relay not installed");
-                                send_retryable_open_reject(
-                                    link.as_ref(),
-                                    identity.as_ref(),
-                                    circuit_id,
-                                )
-                                .await;
-                                continue;
-                            }
                             let forwarded = match request.forwarded() {
                                 Ok(forwarded) => forwarded,
                                 Err(error) => {
                                     router
-                                        .abort_relay_binding(link.instance(), circuit_id)
+                                        .abort_relay_open(
+                                        link.instance(),
+                                        circuit_id,
+                                        binding.outgoing.instance(),
+                                    )
                                         .await;
                                     tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN forwarding rejected");
                                     send_retryable_open_reject(
@@ -731,7 +712,11 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             .await
                             {
                                 router
-                                    .abort_relay_binding(link.instance(), circuit_id)
+                                    .abort_relay_open(
+                                        link.instance(),
+                                        circuit_id,
+                                        binding.outgoing.instance(),
+                                    )
                                     .await;
                                 tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN relay failed");
                                 let reason_code = if is_local_control_admission(&error) {
@@ -884,45 +869,56 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     ref public_key,
                     ..
                 } => {
-                    if let Some(previous) = router.reverse_relay(link.instance(), circuit_id).await
-                    {
-                        let forwarded =
-                            send_control_with_admission_retry(previous.as_ref(), message).await;
-                        router
-                            .abort_relay_binding_from_outgoing(link.instance(), circuit_id)
-                            .await;
-                        if let Err(error) = forwarded {
-                            tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN rejection relay failed");
-                            let reason_code = if is_local_control_admission(&error) {
-                                OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION
-                            } else {
-                                OPEN_REJECT_REASON_MISSING_NEXT_HOP
-                            };
-                            send_open_reject(
-                                previous.as_ref(),
-                                identity.as_ref(),
-                                circuit_id,
-                                true,
-                                reason_code,
-                            )
-                            .await;
-                        }
-                    } else if !message.verify_result() {
+                    if !message.verify_result() {
                         tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, "discarded invalid circuit OPEN rejection signature");
-                    } else if !control_plane
-                        .opens
-                        .resolve(
-                            link.instance(),
-                            circuit_id,
-                            public_key,
-                            dataplane::OpenResult::Rejected {
-                                retryable,
-                                reason: format!("code:{reason_code}"),
-                            },
-                        )
+                        continue;
+                    }
+                    match router
+                        .abort_relay_reject(link.instance(), circuit_id, public_key)
                         .await
                     {
-                        tracing::debug!(peer_name = %link.peer, circuit_id = ?circuit_id, "ignored stale circuit OPEN rejection");
+                        Ok(Some(rejected)) => {
+                            if let Some(previous) = rejected.previous
+                                && let Err(error) =
+                                    send_control_with_admission_retry(previous.as_ref(), message)
+                                        .await
+                                {
+                                    tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN rejection relay failed after local cleanup");
+                                    let reason_code = if is_local_control_admission(&error) {
+                                        OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION
+                                    } else {
+                                        OPEN_REJECT_REASON_MISSING_NEXT_HOP
+                                    };
+                                    send_open_reject(
+                                        previous.as_ref(),
+                                        identity.as_ref(),
+                                        circuit_id,
+                                        true,
+                                        reason_code,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Ok(None) => {
+                            if !control_plane
+                                .opens
+                                .resolve(
+                                    link.instance(),
+                                    circuit_id,
+                                    public_key,
+                                    dataplane::OpenResult::Rejected {
+                                        retryable,
+                                        reason: format!("code:{reason_code}"),
+                                    },
+                                )
+                                .await
+                            {
+                                tracing::debug!(%link.peer, circuit_id = ?circuit_id, "ignored stale circuit OPEN rejection");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, %error, "discarded circuit OPEN rejection from outside the downstream path");
+                        }
                     }
                 }
                 ref message @ ControlMessage::CircuitClose {
@@ -1193,9 +1189,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
             .opens
             .remove_link(link.instance(), link.lifecycle_token())
             .await;
-        router.remove_relay_labels(link.instance());
-        router.remove_relay_labels_for_outgoing(link.instance());
-        let broken = router.remove_bindings(link.instance());
+        let broken = router.remove_link(link.instance());
         notify_broken(&links, identity.as_ref(), broken).await;
         // Inbound Links do not have the outbound connector's `wait_closed`
         // task.  Remove only this instance: a reconnect may already have

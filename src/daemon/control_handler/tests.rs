@@ -3287,13 +3287,12 @@ async fn control_handler_marks_inbound_unsynchronized_when_snapshot_ack_fails() 
 }
 
 #[tokio::test]
-async fn control_handler_closes_when_recovery_resend_after_inbound_recovery_fails() {
+async fn control_handler_resends_snapshot_after_inbound_recovery_within_bounds() {
     init_tracing();
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
-    // A Ping/Pong round trip guarantees the handler processed the initial
-    // ACK before the outbound direction is invalidated below (control
-    // streams can theoretically reorder).
+    // A Ping/Pong round trip guarantees the handler processed the initial ACK
+    // before outbound synchronization is invalidated below.
     harness
         .client_link
         .send_control(&ControlMessage::Ping)
@@ -3303,36 +3302,9 @@ async fn control_handler_closes_when_recovery_resend_after_inbound_recovery_fail
         harness.recv_client_control().await,
         ControlMessage::Pong
     ));
-    // Poison the shared topology so the recovery Snapshot cannot be
-    // chunked: enough maximally-sized LSAs to exceed the 256-chunk
-    // snapshot bound.  The initial Snapshot already went out, so only
-    // the recovery resend below observes the poisoned topology.
-    {
-        let mut topology = harness.runtime.topology.write().await;
-        let now = crate::daemon::support::unix_now();
-        for _ in 0..520 {
-            let key = identity::generate();
-            let origin = identity::node_id(&key.verifying_key());
-            let lsa = tinect::topology::LinkStateAdvertisement::new(
-                origin,
-                &key,
-                1,
-                now + 60,
-                vec![
-                    tinect::topology::LinkMetric {
-                        node: harness.server_identity.clone(),
-                        cost: 1,
-                        inner_mtu: 1200,
-                    };
-                    tinect::topology::MAX_NEIGHBORS_PER_LSA
-                ],
-            );
-            topology.apply(lsa, now).unwrap();
-        }
-    }
-    // RFC-0016: a fresh inbound Snapshot while the outbound direction is
-    // unsynchronized (and no Snapshot is pending) triggers a one-shot
-    // outbound resend, which fails before any frame is written.
+    // A fresh inbound Snapshot repairs our inbound direction and also
+    // requests one outbound recovery Snapshot. Valid topology bounds keep
+    // this resend within the wire limits, so acknowledge it normally.
     harness.server_link.mark_topology_outbound_unsynchronized();
     let lsa = test_lsa(&harness.client_identity, &harness.client_key, 1);
     harness
@@ -3346,10 +3318,25 @@ async fn control_handler_closes_when_recovery_resend_after_inbound_recovery_fail
         })
         .await
         .unwrap();
-    // The resend failure closes the Link and unwinds the handler.
+    let sync_id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let ControlMessage::TopologySync {
+                mode: tinect::control::TopologySyncMode::Snapshot,
+                sync_id,
+                ..
+            } = harness.recv_client_control().await
+            {
+                break sync_id;
+            }
+        }
+    })
+    .await
+    .expect("recovery Snapshot follows its independent acknowledgement stream");
     harness
-        .wait_until_client_unregistered(std::time::Duration::from_secs(5))
-        .await;
+        .client_link
+        .send_control(&ControlMessage::TopologySyncAck { sync_id })
+        .await
+        .unwrap();
     harness.shutdown().await;
 }
 
@@ -4008,6 +3995,71 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
         .unwrap();
     harness.wait_relay_binding_aborted(broken_circuit).await;
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_relay() {
+    let harness = ThreeNodeHarness::new().await;
+    harness.spawn_handler(&harness.server_downstream_link);
+    ThreeNodeHarness::acknowledge_initial_snapshot(&harness.downstream_link).await;
+    let circuit_id = tinect::circuit::CircuitId([229; 16]);
+    harness.install_relay_binding(circuit_id, 230).await;
+
+    let mut forged = ControlMessage::open_reject(
+        &harness.downstream_key,
+        circuit_id,
+        false,
+        OPEN_REJECT_REASON_GENERIC,
+    );
+    if let ControlMessage::OpenReject { signature, .. } = &mut forged {
+        corrupt_signature(signature);
+    }
+    harness.downstream_link.send_control(&forged).await.unwrap();
+
+    let unrelated_key = identity::generate();
+    harness
+        .downstream_link
+        .send_control(&ControlMessage::open_reject(
+            &unrelated_key,
+            circuit_id,
+            false,
+            OPEN_REJECT_REASON_GENERIC,
+        ))
+        .await
+        .unwrap();
+    harness
+        .downstream_link
+        .send_control(&ControlMessage::Ping)
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_control_with_timeout(&harness.downstream_link).await,
+        ControlMessage::Pong
+    ));
+    assert!(
+        harness
+            .router
+            .reverse_relay(harness.server_downstream_link.instance(), circuit_id)
+            .await
+            .is_some()
+    );
+
+    harness
+        .downstream_link
+        .send_control(&ControlMessage::open_reject(
+            &harness.downstream_key,
+            circuit_id,
+            true,
+            OPEN_REJECT_REASON_GENERIC,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_control_with_timeout(&harness.client_link).await,
+        ControlMessage::OpenReject { circuit_id: rejected, .. } if rejected == circuit_id
+    ));
+    harness.wait_relay_binding_aborted(circuit_id).await;
     harness.shutdown().await;
 }
 

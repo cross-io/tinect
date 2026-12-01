@@ -225,8 +225,12 @@ search, exact egress matching, DNS response identity and admission, relay signat
 roles, status ownership, TUN retention, displaced-route restoration, cleanup failures,
 and per-instance macOS NAT anchors. The privileged CI matrix also passes stable
 four-node TTL renewals and direct/two-relay fault injection with downstream restart,
-Link replacement, loss, delay, and duplicate underlay packets. Coverage and all
-other network integration checks pass in CI run `46640094188`.
+Link replacement, loss, delay, and duplicate underlay packets. Follow-up review
+also covered exact reverse-label ownership during rejection and expiry,
+Snapshot-wide byte admission, cancel-safe residual route ownership, and
+retained-owner recovery after cleanup failures and a transient injected failure.
+Linux quality, coverage, ShellCheck, and the complete network matrix pass for
+implementation head `9f21cc6` in CI run `46657639128`.
 
 ## Open Questions
 

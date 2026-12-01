@@ -104,10 +104,13 @@ replacement binding.
 
 Final relay OPEN installation and Link teardown serialize binding and both
 label directions through the same state owner. Installation rechecks duplicate
-and closed state. Abort cleanup has the expected incoming and outgoing Link
-instances even if teardown already removed the binding, so it can reclaim any
-late labels without touching replacement state. No standard mutex guard is held
-across network admission or Tokio awaits.
+and closed state, including a reverse label owned by another incoming Link.
+Multiple legal rejection candidates fail closed rather than selecting one by
+hash iteration. Abort cleanup has the expected incoming and outgoing Link
+instances even if teardown already removed the binding, and removes each label
+only when it still points at that exact peer. No standard mutex guard is held
+across network admission or Tokio awaits; filtered binding iterators do not
+retain a read guard while acquiring the mutation lock.
 
 ### 4. Host resource ownership
 
@@ -122,16 +125,27 @@ bound socket identity and unlinks the pathname only while it still identifies
 that same socket. Application shutdown never performs an unguarded pathname
 removal.
 
-Linux overlay installation preserves complete routes displaced by replacement.
-The ownership token restores these predecessors in reverse order after removing
-Tinect's route during partial rollback, dynamic withdrawal, and shutdown. This
-preserves deliberate default-route takeover without silently deleting an
-administrator route.
+Linux overlay installation preserves complete routes displaced by replacement,
+including a same-length route of the other address family being excluded from
+that snapshot. The ownership token restores predecessors in reverse order after
+removing Tinect's route during partial rollback, dynamic withdrawal, and
+shutdown. This preserves deliberate default-route takeover without silently
+deleting an administrator route.
+
+Each successful kernel mutation is recorded immediately in caller-owned
+ownership, even if a later installation step fails. Failed installation
+preserves this partial token for `NetworkResources`, and an immediate rollback
+failure is appended to the original installation error rather than discarding
+that token. Before reinstalling a prefix, dynamic reconciliation cleans any
+uncommitted retained route; it never snapshots its own leftover route as an
+administrator predecessor. Failed synchronization publishes the retained token
+to the same shutdown ledger as successful synchronization.
 
 Cleanup attempts every owned item and reports aggregate failures. Already-absent
-objects are idempotent success. Failed items retain retryable ownership; startup
-rollback preserves the original failure and records cleanup failure, while
-normal shutdown records and returns cleanup failure. macOS exit NAT uses an
+objects are idempotent success, including an empty token with no TUN. A nonempty
+token cannot be discarded merely because the TUN lookup failed. Startup rollback
+preserves the original failure and records cleanup failure, while normal
+shutdown records and returns cleanup failure. macOS exit NAT uses an
 instance-specific anchor derived from the effective TUN name.
 
 ### 5. UDP socket-pool notification
@@ -169,8 +183,10 @@ new state instead of dropping newer valid state or extending leases.
   Privileged tests include direct and two-relay Circuits.
 - Delayed first-Link and transit-local tests retain TUN. Status guard tests
   protect regular files and replacement sockets. Route tests restore an
-  administrator route after partial failure and normal shutdown. Injected
-  deletion failures preserve retryable ownership.
+  administrator route after partial failure and normal shutdown. A later-prefix
+  installation failure combined with injected rollback/restoration failure
+  retains the complete token; ordinary cleanup retry restores the administrator
+  route and removes the pinned underlay host route.
 - `cargo fmt --check`, strict Clippy, workspace tests, strict rustdoc, and the
   relevant privileged network matrix all pass without leftover namespaces,
   TUN devices, routes, sockets, or firewall rules.

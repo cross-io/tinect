@@ -147,10 +147,19 @@ pub(crate) async fn sync_managed_overlay_routes(
     ownership: &mut platform::OverlayRouteOwnership,
     desired: HashSet<ipnet::IpNet>,
 ) -> Result<(), platform::PlatformError> {
+    if ownership.has_uncommitted(active) {
+        let pending = ownership.take_uncommitted(active);
+        if let Err(error) = platform::cleanup_overlay_routes(tun_name, &pending).await {
+            ownership.extend(pending);
+            return Err(error);
+        }
+    }
     let to_add = desired.difference(active).copied().collect::<Vec<_>>();
     if !to_add.is_empty() {
-        let installed = platform::install_overlay_routes(tun_name, &to_add, &[]).await?;
+        let mut installed = platform::RouteInstallOwnership::default();
+        let result = platform::install_overlay_routes(tun_name, &to_add, &[], &mut installed).await;
         ownership.extend(installed.overlay);
+        result?;
     }
     let to_remove_set = active.difference(&desired).copied().collect::<HashSet<_>>();
     if !to_remove_set.is_empty() {

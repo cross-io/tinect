@@ -38,7 +38,10 @@ async fn linux_tun_address_and_mtu_operations_use_rtnetlink_successfully() {
         "192.0.2.0/24".parse().unwrap(),
         "2001:db8::/32".parse().unwrap(),
     ];
-    let ownership = install_overlay_routes(&name, &prefixes, &[]).await.unwrap();
+    let mut ownership = RouteInstallOwnership::default();
+    install_overlay_routes(&name, &prefixes, &[], &mut ownership)
+        .await
+        .unwrap();
     cleanup_overlay_routes(&name, &ownership.overlay)
         .await
         .unwrap();

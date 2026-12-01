@@ -277,15 +277,19 @@ async fn up_loaded(
         if has_routes && c.managed_routes {
             let underlay = collect_underlay_endpoints(&c, &dns).await;
             let prefixes = managed_overlay_prefixes(&c);
-            match platform::install_overlay_routes(&c.tun.name, &prefixes, &underlay).await {
-                Ok(ownership) => {
-                    network_resources.underlay_routes = Some(ownership.underlay);
-                    *overlay_route_ownership.write().await = ownership.overlay;
-                }
-                Err(error) => {
-                    network_resources.rollback(&supervisor, &c).await;
-                    return Err(anyhow::anyhow!("installing overlay routes: {error}"));
-                }
+            let mut installed_routes = platform::RouteInstallOwnership::default();
+            let result = platform::install_overlay_routes(
+                &c.tun.name,
+                &prefixes,
+                &underlay,
+                &mut installed_routes,
+            )
+            .await;
+            network_resources.underlay_routes = Some(installed_routes.underlay);
+            *overlay_route_ownership.write().await = installed_routes.overlay;
+            if let Err(error) = result {
+                network_resources.rollback(&supervisor, &c).await;
+                return Err(anyhow::anyhow!("installing overlay routes: {error}"));
             }
             active_managed_overlay_routes = prefixes.into_iter().collect();
             *managed_route_ownership.write().await = active_managed_overlay_routes.clone();
@@ -466,21 +470,21 @@ async fn up_loaded(
                             let desired_managed_routes = managed_overlay_prefixes(config)
                                 .into_iter()
                                 .collect::<HashSet<_>>();
-                            if desired_managed_routes != active_managed_overlay_routes {
-                                if let Err(error) = sync_managed_overlay_routes(
+                            if desired_managed_routes != active_managed_overlay_routes
+                                || active_overlay_ownership.has_uncommitted(&active_managed_overlay_routes) {
+                                let sync_result = sync_managed_overlay_routes(
                                     &managed_route_tun,
                                     &mut active_managed_overlay_routes,
                                     &mut active_overlay_ownership,
                                     desired_managed_routes,
                                 )
-                                .await
-                                {
+                                .await;
+                                *managed_route_ownership.write().await =
+                                    active_managed_overlay_routes.clone();
+                                *overlay_route_ownership.write().await =
+                                    active_overlay_ownership.clone();
+                                if let Err(error) = &sync_result {
                                     tracing::warn!(error = %error, "failed to synchronize managed overlay routes");
-                                } else {
-                                    *managed_route_ownership.write().await =
-                                        active_managed_overlay_routes.clone();
-                                    *overlay_route_ownership.write().await =
-                                        active_overlay_ownership.clone();
                                 }
                             }
                         }
@@ -837,18 +841,29 @@ mod tests {
 
     #[tokio::test]
     async fn startup_reports_identity_and_listener_errors_before_network_setup() {
+        let directory = tempfile::tempdir().unwrap();
         let mut invalid_identity = crate::daemon::test_support::minimal_config();
         invalid_identity.identity_key = Some("not-a-private-key".into());
         invalid_identity.identity_key_path = None;
         invalid_identity.tun.enabled = false;
-        assert!(up_loaded(invalid_identity, false, async {}).await.is_err());
+        invalid_identity.runtime.status_socket =
+            Some(directory.path().join("identity.sock").display().to_string());
+        let identity_error = up_loaded(invalid_identity, false, async {})
+            .await
+            .unwrap_err();
+        assert!(identity_error.to_string().contains("identity"));
 
         let mut invalid_listener = crate::daemon::test_support::minimal_config();
         invalid_listener.identity_key = Some(identity::encode_secret(&identity::generate()));
         invalid_listener.identity_key_path = None;
         invalid_listener.listen = "not-a-carrier://127.0.0.1:1".into();
         invalid_listener.tun.enabled = false;
-        assert!(up_loaded(invalid_listener, false, async {}).await.is_err());
+        invalid_listener.runtime.status_socket =
+            Some(directory.path().join("listener.sock").display().to_string());
+        let listener_error = up_loaded(invalid_listener, false, async {})
+            .await
+            .unwrap_err();
+        assert!(listener_error.to_string().contains("not-a-carrier"));
     }
 
     #[tokio::test]
@@ -871,13 +886,25 @@ mod tests {
 
     #[tokio::test]
     async fn tun_startup_rejects_missing_address_before_device_creation() {
+        let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
         let mut config = crate::daemon::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.listen = "quic://127.0.0.1:0".into();
         config.tun.addresses.clear();
-        assert!(up_loaded(config, false, async {}).await.is_err());
+        config.runtime.status_socket =
+            Some(directory.path().join("tun.sock").display().to_string());
+        let error = up_loaded(config, false, async {}).await.unwrap_err();
+        let message = error.to_string();
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(message.contains("TUN requires an address"), "{message}");
+        } else {
+            assert!(
+                message.contains("network changes require root privileges"),
+                "{message}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

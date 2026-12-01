@@ -80,9 +80,29 @@ impl OverlayRouteOwnership {
         #[cfg(target_os = "linux")]
         self.predecessors.extend(other.predecessors);
     }
+
+    /// A failed installation can leave routes that were never committed to
+    /// the active route set. Retry their cleanup before reinstalling them, so
+    /// the fresh snapshot cannot mistake our own route for an administrator's.
+    #[doc(hidden)]
+    pub fn has_uncommitted(&self, active: &std::collections::HashSet<IpNet>) -> bool {
+        self.prefixes.iter().any(|prefix| !active.contains(prefix))
+    }
+
+    #[doc(hidden)]
+    pub fn take_uncommitted(&mut self, active: &std::collections::HashSet<IpNet>) -> Self {
+        let pending = self
+            .prefixes
+            .iter()
+            .filter(|prefix| !active.contains(*prefix))
+            .copied()
+            .collect();
+        self.take(&pending)
+    }
 }
 
-/// Resources captured by one overlay installation attempt.
+/// Resources captured during an installation attempt, including on error.
+/// Callers retain this token if installation or its immediate rollback fails.
 #[derive(Debug, Default)]
 pub struct RouteInstallOwnership {
     pub underlay: UnderlayRouteOwnership,
@@ -171,22 +191,27 @@ fn macos_has_exact_host_route(endpoint: IpAddr) -> Result<bool, PlatformError> {
 
 /// Installs imported routes and pins peer underlay endpoints to the existing
 /// default gateway before an overlay default route can take effect.
+///
+/// `ownership` is updated immediately after each successful kernel mutation.
+/// On error, an immediate rollback is attempted. The caller must keep any
+/// still-recorded ownership and pass it to the ordinary cleanup/retry path.
 pub async fn install_overlay_routes(
     tun_name: &str,
     prefixes: &[IpNet],
     underlay: &[IpAddr],
-) -> Result<RouteInstallOwnership, PlatformError> {
+    ownership: &mut RouteInstallOwnership,
+) -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        super::linux_install_overlay_routes(tun_name, prefixes, underlay).await
+        super::linux_install_overlay_routes(tun_name, prefixes, underlay, ownership).await
     }
     #[cfg(target_os = "macos")]
     {
-        install_macos_overlay_routes(tun_name, prefixes, underlay)
+        install_macos_overlay_routes(tun_name, prefixes, underlay, ownership)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (tun_name, prefixes, underlay);
+        let _ = (tun_name, prefixes, underlay, ownership);
         Err(PlatformError::Unsupported(std::env::consts::OS.into()))
     }
 }
@@ -196,7 +221,8 @@ fn install_macos_overlay_routes(
     tun_name: &str,
     prefixes: &[IpNet],
     underlay: &[IpAddr],
-) -> Result<RouteInstallOwnership, PlatformError> {
+    ownership: &mut RouteInstallOwnership,
+) -> Result<(), PlatformError> {
     let default = String::from_utf8_lossy(
         &std::process::Command::new("route")
             .args(["-n", "get", "default"])
@@ -209,52 +235,82 @@ fn install_macos_overlay_routes(
         .lines()
         .find_map(|line| line.trim().strip_prefix("gateway: "))
         .unwrap_or("");
-    let mut ownership = UnderlayRouteOwnership::default();
     for endpoint in underlay.iter().filter(|endpoint| !endpoint.is_loopback()) {
         if !gateway.is_empty() {
-            if macos_has_exact_host_route(*endpoint)? {
-                continue;
+            match macos_has_exact_host_route(*endpoint) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => return Err(macos_install_rollback_error(tun_name, ownership, error)),
             }
             if let Err(error) = run_checked(
                 "route",
                 &["-n", "add", "-host", &endpoint.to_string(), gateway],
             ) {
-                let _ = cleanup_macos_underlay_routes(&ownership);
-                return Err(error);
+                return Err(macos_install_rollback_error(tun_name, ownership, error));
             }
-            ownership.routes.push(OwnedUnderlayRoute {
+            ownership.underlay.routes.push(OwnedUnderlayRoute {
                 endpoint: *endpoint,
                 gateway: gateway.to_owned(),
                 output_interface: 0,
             });
         }
     }
-    for (index, prefix) in prefixes.iter().enumerate() {
+    for prefix in prefixes {
         let args = macos_route_args("add", tun_name, prefix);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         if let Err(error) = delete_macos_route(&args) {
-            for installed in prefixes[..index].iter().rev() {
-                let args = macos_route_args("delete", tun_name, installed);
-                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-                let _ = delete_macos_route(&args);
-            }
-            let _ = cleanup_macos_underlay_routes(&ownership);
-            return Err(error);
+            return Err(macos_install_rollback_error(tun_name, ownership, error));
         }
+        ownership.overlay.prefixes.push(*prefix);
     }
-    Ok(RouteInstallOwnership {
-        underlay: ownership,
-        overlay: OverlayRouteOwnership {
-            prefixes: prefixes.to_vec(),
-            #[cfg(target_os = "linux")]
-            predecessors: Default::default(),
-        },
-    })
+    Ok(())
 }
 
-/// Removes only the underlay host routes represented by a successful install
-/// token. Overlay prefixes are cleaned independently because they can change
-/// while the daemon is running.
+#[cfg(target_os = "macos")]
+fn macos_install_rollback_error(
+    tun_name: &str,
+    ownership: &RouteInstallOwnership,
+    error: PlatformError,
+) -> PlatformError {
+    // Do not drop the token: even successful rollback is idempotent under the
+    // same cleanup entry point, while failed rollback must remain retryable.
+    let mut failures = Vec::new();
+    if let Err(cleanup) = cleanup_macos_overlay_routes(tun_name, &ownership.overlay) {
+        failures.push(format!("overlay rollback failed: {cleanup}"));
+    }
+    if let Err(cleanup) = cleanup_macos_underlay_routes(&ownership.underlay) {
+        failures.push(format!("underlay rollback failed: {cleanup}"));
+    }
+    if failures.is_empty() {
+        error
+    } else {
+        PlatformError::Command(format!("{error}; {}", failures.join("; ")))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_macos_overlay_routes(
+    tun_name: &str,
+    ownership: &OverlayRouteOwnership,
+) -> Result<(), PlatformError> {
+    let mut failures = Vec::new();
+    for prefix in ownership.prefixes.iter().rev() {
+        let args = macos_route_args("delete", tun_name, prefix);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        if let Err(error) = delete_macos_route(&args) {
+            failures.push(error.to_string());
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(PlatformError::Command(failures.join("; ")))
+    }
+}
+
+/// Removes only the underlay host routes represented by an install token.
+/// Overlay prefixes are cleaned independently because they can change while
+/// the daemon is running.
 pub async fn cleanup_underlay_routes(
     ownership: &UnderlayRouteOwnership,
 ) -> Result<(), PlatformError> {
@@ -320,23 +376,13 @@ pub async fn cleanup_overlay_routes(
     }
     #[cfg(target_os = "macos")]
     {
-        let mut failures = Vec::new();
-        for prefix in &ownership.prefixes {
-            let args = macos_route_args("delete", tun_name, prefix);
-            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-            if let Err(error) = delete_macos_route(&args) {
-                failures.push(error.to_string());
-            }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(PlatformError::Command(failures.join("; ")))
-        }
+        // The installation token keeps successfully rolled-back prefixes too;
+        // deletion is explicitly idempotent so the same path handles retries.
+        cleanup_macos_overlay_routes(tun_name, ownership)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (tun_name, prefixes);
+        let _ = (tun_name, ownership);
         Err(PlatformError::Unsupported(std::env::consts::OS.into()))
     }
 }

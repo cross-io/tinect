@@ -2644,6 +2644,17 @@ mod acl_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn allow_all_test_fixture_permits_expected_unknown_sources() {
+        let policy = EgressPolicy::allow_all_for_test(Arc::new(Observability::new(0)));
+        assert!(
+            policy
+                .authorize("unknown", &ipv4_tcp([203, 0, 113, 1], 53))
+                .await
+        );
+    }
+
     #[test]
     fn route_acl_stays_independent_from_local_port_acl() {
         let policy = local_port_policy();

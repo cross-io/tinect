@@ -101,7 +101,11 @@ impl EgressPolicy {
                 deny: Vec::new(),
                 r#for: crate::config::RouteSourceSelector::Keyword("any_inc_unknown".into()),
             }]),
-            allowed_local_ports: Arc::new(Vec::new()),
+            allowed_local_ports: Arc::new(vec![crate::config::AllowedLocalPort {
+                allow: vec!["all".parse().unwrap()],
+                deny: Vec::new(),
+                r#for: crate::config::RouteSourceSelector::Keyword("any_inc_unknown".into()),
+            }]),
             local_addresses: Arc::new(Vec::new()),
             metrics,
         }

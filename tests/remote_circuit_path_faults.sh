@@ -99,6 +99,7 @@ tun: {name: tinea, addresses: [10.69.0.1/32]}
 link_health: {keepalive_secs: 1, idle_timeout_secs: 15, reconnect_interval_secs: 1}
 peers:
   b: {public_key: $BK, endpoints: [quic://10.251.0.2:4434], paths: [{path: [a, b]}]}
+  d: {public_key: $DK, endpoints: []}
   c: {public_key: $CK, endpoints: [], routes: [{ip_cidr: 10.69.0.2/32, priority: 100}], paths: [{path: [a, b, d, c]}]}
 connect_to: [b]
 EOF
@@ -134,6 +135,7 @@ tun: {name: tunc, addresses: [10.69.0.2/32]}
 link_health: {keepalive_secs: 1, idle_timeout_secs: 15, reconnect_interval_secs: 1}
 peers:
   a: {public_key: $AK, endpoints: [], routes: [{ip_cidr: 10.69.0.1/32, priority: 100}], paths: [{path: [c, d, b, a]}]}
+  b: {public_key: $BK, endpoints: []}
   d: {public_key: $DK, endpoints: [quic://10.253.0.1:4436], paths: [{path: [c, d]}]}
 allowed_local_ports:
   - {allow: [icmp], for: [a]}

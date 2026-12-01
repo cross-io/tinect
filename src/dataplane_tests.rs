@@ -495,7 +495,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
     .await
     .unwrap();
     let multicast_routes = vec!["224.0.0.0/4".parse().unwrap(), "ff00::/8".parse().unwrap()];
-    crate::platform::install_overlay_routes(&tun_name, &multicast_routes, &[])
+    let ownership = crate::platform::install_overlay_routes(&tun_name, &multicast_routes, &[])
         .await
         .unwrap();
     let (client_link, server_link, client_endpoint, _server_endpoint) = connected_links().await;
@@ -636,7 +636,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
     );
 
     router.shutdown().await;
-    crate::platform::cleanup_overlay_routes(&tun_name, &multicast_routes)
+    crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
     client_link.close("secure router test complete");
@@ -1222,7 +1222,7 @@ async fn single_link_tun_bridge_forwards_filters_and_stops() {
     let device = create_test_tun("tncvln1", "10.66.0.1/32");
     let tun_name = device.name().unwrap();
     let overlay_routes = vec!["10.66.0.0/24".parse().unwrap()];
-    crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
+    let ownership = crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
         .await
         .unwrap();
     let (client_link, server_link, client_endpoint, server_endpoint) = connected_links().await;
@@ -1351,7 +1351,7 @@ async fn single_link_tun_bridge_forwards_filters_and_stops() {
     .await
     .expect("the sender worker must stop after the Link closed");
 
-    crate::platform::cleanup_overlay_routes(&tun_name, &overlay_routes)
+    crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
     server_link.close("single-link bridge test complete");
@@ -1507,7 +1507,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     let device = create_test_tun("tncvr2b", "10.67.0.1/32");
     let tun_name = device.name().unwrap();
     let overlay_routes = vec!["10.67.0.0/24".parse().unwrap()];
-    crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
+    let ownership = crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
         .await
         .unwrap();
     let (client_link, server_link, client_endpoint, server_endpoint) = connected_links().await;
@@ -1711,7 +1711,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     wait_for_rejection(&metrics, "dns:return_send_failed").await;
     slow_upstream.await.unwrap();
 
-    crate::platform::cleanup_overlay_routes(&tun_name, &overlay_routes)
+    crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
     client_link.close("dns failure test complete");
@@ -1751,7 +1751,7 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
     .await
     .unwrap();
     let overlay_routes = vec!["203.0.113.0/24".parse().unwrap()];
-    crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
+    let ownership = crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
         .await
         .unwrap();
 
@@ -2062,7 +2062,7 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
     .expect("both attached links must start receive workers");
 
     router.shutdown().await;
-    crate::platform::cleanup_overlay_routes(&tun_name, &overlay_routes)
+    crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
     client_link.close("router edge test complete");
@@ -2168,7 +2168,7 @@ async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
     .await
     .unwrap();
     let overlay_routes = vec!["198.18.0.0/15".parse().unwrap()];
-    crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
+    let ownership = crate::platform::install_overlay_routes(&tun_name, &overlay_routes, &[])
         .await
         .unwrap();
 
@@ -2292,7 +2292,7 @@ async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
 
     dns_cancellation.cancel();
     router.shutdown().await;
-    crate::platform::cleanup_overlay_routes(&tun_name, &overlay_routes)
+    crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
     dns_task.abort();
@@ -2325,7 +2325,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     let device_a = create_test_tun("tncvf6a", "10.64.0.1/32");
     let tun_a = device_a.name().unwrap();
     let overlay_routes = vec!["198.18.0.0/15".parse().unwrap()];
-    crate::platform::install_overlay_routes(&tun_a, &overlay_routes, &[])
+    let ownership = crate::platform::install_overlay_routes(&tun_a, &overlay_routes, &[])
         .await
         .unwrap();
     let device_b = create_test_tun("tncvf6b", "192.0.2.55/32");
@@ -2579,7 +2579,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
 
     dns_cancellation.cancel();
     router_a.shutdown().await;
-    crate::platform::cleanup_overlay_routes(&tun_a, &overlay_routes)
+    crate::platform::cleanup_overlay_routes(&tun_a, &ownership.overlay)
         .await
         .unwrap();
     server_link.close("fake-ip circuit test complete");

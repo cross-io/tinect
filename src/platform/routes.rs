@@ -37,6 +37,58 @@ pub struct UnderlayRouteOwnership {
     pub(super) routes: Vec<OwnedUnderlayRoute>,
 }
 
+/// Overlay prefixes installed by Tinect and the administrator routes they
+/// displaced. On non-Linux systems replacements remain empty because route
+/// installation uses exclusive add semantics.
+#[derive(Debug, Default, Clone)]
+pub struct OverlayRouteOwnership {
+    pub(super) prefixes: Vec<IpNet>,
+    #[cfg(target_os = "linux")]
+    pub(super) predecessors:
+        std::collections::HashMap<IpNet, Vec<rtnetlink::packet_route::route::RouteMessage>>,
+}
+
+impl OverlayRouteOwnership {
+    pub fn take(&mut self, selected: &std::collections::HashSet<IpNet>) -> Self {
+        let (taken, remaining) = self
+            .prefixes
+            .iter()
+            .copied()
+            .partition::<Vec<_>, _>(|prefix| selected.contains(prefix));
+        self.prefixes = remaining;
+        #[cfg(target_os = "linux")]
+        let predecessors = taken
+            .iter()
+            .map(|prefix| {
+                (
+                    *prefix,
+                    self.predecessors.remove(prefix).unwrap_or_default(),
+                )
+            })
+            .collect();
+        Self {
+            prefixes: taken,
+            #[cfg(target_os = "linux")]
+            predecessors,
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.prefixes.extend(other.prefixes);
+        self.prefixes.sort_unstable();
+        self.prefixes.dedup();
+        #[cfg(target_os = "linux")]
+        self.predecessors.extend(other.predecessors);
+    }
+}
+
+/// Resources captured by one overlay installation attempt.
+#[derive(Debug, Default)]
+pub struct RouteInstallOwnership {
+    pub underlay: UnderlayRouteOwnership,
+    pub overlay: OverlayRouteOwnership,
+}
+
 /// Selects only underlay endpoints for which the host has a matching default
 /// gateway.  Keeping this decision separate from rtnetlink construction makes
 /// route ownership testable without changing the host routing table.
@@ -123,7 +175,7 @@ pub async fn install_overlay_routes(
     tun_name: &str,
     prefixes: &[IpNet],
     underlay: &[IpAddr],
-) -> Result<UnderlayRouteOwnership, PlatformError> {
+) -> Result<RouteInstallOwnership, PlatformError> {
     #[cfg(target_os = "linux")]
     {
         super::linux_install_overlay_routes(tun_name, prefixes, underlay).await
@@ -144,7 +196,7 @@ fn install_macos_overlay_routes(
     tun_name: &str,
     prefixes: &[IpNet],
     underlay: &[IpAddr],
-) -> Result<UnderlayRouteOwnership, PlatformError> {
+) -> Result<RouteInstallOwnership, PlatformError> {
     let default = String::from_utf8_lossy(
         &std::process::Command::new("route")
             .args(["-n", "get", "default"])
@@ -167,7 +219,7 @@ fn install_macos_overlay_routes(
                 "route",
                 &["-n", "add", "-host", &endpoint.to_string(), gateway],
             ) {
-                cleanup_macos_underlay_routes(&ownership);
+                let _ = cleanup_macos_underlay_routes(&ownership);
                 return Err(error);
             }
             ownership.routes.push(OwnedUnderlayRoute {
@@ -180,17 +232,24 @@ fn install_macos_overlay_routes(
     for (index, prefix) in prefixes.iter().enumerate() {
         let args = macos_route_args("add", tun_name, prefix);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Err(error) = run_checked("route", &args) {
+        if let Err(error) = delete_macos_route(&args) {
             for installed in prefixes[..index].iter().rev() {
                 let args = macos_route_args("delete", tun_name, installed);
                 let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-                let _ = run_checked("route", &args);
+                let _ = delete_macos_route(&args);
             }
-            cleanup_macos_underlay_routes(&ownership);
+            let _ = cleanup_macos_underlay_routes(&ownership);
             return Err(error);
         }
     }
-    Ok(ownership)
+    Ok(RouteInstallOwnership {
+        underlay: ownership,
+        overlay: OverlayRouteOwnership {
+            prefixes: prefixes.to_vec(),
+            #[cfg(target_os = "linux")]
+            predecessors: Default::default(),
+        },
+    })
 }
 
 /// Removes only the underlay host routes represented by a successful install
@@ -205,8 +264,7 @@ pub async fn cleanup_underlay_routes(
     }
     #[cfg(target_os = "macos")]
     {
-        cleanup_macos_underlay_routes(ownership);
-        Ok(())
+        cleanup_macos_underlay_routes(ownership)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -216,37 +274,65 @@ pub async fn cleanup_underlay_routes(
 }
 
 #[cfg(target_os = "macos")]
-fn cleanup_macos_underlay_routes(ownership: &UnderlayRouteOwnership) {
+fn delete_macos_route(args: &[&str]) -> Result<(), PlatformError> {
+    let output = std::process::Command::new("route")
+        .args(args)
+        .output()
+        .map_err(|error| PlatformError::Command(error.to_string()))?;
+    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not in table") {
+        return Ok(());
+    }
+    Err(PlatformError::Command(format!(
+        "route {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_macos_underlay_routes(ownership: &UnderlayRouteOwnership) -> Result<(), PlatformError> {
+    let mut failures = Vec::new();
     for route in ownership.routes.iter().rev() {
-        let _ = run_checked(
-            "route",
-            &[
-                "-n",
-                "delete",
-                "-host",
-                &route.endpoint.to_string(),
-                &route.gateway,
-            ],
-        );
+        if let Err(error) = delete_macos_route(&[
+            "-n",
+            "delete",
+            "-host",
+            &route.endpoint.to_string(),
+            &route.gateway,
+        ]) {
+            failures.push(error.to_string());
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(PlatformError::Command(failures.join("; ")))
     }
 }
 
 pub async fn cleanup_overlay_routes(
     tun_name: &str,
-    prefixes: &[IpNet],
+    ownership: &OverlayRouteOwnership,
 ) -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        super::linux_cleanup_overlay_routes(tun_name, prefixes).await
+        super::linux_cleanup_overlay_routes(tun_name, ownership).await
     }
     #[cfg(target_os = "macos")]
     {
-        for prefix in prefixes {
+        let mut failures = Vec::new();
+        for prefix in &ownership.prefixes {
             let args = macos_route_args("delete", tun_name, prefix);
             let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-            let _ = run_checked("route", &args);
+            if let Err(error) = delete_macos_route(&args) {
+                failures.push(error.to_string());
+            }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(PlatformError::Command(failures.join("; ")))
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

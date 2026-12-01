@@ -13,6 +13,7 @@ use tinect::{config::Config, platform, runtime::DaemonSupervisor};
 /// which is especially important when startup fails part way through or when
 /// the effective TUN name was allocated by the platform.
 pub(crate) struct NetworkResources {
+    pub(crate) tun_device: Option<platform::TunDevice>,
     pub(crate) exit_network: Option<platform::ExitNetworkState>,
     pub(crate) tun_input_firewall: Option<platform::TunInputFirewallState>,
     pub(crate) direct_firewall: Option<platform::DirectFirewallState>,
@@ -21,11 +22,13 @@ pub(crate) struct NetworkResources {
     pub(crate) lifecycle_hooks_active: bool,
     pub(crate) underlay_routes: Option<platform::UnderlayRouteOwnership>,
     managed_overlay_routes: Arc<tokio::sync::RwLock<HashSet<ipnet::IpNet>>>,
+    overlay_routes: Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>>,
 }
 
 impl Default for NetworkResources {
     fn default() -> Self {
         Self {
+            tun_device: None,
             exit_network: None,
             tun_input_firewall: None,
             direct_firewall: None,
@@ -34,6 +37,7 @@ impl Default for NetworkResources {
             lifecycle_hooks_active: false,
             underlay_routes: None,
             managed_overlay_routes: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
+            overlay_routes: Arc::new(tokio::sync::RwLock::new(Default::default())),
         }
     }
 }
@@ -43,46 +47,86 @@ impl NetworkResources {
         self.managed_overlay_routes.clone()
     }
 
-    pub(crate) async fn cleanup(&mut self) {
-        if let Some(exit_network) = self.exit_network.take() {
-            let _ = platform::cleanup_exit_network(&exit_network);
+    pub(crate) fn overlay_routes(
+        &self,
+    ) -> Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>> {
+        self.overlay_routes.clone()
+    }
+
+    pub(crate) async fn cleanup(&mut self) -> Result<(), String> {
+        let mut failures = Vec::new();
+        if let Some(state) = self.exit_network.as_ref() {
+            match platform::cleanup_exit_network(state) {
+                Ok(()) => self.exit_network = None,
+                Err(error) => failures.push(format!("exit network: {error}")),
+            }
         }
-        if let Some(tun_input_firewall) = self.tun_input_firewall.take() {
-            let _ = platform::cleanup_tun_input_firewall(&tun_input_firewall);
+        if let Some(state) = self.tun_input_firewall.as_ref() {
+            match platform::cleanup_tun_input_firewall(state) {
+                Ok(()) => self.tun_input_firewall = None,
+                Err(error) => failures.push(format!("TUN input firewall: {error}")),
+            }
         }
-        if let Some(direct_firewall) = self.direct_firewall.take() {
-            let _ = platform::cleanup_direct_firewall(&direct_firewall);
+        if let Some(state) = self.direct_firewall.as_ref() {
+            match platform::cleanup_direct_firewall(state) {
+                Ok(()) => self.direct_firewall = None,
+                Err(error) => failures.push(format!("direct firewall: {error}")),
+            }
         }
-        if let Some(direct_nat) = self.direct_nat.take() {
-            let _ = platform::cleanup_direct_nat(&direct_nat);
+        if let Some(state) = self.direct_nat.as_ref() {
+            match platform::cleanup_direct_nat(state) {
+                Ok(()) => self.direct_nat = None,
+                Err(error) => failures.push(format!("direct NAT: {error}")),
+            }
         }
-        let tun_name = self.tun_name.clone();
-        let prefixes = {
-            let mut owned = self.managed_overlay_routes.write().await;
-            let prefixes = owned.iter().copied().collect::<Vec<_>>();
-            owned.clear();
-            prefixes
-        };
-        if let Some(tun_name) = tun_name
-            && !prefixes.is_empty()
-            && let Err(error) = platform::cleanup_overlay_routes(&tun_name, &prefixes).await
-        {
-            tracing::warn!(%error, "failed to clean up managed overlay routes");
+        if let Some(tun_name) = self.tun_name.clone() {
+            let ownership = {
+                let mut current = self.overlay_routes.write().await;
+                std::mem::take(&mut *current)
+            };
+            match platform::cleanup_overlay_routes(&tun_name, &ownership).await {
+                Ok(()) => {
+                    self.managed_overlay_routes.write().await.clear();
+                }
+                Err(error) => {
+                    failures.push(format!("overlay routes: {error}"));
+                    *self.overlay_routes.write().await = ownership;
+                }
+            }
         }
-        if let Some(underlay_routes) = self.underlay_routes.take()
-            && let Err(error) = platform::cleanup_underlay_routes(&underlay_routes).await
-        {
-            tracing::warn!(%error, "failed to clean up owned underlay routes");
+        if let Some(underlay_routes) = self.underlay_routes.take() {
+            match platform::cleanup_underlay_routes(&underlay_routes).await {
+                Ok(()) => {}
+                Err(error) => {
+                    failures.push(format!("underlay routes: {error}"));
+                    self.underlay_routes = Some(underlay_routes);
+                }
+            }
+        }
+        if failures.is_empty() {
+            self.tun_device = None;
+            Ok(())
+        } else {
+            Err(failures.join("; "))
         }
     }
 
     pub(crate) async fn rollback(&mut self, supervisor: &DaemonSupervisor, config: &Config) {
-        let _ = supervisor
+        let mut failures = Vec::new();
+        if let Err(error) = supervisor
             .shutdown(std::time::Duration::from_secs(
                 config.runtime.shutdown_timeout_secs,
             ))
-            .await;
-        self.cleanup().await;
+            .await
+        {
+            failures.push(error);
+        }
+        if let Err(error) = self.cleanup().await {
+            failures.push(error);
+        }
+        if !failures.is_empty() {
+            tracing::error!(error = %failures.join("; "), "startup rollback left resources behind");
+        }
     }
 }
 
@@ -100,23 +144,32 @@ pub(crate) fn managed_overlay_prefixes(config: &Config) -> Vec<ipnet::IpNet> {
 pub(crate) async fn sync_managed_overlay_routes(
     tun_name: &str,
     active: &mut HashSet<ipnet::IpNet>,
+    ownership: &mut platform::OverlayRouteOwnership,
     desired: HashSet<ipnet::IpNet>,
 ) -> Result<(), platform::PlatformError> {
     let to_add = desired.difference(active).copied().collect::<Vec<_>>();
     if !to_add.is_empty() {
-        let _ownership = platform::install_overlay_routes(tun_name, &to_add, &[]).await?;
+        let installed = platform::install_overlay_routes(tun_name, &to_add, &[]).await?;
+        ownership.extend(installed.overlay);
     }
-    let to_remove = active.difference(&desired).copied().collect::<Vec<_>>();
-    if !to_remove.is_empty()
-        && let Err(error) = platform::cleanup_overlay_routes(tun_name, &to_remove).await
-    {
-        // Preserve the previous logical snapshot when removal fails. Undo
-        // this attempt's additions so the next reconciliation does not
-        // silently treat a partially applied route set as committed.
-        if !to_add.is_empty() {
-            let _ = platform::cleanup_overlay_routes(tun_name, &to_add).await;
+    let to_remove_set = active.difference(&desired).copied().collect::<HashSet<_>>();
+    if !to_remove_set.is_empty() {
+        let withdrawing = ownership.take(&to_remove_set);
+        if let Err(error) = platform::cleanup_overlay_routes(tun_name, &withdrawing).await {
+            ownership.extend(withdrawing);
+            // Preserve the previous logical snapshot when removal fails. Undo
+            // this attempt's additions and retain any failed ownership tokens.
+            let to_add_set = to_add.iter().copied().collect::<HashSet<_>>();
+            let added = ownership.take(&to_add_set);
+            let rollback = platform::cleanup_overlay_routes(tun_name, &added).await;
+            ownership.extend(added);
+            if let Err(rollback) = rollback {
+                return Err(platform::PlatformError::Command(format!(
+                    "{error}; addition rollback failed: {rollback}"
+                )));
+            }
+            return Err(error);
         }
-        return Err(error);
     }
     *active = desired;
     Ok(())
@@ -153,11 +206,50 @@ mod tests {
     async fn cleanup_and_rollback_without_owned_resources_are_safe() {
         let config = crate::daemon::test_support::minimal_config();
         let mut resources = NetworkResources::default();
-        resources.cleanup().await;
+        resources.cleanup().await.unwrap();
 
         let supervisor = DaemonSupervisor::default();
         resources.rollback(&supervisor, &config).await;
         assert!(supervisor.is_shutting_down());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn network_resources_keep_tun_alive_until_cleanup() {
+        if unsafe { libc::geteuid() } != 0
+            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+        {
+            return;
+        }
+        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        let device = platform::create_tun(&tinect::config::TunConfig {
+            enabled: true,
+            name: "tnctown0".into(),
+            addresses: vec!["10.69.0.1/32".parse().unwrap()],
+            mtu: 1280,
+            clamp_mss: true,
+        })
+        .unwrap();
+        let name = device.name().unwrap();
+        let mut resources = NetworkResources {
+            tun_device: Some(device.clone()),
+            tun_name: Some(name.clone()),
+            ..Default::default()
+        };
+        drop(device);
+        let (connection, handle, _) = rtnetlink::new_connection().unwrap();
+        let connection_task = tokio::spawn(connection);
+        let exists = || async {
+            let mut links = handle.link().get().match_name(name.clone()).execute();
+            futures_util::TryStreamExt::try_next(&mut links)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(exists().await);
+        resources.cleanup().await.unwrap();
+        assert!(!exists().await);
+        connection_task.abort();
     }
 
     #[cfg(target_os = "linux")]
@@ -181,13 +273,14 @@ mod tests {
         let prefix = "192.0.2.0/24".parse().unwrap();
         let desired = HashSet::from([prefix]);
         let mut active = HashSet::new();
+        let mut ownership = platform::OverlayRouteOwnership::default();
 
-        sync_managed_overlay_routes(&name, &mut active, desired.clone())
+        sync_managed_overlay_routes(&name, &mut active, &mut ownership, desired.clone())
             .await
             .unwrap();
         assert_eq!(active, desired);
 
-        sync_managed_overlay_routes(&name, &mut active, HashSet::new())
+        sync_managed_overlay_routes(&name, &mut active, &mut ownership, HashSet::new())
             .await
             .unwrap();
         assert!(active.is_empty());

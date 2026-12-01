@@ -102,6 +102,22 @@ async fn up_loaded(
     let observability = runtime.observability.clone();
     let source_policy = dataplane::SourceAddressPolicy::from_config(&c, observability.clone());
     let state = runtime.state.clone();
+    let status_listener = status::bind_status_socket(&socket).context("binding status socket")?;
+    let status_state = state.clone();
+    let status_cancellation = supervisor.token();
+    supervisor
+        .spawn(async move {
+            if let Err(error) = status::serve_bound_until_cancelled(
+                status_listener,
+                status_state,
+                status_cancellation,
+            )
+            .await
+            {
+                tracing::warn!(error = %error, "status socket stopped");
+            }
+        })
+        .await;
     if let Some(bind) = c.runtime.metrics_listen {
         let metrics_state = state.clone();
         let metrics_cancellation = supervisor.token();
@@ -204,6 +220,7 @@ async fn up_loaded(
             || (!c.connect_to.is_empty() && c.peers.values().any(|peer| !peer.paths.is_empty()))
             || c.peers.values().all(|peer| peer.paths.is_empty()));
     let managed_route_ownership = network_resources.managed_overlay_routes();
+    let overlay_route_ownership = network_resources.overlay_routes();
     if owns_tun {
         // TUN lifetime belongs to the node, not to the first authenticated
         // peer.  A peer-to-peer node always listens; it may be started before
@@ -219,6 +236,7 @@ async fn up_loaded(
                 return Err(anyhow::anyhow!("creating TUN device: {error}"));
             }
         };
+        network_resources.tun_device = Some(device.clone());
         let tun_name = match device.name() {
             Ok(name) => name,
             Err(error) => {
@@ -246,7 +264,10 @@ async fn up_loaded(
             let underlay = collect_underlay_endpoints(&c, &dns).await;
             let prefixes = managed_overlay_prefixes(&c);
             match platform::install_overlay_routes(&c.tun.name, &prefixes, &underlay).await {
-                Ok(ownership) => network_resources.underlay_routes = Some(ownership),
+                Ok(ownership) => {
+                    network_resources.underlay_routes = Some(ownership.underlay);
+                    *overlay_route_ownership.write().await = ownership.overlay;
+                }
                 Err(error) => {
                     network_resources.rollback(&supervisor, &c).await;
                     return Err(anyhow::anyhow!("installing overlay routes: {error}"));
@@ -393,6 +414,10 @@ async fn up_loaded(
             let managed_route_tun = c.tun.name.clone();
             let managed_routes_enabled = c.managed_routes && has_routes;
             let managed_route_ownership = managed_route_ownership.clone();
+            let mut active_overlay_ownership = {
+                let mut current = overlay_route_ownership.write().await;
+                std::mem::take(&mut *current)
+            };
             let initial_tun_mtu = initial_tun_mtu(&c);
             // Start at the conservative initial capacity, then allow the
             // route refresher to raise the interface as soon as every hop
@@ -434,6 +459,7 @@ async fn up_loaded(
                                 if let Err(error) = sync_managed_overlay_routes(
                                     &managed_route_tun,
                                     &mut active_managed_overlay_routes,
+                                    &mut active_overlay_ownership,
                                     desired_managed_routes,
                                 )
                                 .await
@@ -442,6 +468,8 @@ async fn up_loaded(
                                 } else {
                                     *managed_route_ownership.write().await =
                                         active_managed_overlay_routes.clone();
+                                    *overlay_route_ownership.write().await =
+                                        active_overlay_ownership.clone();
                                 }
                             }
                         }
@@ -586,22 +614,8 @@ async fn up_loaded(
         tracing::info!(tun = %c.tun.name, "TUN attached; waiting peers and routes reconcile dynamically");
     }
     tracing::info!(node = %c.id, status_socket = %socket, listen = %c.listen, "daemon started");
-    let status_state = state.clone();
-    let status_socket = socket.clone();
-    let status_cancellation = supervisor.token();
-    supervisor
-        .spawn(async move {
-            if let Err(error) =
-                status::serve_until_cancelled(&status_socket, status_state, status_cancellation)
-                    .await
-            {
-                tracing::warn!(error = %error, "status socket stopped");
-            }
-        })
-        .await;
     shutdown.await;
-    let _ = std::fs::remove_file(&socket);
-    let daemon_result: Result<()> = Ok(());
+    let mut daemon_result: Result<()> = Ok(());
     {
         let mut daemon = state.write().await;
         daemon.status.shutting_down = true;
@@ -634,7 +648,10 @@ async fn up_loaded(
     {
         tracing::warn!(error = %error, "pre_down hook failed");
     }
-    network_resources.cleanup().await;
+    if let Err(error) = network_resources.cleanup().await {
+        state.write().await.status.last_shutdown_error = Some(error.clone());
+        daemon_result = Err(anyhow::anyhow!("cleaning up daemon resources: {error}"));
+    }
     daemon_result?;
     Ok(())
 }
@@ -998,11 +1015,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_socket_refusal_is_logged_without_failing_startup() {
+    async fn status_socket_refusal_fails_startup_and_preserves_the_original_file() {
         let directory = tempfile::tempdir().unwrap();
         let socket_path = directory.path().join("daemon.sock");
-        // A pre-existing regular file makes the status server refuse the
-        // path; the worker logs the error and the daemon keeps running.
+        // A pre-existing regular file makes startup fail before Link or host
+        // network setup. Cleanup must not delete the file it refused to own.
         std::fs::write(&socket_path, "not a socket").unwrap();
         let mut config = identity_config(&socket_path);
         config.tun.enabled = false;
@@ -1016,13 +1033,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
 
-        up_loaded(
-            config,
-            false,
-            tokio::time::sleep(std::time::Duration::from_millis(50)),
-        )
-        .await
-        .unwrap();
+        let error = up_loaded(config, false, async {}).await.unwrap_err();
+        assert!(error.to_string().contains("binding status socket"));
+        assert_eq!(
+            std::fs::read_to_string(&socket_path).unwrap(),
+            "not a socket"
+        );
     }
 
     #[cfg(target_os = "linux")]

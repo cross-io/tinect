@@ -3382,15 +3382,18 @@ async fn linux_cleanup_overlay_routes(
 ) -> Result<(), PlatformError> {
     let (connection, handle, _) = new_connection().map_err(netlink_error)?;
     tokio::spawn(connection);
-    let tun_index = handle
+    let tun_index = match handle
         .link()
         .get()
         .match_name(tun_name.to_owned())
         .execute()
         .try_next()
         .await
-        .map_err(netlink_error)?
-        .map(|link| link.header.index);
+    {
+        Ok(link) => link.map(|link| link.header.index),
+        Err(error) if linux_netlink_is_missing(&error) => None,
+        Err(error) => return Err(netlink_error(error)),
+    };
     let mut failures = Vec::new();
     for prefix in &ownership.prefixes {
         let deleted = if let Some(tun_index) = tun_index {

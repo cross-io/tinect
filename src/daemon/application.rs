@@ -272,21 +272,21 @@ async fn up_loaded(
             None => None,
         };
         let local_identity = daemon_key.clone();
-        let egress = if has_egress_acl {
-            let names = c
-                .peers
-                .iter()
-                .map(|(name, peer)| (peer.public_key.clone(), name.clone()))
-                .collect();
-            Some(dataplane::EgressPolicy {
+        let egress = {
+            let mut names = std::collections::HashMap::new();
+            for (name, peer) in &c.peers {
+                names.insert(peer.public_key.clone(), name.clone());
+                if let Ok(key) = tinect::identity::decode_public(&peer.public_key) {
+                    names.insert(tinect::identity::node_id(&key), name.clone());
+                }
+            }
+            dataplane::EgressPolicy {
                 names: Arc::new(names),
                 allowed_routes: Arc::new(c.allowed_routes.clone()),
                 allowed_local_ports: Arc::new(c.allowed_local_ports.clone()),
                 local_addresses: Arc::new(c.tun.addresses.clone()),
                 metrics: observability.clone(),
-            })
-        } else {
-            None
+            }
         };
         if has_routes || has_egress_acl || c.direct.is_some() {
             let route_snapshot =
@@ -312,7 +312,7 @@ async fn up_loaded(
                     .collect::<Vec<_>>(),
                 local_identity.clone(),
                 dataplane::RouterEgress {
-                    remote: egress,
+                    remote: egress.clone(),
                     source_policy: source_policy.clone(),
                     direct: direct_egress.clone(),
                     clamp_mss: c.tun.clamp_mss,
@@ -523,7 +523,13 @@ async fn up_loaded(
             )
             .await
         {
-            dataplane::spawn_tun_link(device, link, source_policy.clone(), supervisor.clone());
+            dataplane::spawn_tun_link(
+                device,
+                link,
+                egress,
+                source_policy.clone(),
+                supervisor.clone(),
+            );
         } else if accepts_transit {
             tracing::info!(
                 tun = %c.tun.name,

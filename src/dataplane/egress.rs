@@ -92,6 +92,21 @@ pub struct EgressPolicy {
 }
 
 impl EgressPolicy {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn allow_all_for_test(metrics: Arc<Observability>) -> Self {
+        Self {
+            names: Arc::new(HashMap::new()),
+            allowed_routes: Arc::new(vec![crate::config::AllowedRoute {
+                allow: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                deny: Vec::new(),
+                r#for: crate::config::RouteSourceSelector::Keyword("any_inc_unknown".into()),
+            }]),
+            allowed_local_ports: Arc::new(Vec::new()),
+            local_addresses: Arc::new(Vec::new()),
+            metrics,
+        }
+    }
+
     /// Egress ACL authorization. The source-address binding check is a
     /// separate unconditional gate in the receive paths.
     pub(super) async fn authorize(&self, source_key: &str, packet: &[u8]) -> bool {
@@ -108,7 +123,7 @@ impl EgressPolicy {
         let local_delivery = self
             .local_addresses
             .iter()
-            .any(|prefix| prefix.contains(&meta.destination));
+            .any(|address| address.addr() == meta.destination);
         if !local_delivery && !self.permits_export(source, meta.destination, known_source) {
             self.metrics.reject("egress:allowed_route_denied");
             return false;

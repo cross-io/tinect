@@ -271,7 +271,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
     };
     let context = SecureReceiveContext {
         identity: Arc::new(identity::generate()),
-        egress: Some(egress),
+        egress,
         source_policy: SourceAddressPolicy::from_bindings(
             vec![
                 ("10.64.0.2/32".parse().unwrap(), "other".into()),
@@ -553,7 +553,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         vec![client_link.clone()],
         identity.clone(),
         RouterEgress {
-            remote: None,
+            remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
             direct: Some(direct),
             clamp_mss: false,
@@ -1130,7 +1130,7 @@ fn test_receive_context(
 ) -> SecureReceiveContext {
     SecureReceiveContext {
         identity: Arc::new(identity::generate()),
-        egress: None,
+        egress: EgressPolicy::allow_all_for_test(metrics.clone()),
         source_policy: SourceAddressPolicy::default(),
         metrics,
         authorizations: CircuitAuthorizations::default(),
@@ -1238,6 +1238,7 @@ async fn single_link_tun_bridge_forwards_filters_and_stops() {
     spawn_tun_link(
         claimed_device,
         claimed_client.clone(),
+        EgressPolicy::allow_all_for_test(Arc::new(Observability::new(0))),
         SourceAddressPolicy::default(),
         claimed_supervisor.clone(),
     );
@@ -1266,6 +1267,7 @@ async fn single_link_tun_bridge_forwards_filters_and_stops() {
     spawn_tun_link(
         device.clone(),
         client_link.clone(),
+        EgressPolicy::allow_all_for_test(metrics.clone()),
         SourceAddressPolicy::from_bindings(
             vec![("10.77.0.0/24".parse().unwrap(), "other".into())],
             metrics.clone(),
@@ -1519,7 +1521,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     let authorizations = CircuitAuthorizations::default();
     let return_flows = crate::return_path::ReturnFlowTable::default();
     let mut context = test_receive_context(metrics.clone(), &supervisor);
-    context.egress = Some(EgressPolicy {
+    context.egress = EgressPolicy {
         names: Arc::new(HashMap::from([(source_public.clone(), "source".into())])),
         allowed_routes: Arc::new(vec![crate::config::AllowedRoute {
             allow: vec!["127.0.0.0/8".parse().unwrap()],
@@ -1529,7 +1531,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         allowed_local_ports: Arc::new(Vec::new()),
         local_addresses: Arc::new(vec!["10.67.0.1/32".parse().unwrap()]),
         metrics: metrics.clone(),
-    });
+    };
     context.sessions = sessions.clone();
     context.authorizations = authorizations.clone();
     context.return_flows = return_flows.clone();
@@ -1800,7 +1802,7 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
         vec![client_link.clone()],
         identity.clone(),
         RouterEgress {
-            remote: None,
+            remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
             direct: Some(direct.clone()),
             clamp_mss: false,
@@ -2190,7 +2192,7 @@ async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
         Vec::new(),
         identity.clone(),
         RouterEgress {
-            remote: None,
+            remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
             direct: Some(direct),
             clamp_mss: false,
@@ -2358,7 +2360,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     let return_flows_b = crate::return_path::ReturnFlowTable::default();
     return_flows_b.install_circuit(server_link.instance(), circuit_id, data_key);
     let mut context_b = test_receive_context(metrics_b.clone(), &supervisor_b);
-    context_b.egress = Some(EgressPolicy {
+    context_b.egress = EgressPolicy {
         names: Arc::new(HashMap::from([(source_public.clone(), "source".into())])),
         allowed_routes: Arc::new(vec![crate::config::AllowedRoute {
             allow: vec!["127.0.0.0/8".parse().unwrap()],
@@ -2368,7 +2370,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         allowed_local_ports: Arc::new(Vec::new()),
         local_addresses: Arc::new(vec!["192.0.2.55/32".parse().unwrap()]),
         metrics: metrics_b.clone(),
-    });
+    };
     context_b.sessions = sessions_b;
     context_b.authorizations = authorizations_b;
     context_b.return_flows = return_flows_b;
@@ -2493,7 +2495,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         vec![client_link.clone()],
         identity_a,
         RouterEgress {
-            remote: None,
+            remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
             direct: None,
             clamp_mss: false,

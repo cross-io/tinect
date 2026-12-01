@@ -861,9 +861,9 @@ mod rfc8_tests {
     }
 }
 
-/// Optional local and remote egress capabilities installed on a TUN router.
+/// Local and remote egress capabilities installed on a TUN router.
 pub struct RouterEgress {
-    pub remote: Option<EgressPolicy>,
+    pub remote: EgressPolicy,
     pub source_policy: SourceAddressPolicy,
     pub direct: Option<DirectEgress>,
     pub clamp_mss: bool,
@@ -1066,6 +1066,7 @@ pub async fn apply_topology_snapshot(
 pub fn spawn_tun_link(
     device: TunDevice,
     link: Arc<Link>,
+    egress: EgressPolicy,
     source_policy: SourceAddressPolicy,
     supervisor: DaemonSupervisor,
 ) {
@@ -1098,6 +1099,9 @@ pub fn spawn_tun_link(
                 return;
             };
             if !source_policy.authorize(&link.peer_identity, frame.as_ref()) {
+                continue;
+            }
+            if !egress.authorize(&link.peer_identity, frame.as_ref()).await {
                 continue;
             }
             if let Err(error) = device.send(frame.as_ref()).await {
@@ -2195,7 +2199,11 @@ async fn receive_secure_link<F: FakeIpMode>(
                 continue;
             }
             if direction == crypto::DataDirection::DnsReturn {
-                if let Err(reason) = context.circuit_dns.complete(&packet) {
+                if let Err(reason) =
+                    context
+                        .circuit_dns
+                        .complete(link.instance(), circuit_id, &packet)
+                {
                     context.metrics.reject("dns:return_rejected");
                     tracing::debug!(%reason, ?circuit_id, "Circuit DNS response rejected");
                 }
@@ -2237,8 +2245,8 @@ async fn receive_secure_link<F: FakeIpMode>(
             .refresh_binding(link.instance(), circuit_id);
         let source_name = context
             .egress
-            .as_ref()
-            .and_then(|policy| policy.names.get(&source_id))
+            .names
+            .get(&source_id)
             .cloned()
             .unwrap_or_else(|| link.peer.clone());
         context.metrics.circuit_rx(&source_name, packet.len());
@@ -2251,18 +2259,35 @@ async fn receive_secure_link<F: FakeIpMode>(
                     continue;
                 }
             };
-            let Some(policy) = &context.egress else {
-                context.metrics.reject("egress:dns_no_allowed_routes");
-                continue;
-            };
-            if !policy.authorize_dns_upstream(&source_id, upstream.ip()) {
+            if !context
+                .egress
+                .authorize_dns_upstream(&source_id, upstream.ip())
+            {
                 continue;
             }
+            let Some(upstream_permit) = context
+                .circuit_dns
+                .try_acquire_upstream(link.instance(), circuit_id)
+            else {
+                context.metrics.reject("dns:upstream_admission");
+                let payload = encode_dns_response(token, 1, 0, 1, b"upstream admission exhausted");
+                if let Some(frame) =
+                    context
+                        .return_flows
+                        .encrypt_dns_return(link.instance(), circuit_id, &payload)
+                {
+                    let _ = link.send_forward(&frame);
+                } else {
+                    context.metrics.reject("dns:return_no_session");
+                }
+                continue;
+            };
             let wire = wire.to_vec();
             let response_link = link.clone();
             let return_flows = context.return_flows.clone();
             let metrics = context.metrics.clone();
             context.supervisor.spawn_background(async move {
+                let _upstream_permit = upstream_permit;
                 let result = crate::fake_ip::query_upstream(&upstream, &wire)
                     .await
                     .and_then(|message| message.to_vec().map_err(Into::into));
@@ -2301,9 +2326,7 @@ async fn receive_secure_link<F: FakeIpMode>(
             continue;
         }
         context.metrics.capture(&packet);
-        if let Some(policy) = &context.egress
-            && !policy.authorize(&source_id, &packet).await
-        {
+        if !context.egress.authorize(&source_id, &packet).await {
             continue;
         }
         if fake_forward
@@ -2405,7 +2428,7 @@ mod acl_tests {
     fn ipv6_packet_from(source: &str, destination: &str) -> Vec<u8> {
         let mut packet = vec![0_u8; 40];
         packet[0] = 0x60;
-        packet[6] = 59; // No Next Header.
+        packet[6] = 58; // ICMPv6 has no port selector but is explicitly authorizable.
         packet[8..24].copy_from_slice(&source.parse::<Ipv6Addr>().unwrap().octets());
         packet[24..40].copy_from_slice(&destination.parse::<Ipv6Addr>().unwrap().octets());
         packet
@@ -2568,6 +2591,59 @@ mod acl_tests {
         );
     }
 
+    #[tokio::test]
+    async fn empty_acl_allows_only_known_sources_to_exact_tun_addresses() {
+        let metrics = Arc::new(Observability::new(0));
+        let policy = EgressPolicy {
+            names: Arc::new(HashMap::from([("source-key".into(), "source".into())])),
+            allowed_routes: Arc::new(Vec::new()),
+            allowed_local_ports: Arc::new(Vec::new()),
+            local_addresses: Arc::new(vec![
+                "100.64.10.3/24".parse().unwrap(),
+                "2001:db8::3/64".parse().unwrap(),
+            ]),
+            metrics: metrics.clone(),
+        };
+        assert!(
+            policy
+                .authorize("source-key", &ipv4_tcp([100, 64, 10, 3], 443))
+                .await
+        );
+        assert!(
+            !policy
+                .authorize("unknown", &ipv4_tcp([100, 64, 10, 3], 443))
+                .await
+        );
+        assert!(
+            !policy
+                .authorize("source-key", &ipv4_tcp([100, 64, 10, 4], 443))
+                .await
+        );
+        assert!(
+            policy
+                .authorize(
+                    "source-key",
+                    &ipv6_packet_from("2001:db8:1::1", "2001:db8::3"),
+                )
+                .await
+        );
+        assert!(
+            !policy
+                .authorize(
+                    "source-key",
+                    &ipv6_packet_from("2001:db8:1::1", "2001:db8::4"),
+                )
+                .await
+        );
+        assert_eq!(
+            metrics
+                .snapshot()
+                .acl_rejections
+                .get("egress:allowed_route_denied"),
+            Some(&2)
+        );
+    }
+
     #[test]
     fn route_acl_stays_independent_from_local_port_acl() {
         let policy = local_port_policy();
@@ -2613,10 +2689,18 @@ mod circuit_dns_tests {
             },
         );
         client
-            .complete(&encode_dns_response(7, 0, 1, 2, b"world"))
+            .complete(
+                1,
+                CircuitId([2; 16]),
+                &encode_dns_response(7, 0, 1, 2, b"world"),
+            )
             .unwrap();
         client
-            .complete(&encode_dns_response(7, 0, 0, 2, b"hello "))
+            .complete(
+                1,
+                CircuitId([2; 16]),
+                &encode_dns_response(7, 0, 0, 2, b"hello "),
+            )
             .unwrap();
         assert_eq!(receiver.await.unwrap().unwrap(), b"hello world");
     }
@@ -2690,13 +2774,21 @@ mod circuit_dns_tests {
         );
 
         client
-            .complete(&encode_dns_response(11, 1, 0, 1, b"upstream failed"))
+            .complete(
+                4,
+                CircuitId([4; 16]),
+                &encode_dns_response(11, 1, 0, 1, b"upstream failed"),
+            )
             .unwrap();
         assert_eq!(receiver.await.unwrap(), Err("upstream failed".into()));
         assert!(!client.state.lock().unwrap().pending.contains_key(&11));
         assert!(
             client
-                .complete(&encode_dns_response(11, 0, 0, 1, b"late"))
+                .complete(
+                    4,
+                    CircuitId([4; 16]),
+                    &encode_dns_response(11, 0, 0, 1, b"late")
+                )
                 .is_err()
         );
     }
@@ -2717,12 +2809,20 @@ mod circuit_dns_tests {
 
         assert!(
             client
-                .complete(&encode_dns_response(12, 0, 0, 0, b"bad"))
+                .complete(
+                    5,
+                    CircuitId([5; 16]),
+                    &encode_dns_response(12, 0, 0, 0, b"bad")
+                )
                 .is_err()
         );
         assert!(
             client
-                .complete(&encode_dns_response(12, 2, 0, 1, b"bad status"))
+                .complete(
+                    5,
+                    CircuitId([5; 16]),
+                    &encode_dns_response(12, 2, 0, 1, b"bad status")
+                )
                 .is_ok()
         );
         assert!(receiver.try_recv().is_ok());
@@ -2738,11 +2838,19 @@ mod circuit_dns_tests {
             },
         );
         client
-            .complete(&encode_dns_response(13, 0, 0, 2, b"first"))
+            .complete(
+                6,
+                CircuitId([6; 16]),
+                &encode_dns_response(13, 0, 0, 2, b"first"),
+            )
             .unwrap();
         assert!(
             client
-                .complete(&encode_dns_response(13, 0, 0, 3, b"wrong count"))
+                .complete(
+                    6,
+                    CircuitId([6; 16]),
+                    &encode_dns_response(13, 0, 0, 3, b"wrong count")
+                )
                 .is_err()
         );
         client.remove_link(6);
@@ -4888,13 +4996,11 @@ mod path_mtu_tests {
             hickory_proto::rr::RecordType::A,
         ));
         client
-            .complete(&encode_dns_response(
-                token,
-                0,
-                0,
-                1,
-                &answer.to_vec().unwrap(),
-            ))
+            .complete(
+                link.instance(),
+                binding.circuit_id,
+                &encode_dns_response(token, 0, 0, 1, &answer.to_vec().unwrap()),
+            )
             .unwrap();
         let resolved = response.await.unwrap().unwrap();
         assert!(matches!(
@@ -4927,13 +5033,11 @@ mod path_mtu_tests {
         let mut failed = hickory_proto::op::Message::response(0, hickory_proto::op::OpCode::Query);
         failed.metadata.response_code = hickory_proto::op::ResponseCode::ServFail;
         client
-            .complete(&encode_dns_response(
-                token,
-                0,
-                0,
-                1,
-                &failed.to_vec().unwrap(),
-            ))
+            .complete(
+                link.instance(),
+                binding.circuit_id,
+                &encode_dns_response(token, 0, 0, 1, &failed.to_vec().unwrap()),
+            )
             .unwrap();
         let error = match response.await.unwrap() {
             Ok(_) => panic!("SERVFAIL must fail the overlay DNS request"),
@@ -5060,7 +5164,7 @@ mod path_mtu_tests {
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let context = super::SecureReceiveContext {
             identity: Arc::new(identity::generate()),
-            egress: None,
+            egress: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
             metrics: metrics.clone(),
             authorizations,
@@ -5468,7 +5572,13 @@ mod path_mtu_tests {
             vec![("10.64.0.2/32".parse().unwrap(), "other".into())],
             metrics.clone(),
         );
-        spawn_tun_link(tun, server_link.clone(), source_policy, supervisor.clone());
+        spawn_tun_link(
+            tun,
+            server_link.clone(),
+            EgressPolicy::allow_all_for_test(metrics.clone()),
+            source_policy,
+            supervisor.clone(),
+        );
         let mut packet = vec![0_u8; 64];
         packet[0] = 0x45;
         packet[2..4].copy_from_slice(&20_u16.to_be_bytes());

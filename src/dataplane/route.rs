@@ -83,6 +83,8 @@ pub(super) const DNS_RESPONSE_CHUNK: usize = 900;
 /// Upper bound for in-flight source-side Circuit DNS queries. `pending` is
 /// otherwise unbounded per client instance and keyed by wrapping token.
 pub(super) const MAX_PENDING_DNS_QUERIES: usize = 256;
+pub(super) const MAX_UPSTREAM_DNS_QUERIES: usize = 256;
+pub(super) const MAX_CIRCUIT_UPSTREAM_DNS_QUERIES: usize = 32;
 /// Upper bound for response chunks per query and bytes per chunk. Real DNS
 /// responses are ~73x900B; anything larger is a malicious or corrupt exit.
 /// (64 chunks x 900B = 57,600B, so `MAX_DNS_RESPONSE_BYTES` below is a
@@ -108,6 +110,8 @@ pub(super) struct CircuitDnsState {
     /// (Token order is not wall-clock order across a `u64` wrap, but eviction
     /// only needs *an* oldest-first approximation under pressure.)
     order: std::collections::VecDeque<u64>,
+    upstream_in_flight: HashMap<(u64, CircuitId), usize>,
+    upstream_in_flight_total: usize,
 }
 
 /// Source-side request correlation for DNS carried inside authenticated
@@ -116,6 +120,25 @@ pub(super) struct CircuitDnsState {
 #[derive(Clone, Default)]
 pub struct CircuitDnsClient {
     pub(super) state: Arc<std::sync::Mutex<CircuitDnsState>>,
+}
+
+/// Holds admission for one exit-side upstream query until processing ends.
+pub(super) struct CircuitDnsUpstreamPermit {
+    state: Arc<std::sync::Mutex<CircuitDnsState>>,
+    circuit: (u64, CircuitId),
+}
+
+impl Drop for CircuitDnsUpstreamPermit {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        state.upstream_in_flight_total = state.upstream_in_flight_total.saturating_sub(1);
+        if let Some(count) = state.upstream_in_flight.get_mut(&self.circuit) {
+            *count = count.saturating_sub(1);
+        }
+        if state.upstream_in_flight.get(&self.circuit) == Some(&0) {
+            state.upstream_in_flight.remove(&self.circuit);
+        }
+    }
 }
 
 /// Removes request correlation when its query future is dropped. A timeout
@@ -144,6 +167,27 @@ impl Drop for PendingDnsRegistration {
 }
 
 impl CircuitDnsClient {
+    pub(super) fn try_acquire_upstream(
+        &self,
+        link_instance: u64,
+        circuit_id: CircuitId,
+    ) -> Option<CircuitDnsUpstreamPermit> {
+        let circuit = (link_instance, circuit_id);
+        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        if state.upstream_in_flight_total >= MAX_UPSTREAM_DNS_QUERIES
+            || state.upstream_in_flight.get(&circuit).copied().unwrap_or(0)
+                >= MAX_CIRCUIT_UPSTREAM_DNS_QUERIES
+        {
+            return None;
+        }
+        state.upstream_in_flight_total += 1;
+        *state.upstream_in_flight.entry(circuit).or_default() += 1;
+        Some(CircuitDnsUpstreamPermit {
+            state: self.state.clone(),
+            circuit,
+        })
+    }
+
     pub(super) async fn query(
         &self,
         binding: &SecureRoute,
@@ -218,12 +262,20 @@ impl CircuitDnsClient {
         }
     }
 
-    pub(super) fn complete(&self, payload: &[u8]) -> Result<(), String> {
+    pub(super) fn complete(
+        &self,
+        link_instance: u64,
+        circuit_id: CircuitId,
+        payload: &[u8],
+    ) -> Result<(), String> {
         let (token, status, index, total, chunk) = decode_dns_response(payload)?;
         let mut state = self.state.lock().expect("Circuit DNS state lock");
         let Some(pending) = state.pending.get_mut(&token) else {
             return Err("unknown or expired Circuit DNS token".into());
         };
+        if pending.link_instance != link_instance || pending.circuit_id != circuit_id {
+            return Err("Circuit DNS response belongs to a different circuit".into());
+        }
         if status != 0 {
             let error = String::from_utf8_lossy(chunk).into_owned();
             if let Some(sender) = pending.sender.take() {
@@ -891,13 +943,11 @@ mod tests {
         // More chunks than any real DNS response may carry.
         assert!(
             client
-                .complete(&encode_dns_response(
-                    7,
-                    0,
-                    0,
-                    MAX_DNS_RESPONSE_CHUNKS + 1,
-                    b"x"
-                ))
+                .complete(
+                    1,
+                    CircuitId([7; 16]),
+                    &encode_dns_response(7, 0, 0, MAX_DNS_RESPONSE_CHUNKS + 1, b"x")
+                )
                 .is_err()
         );
         // Range errors keep state: the DATAGRAM channel is unreliable, so a
@@ -908,7 +958,11 @@ mod tests {
         // ...and a subsequent error-status chunk still resolves it.
         assert!(
             client
-                .complete(&encode_dns_response(7, 1, 0, 1, b"upstream failed"))
+                .complete(
+                    1,
+                    CircuitId([7; 16]),
+                    &encode_dns_response(7, 1, 0, 1, b"upstream failed")
+                )
                 .is_ok()
         );
         assert_eq!(
@@ -932,10 +986,65 @@ mod tests {
         let big = vec![0u8; DNS_RESPONSE_CHUNK + 1];
         assert!(
             client
-                .complete(&encode_dns_response(8, 0, 0, 1, &big))
+                .complete(
+                    1,
+                    CircuitId([8; 16]),
+                    &encode_dns_response(8, 0, 0, 1, &big)
+                )
                 .is_err()
         );
         assert!(client.state.lock().unwrap().pending.contains_key(&8));
+    }
+
+    #[test]
+    fn dns_response_requires_exact_link_and_circuit_binding() {
+        let client = CircuitDnsClient::default();
+        let (sender, mut receiver) = oneshot::channel();
+        let circuit_id = CircuitId([7; 16]);
+        client.state.lock().unwrap().pending.insert(
+            7,
+            PendingDnsQuery {
+                link_instance: 1,
+                circuit_id,
+                sender: Some(sender),
+                chunks: Vec::new(),
+            },
+        );
+        let success = encode_dns_response(7, 0, 0, 1, b"answer");
+        assert!(client.complete(1, CircuitId([8; 16]), &success).is_err());
+        assert!(client.complete(2, circuit_id, &success).is_err());
+        let error = encode_dns_response(7, 1, 0, 1, b"wrong circuit");
+        assert!(client.complete(1, CircuitId([8; 16]), &error).is_err());
+        assert!(client.complete(2, circuit_id, &error).is_err());
+        assert!(client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(receiver.try_recv().is_err());
+        client.complete(1, circuit_id, &success).unwrap();
+        assert_eq!(receiver.blocking_recv().unwrap().unwrap(), b"answer");
+        assert!(!client.state.lock().unwrap().pending.contains_key(&7));
+    }
+
+    #[test]
+    fn upstream_dns_admission_is_bounded_and_released() {
+        let client = CircuitDnsClient::default();
+        let circuit_id = CircuitId([7; 16]);
+        let mut permits = (0..MAX_CIRCUIT_UPSTREAM_DNS_QUERIES)
+            .map(|_| client.try_acquire_upstream(1, circuit_id).unwrap())
+            .collect::<Vec<_>>();
+        assert!(client.try_acquire_upstream(1, circuit_id).is_none());
+        let other = client.try_acquire_upstream(2, CircuitId([8; 16])).unwrap();
+        drop(permits.pop());
+        assert!(client.try_acquire_upstream(1, circuit_id).is_some());
+        drop(permits);
+        drop(other);
+        assert!(client.state.lock().unwrap().upstream_in_flight.is_empty());
+        assert_eq!(client.state.lock().unwrap().upstream_in_flight_total, 0);
+
+        let client = CircuitDnsClient::default();
+        client.state.lock().unwrap().upstream_in_flight_total = MAX_UPSTREAM_DNS_QUERIES - 1;
+        let permit = client.try_acquire_upstream(1, circuit_id).unwrap();
+        assert!(client.try_acquire_upstream(2, CircuitId([8; 16])).is_none());
+        drop(permit);
+        assert!(client.try_acquire_upstream(2, CircuitId([8; 16])).is_some());
     }
 
     #[test]
@@ -953,18 +1062,30 @@ mod tests {
         );
         assert!(
             client
-                .complete(&encode_dns_response(9, 0, 1, 2, b" world"))
+                .complete(
+                    1,
+                    CircuitId([9; 16]),
+                    &encode_dns_response(9, 0, 1, 2, b" world")
+                )
                 .is_ok()
         );
         assert!(
             client
-                .complete(&encode_dns_response(9, 0, 0, 2, b"hello"))
+                .complete(
+                    1,
+                    CircuitId([9; 16]),
+                    &encode_dns_response(9, 0, 0, 2, b"hello")
+                )
                 .is_ok()
         );
         assert_eq!(receiver.blocking_recv().unwrap().unwrap(), b"hello world");
         assert!(
             client
-                .complete(&encode_dns_response(9, 0, 0, 1, b"late"))
+                .complete(
+                    1,
+                    CircuitId([9; 16]),
+                    &encode_dns_response(9, 0, 0, 1, b"late")
+                )
                 .is_err()
         );
 
@@ -980,7 +1101,11 @@ mod tests {
         );
         assert!(
             client
-                .complete(&encode_dns_response(10, 1, 0, 1, b"upstream failed"))
+                .complete(
+                    2,
+                    CircuitId([10; 16]),
+                    &encode_dns_response(10, 1, 0, 1, b"upstream failed")
+                )
                 .is_ok()
         );
         assert_eq!(
@@ -1000,22 +1125,38 @@ mod tests {
         );
         assert!(
             client
-                .complete(&encode_dns_response(11, 0, 0, 0, b""))
+                .complete(
+                    3,
+                    CircuitId([11; 16]),
+                    &encode_dns_response(11, 0, 0, 0, b"")
+                )
                 .is_err()
         );
         assert!(
             client
-                .complete(&encode_dns_response(11, 0, 1, 1, b""))
+                .complete(
+                    3,
+                    CircuitId([11; 16]),
+                    &encode_dns_response(11, 0, 1, 1, b"")
+                )
                 .is_err()
         );
         assert!(
             client
-                .complete(&encode_dns_response(11, 0, 0, 2, b"a"))
+                .complete(
+                    3,
+                    CircuitId([11; 16]),
+                    &encode_dns_response(11, 0, 0, 2, b"a")
+                )
                 .is_ok()
         );
         assert!(
             client
-                .complete(&encode_dns_response(11, 0, 1, 3, b"b"))
+                .complete(
+                    3,
+                    CircuitId([11; 16]),
+                    &encode_dns_response(11, 0, 1, 3, b"b")
+                )
                 .is_err()
         );
 

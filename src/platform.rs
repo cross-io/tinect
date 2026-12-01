@@ -3569,18 +3569,18 @@ async fn linux_cleanup_overlay_routes_inner(
         ownership.delete_pending.remove(&prefix);
         let predecessors = ownership.predecessors.remove(&prefix).unwrap_or_default();
         #[cfg(test)]
-        let injected_failure = fail_predecessors.is_some_and(|prefixes| prefixes.contains(&prefix));
+        let mut injected_failure =
+            fail_predecessors.is_some_and(|prefixes| prefixes.contains(&prefix));
         let mut remaining = Vec::new();
-        for (_index, route) in predecessors.into_iter().rev().enumerate() {
+        for route in predecessors.into_iter().rev() {
             // Keep the persistent route flags from the kernel snapshot;
             // stripping ONLINK can make the original gateway invalid.
             let original = route.clone();
+            // Exercise a real netlink error only for the first restored route
+            // in the isolated test netns; production preserves every route.
             #[cfg(test)]
-            let mut route = route;
-            // Exercise a real netlink error in the isolated test netns;
-            // outside cfg(test) the exact route message is always used.
-            #[cfg(test)]
-            if injected_failure && _index == 0 {
+            let route = if std::mem::take(&mut injected_failure) {
+                let mut route = route;
                 route.attributes.retain(|attribute| {
                     !matches!(
                         attribute,
@@ -3592,7 +3592,10 @@ async fn linux_cleanup_overlay_routes_inner(
                     .push(rtnetlink::packet_route::route::RouteAttribute::Oif(
                         u32::MAX,
                     ));
-            }
+                route
+            } else {
+                route
+            };
             if let Err(error) = handle.route().add(route).execute().await
                 && !linux_netlink_route_exists(&error)
             {

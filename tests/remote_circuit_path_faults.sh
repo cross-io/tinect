@@ -113,6 +113,7 @@ tun: {name: tunb, addresses: [10.69.0.3/32]}
 link_health: {keepalive_secs: 1, idle_timeout_secs: 15, reconnect_interval_secs: 1}
 peers:
   a: {public_key: $AK, endpoints: [quic://10.251.0.1:4433], paths: [{path: [b, a]}]}
+  c: {public_key: $CK, endpoints: []}
   d: {public_key: $DK, endpoints: [quic://10.252.0.2:4436], paths: [{path: [b, d]}]}
 connect_to: [d]
 EOF
@@ -124,6 +125,7 @@ listen: quic://0.0.0.0:4436
 tun: {name: tund, addresses: [10.69.0.4/32]}
 link_health: {keepalive_secs: 1, idle_timeout_secs: 15, reconnect_interval_secs: 1}
 peers:
+  a: {public_key: $AK, endpoints: []}
   b: {public_key: $BK, endpoints: [quic://10.252.0.1:4434], paths: [{path: [d, b]}]}
   c: {public_key: $CK, endpoints: [quic://10.253.0.2:4435], paths: [{path: [d, c]}]}
 connect_to: [c]

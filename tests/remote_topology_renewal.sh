@@ -59,6 +59,7 @@ link_health: {keepalive_secs: 1, idle_timeout_secs: 15, reconnect_interval_secs:
 peers:
   a: {public_key: $AK, endpoints: [quic://10.212.0.1:4433], paths: [{path: [b, a]}]}
   c: {public_key: $CK, endpoints: [quic://10.213.0.2:4435], paths: [{path: [b, c]}]}
+  d: {public_key: $DK, endpoints: []}
 connect_to: [c]
 EOF
 cat >"$WORK/c.yaml" <<EOF

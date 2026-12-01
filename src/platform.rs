@@ -3037,6 +3037,13 @@ fn linux_netlink_is_missing(error: &rtnetlink::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_link_lookup_is_missing(error: &rtnetlink::Error) -> bool {
+    linux_netlink_is_missing(error)
+        || matches!(error, rtnetlink::Error::NetlinkError(message)
+            if message.code.map(|code| code.get()) == Some(-libc::ERANGE))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_netlink_route_exists(error: &rtnetlink::Error) -> bool {
     matches!(error, rtnetlink::Error::NetlinkError(message)
         if message.code.map(|code| code.get()) == Some(-libc::EEXIST))
@@ -3391,7 +3398,7 @@ async fn linux_cleanup_overlay_routes(
         .await
     {
         Ok(link) => link.map(|link| link.header.index),
-        Err(error) if linux_netlink_is_missing(&error) => None,
+        Err(error) if linux_link_lookup_is_missing(&error) => None,
         Err(error) => return Err(netlink_error(error)),
     };
     let mut failures = Vec::new();

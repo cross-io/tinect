@@ -58,8 +58,13 @@ destination is derived from the end of the path, and control messages are only a
 `(Link instance, CircuitId)`. The destination verifies the path, transit/relay admission and OPEN
 signature, and sends the signature OpenAck only after installing the ECDH DATA session; the
 decrypted user IP packet must still pass through `EgressPolicy::authorize()` separately. An
-OpenReject can be signed by a destination or path node that actually rejects the OPEN, and the
-source matches the waiter by CircuitId, Link instance, and allowed response identity.
+OpenReject can be signed by a destination or path node that actually rejects the OPEN. Every relay
+verifies the result signature and that its signer belongs to the stored downstream path suffix
+before forwarding or reclaiming state. An invalid signature or unrelated signer cannot mutate
+labels. For a valid relayed rejection, the exact old binding, lease deadline, both label directions,
+and tombstone are reclaimed synchronously before best-effort forwarding; a delayed result cannot
+delete a replacement. The source then matches the waiter by CircuitId, Link instance, and allowed
+response identity.
 
 `CircuitClose`, `CircuitRenew`, `CircuitRenewAck`, and `CircuitBroken` use CircuitId, a counter or
 reason, and a signature to prevent stale state from being restored. `CircuitBroken` also reports
@@ -83,7 +88,11 @@ failed.
 
 TopologySync's `mode` is Snapshot or Delta; a Delta must fit in a single chunk. A Snapshot may be
 fragmented. The receiver applies it atomically only after it has been fully reassembled, validated,
-and checked against size limits, then returns SnapshotAck. The LSA format is:
+and checked against size limits, then returns SnapshotAck. Valid higher-sequence renewals continue
+to fan out even when neighbors and capacities are unchanged; only semantic generation changes wake
+Circuit reconciliation. Topology admission is capped at 65,536 LSAs and 262,144 directed neighbors.
+Duplicate neighbors are rejected. A monotonic capacity generation is allocated globally, allowing
+removed edges to be reclaimed without letting stale events reuse their old generation. The LSA format is:
 
 ```text
 origin[16] | sequence:u64 | expires_at:u64 | neighbor_count:u16
@@ -161,7 +170,9 @@ by 66 bytes for a normal link, and 82 bytes for the FEC link.
 Unix socket requests use `opcode:u8 | body_length:u16 | body`; responses use
 `opcode:u8 | status:u8 | body_length:u16 | body`. EOF marks the end of the exchange. Opcodes are:
 1 Status, 2 Routes, 3 Topology, and 4 PCAP; status 0 indicates success. The socket is owned by the
-daemon and has mode `0600`. Configuration does not support hot reload, so the management interface
+daemon and has mode `0600`. Binding happens before Link or host-network setup. Regular files,
+symlinks, foreign-UID sockets, and active sockets are not replaced; cleanup checks the bound
+socket's device/inode before unlinking its pathname. Configuration does not support hot reload, so the management interface
 has no Reload opcode. Circuit status records include local preferred-path migration state. These
 fields belong to the local management interface and are not part of the network Circuit wire
 format. The CLI renders responses as JSON, DOT, or PCAP files; those display formats are not part of

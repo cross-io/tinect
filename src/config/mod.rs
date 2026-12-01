@@ -403,7 +403,7 @@ impl From<Vec<String>> for LifecycleCommands {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
-    /// Unix-domain status socket. Defaults to /run/tinect/<node id>.sock.
+    /// Unix-domain status socket. Defaults to `/run/tinect/<node id>.sock`.
     pub status_socket: Option<String>,
     /// Optional local HTTP listener exposing Prometheus text metrics.
     pub metrics_listen: Option<SocketAddr>,

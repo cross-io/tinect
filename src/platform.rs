@@ -3294,7 +3294,7 @@ async fn linux_install_overlay_routes_inner(
             let error = netlink_error(error);
             let error = match linux_cleanup_overlay_routes_inner(
                 tun_name,
-                &ownership.overlay,
+                &mut ownership.overlay,
                 #[cfg(test)]
                 rollback_route_failures,
                 #[cfg(test)]
@@ -3571,10 +3571,12 @@ async fn linux_cleanup_overlay_routes_inner(
         #[cfg(test)]
         let injected_failure = fail_predecessors.is_some_and(|prefixes| prefixes.contains(&prefix));
         let mut remaining = Vec::new();
-        for (_index, mut route) in predecessors.into_iter().rev().enumerate() {
+        for (_index, route) in predecessors.into_iter().rev().enumerate() {
             // Keep the persistent route flags from the kernel snapshot;
             // stripping ONLINK can make the original gateway invalid.
             let original = route.clone();
+            #[cfg(test)]
+            let mut route = route;
             // Exercise a real netlink error in the isolated test netns;
             // outside cfg(test) the exact route message is always used.
             #[cfg(test)]
@@ -5266,13 +5268,8 @@ mod tests {
         assert!(message.contains("injected rollback failure"), "{message}");
         assert_eq!(ownership.overlay.prefixes.len(), 2);
         assert_eq!(ownership.underlay.routes.len(), 1);
-        assert!(ownership.overlay.delete_pending.contains(&prefix));
-        assert!(
-            !ownership
-                .overlay
-                .delete_pending
-                .contains(&restore_only_prefix)
-        );
+        assert!(ownership.overlay.needs_tun_delete(&prefix));
+        assert!(!ownership.overlay.needs_tun_delete(&restore_only_prefix));
 
         // Failed deletion keeps the Tinect route. Failed restoration has
         // already deleted it, but must retain only the predecessor debt.

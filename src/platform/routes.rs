@@ -124,6 +124,20 @@ impl OverlayRouteOwnership {
         self.prefixes.contains(prefix)
     }
 
+    /// Whether the kernel still needs Tinect's route removed. Restoration-only
+    /// debt is not an active route and must be cleaned before reinstalling.
+    #[doc(hidden)]
+    pub fn needs_tun_delete(&self, prefix: &IpNet) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.delete_pending.contains(prefix)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.owns_prefix(prefix)
+        }
+    }
+
     /// A failed installation can leave routes that were never committed to
     /// the active route set. Retry their cleanup before reinstalling them, so
     /// the fresh snapshot cannot mistake our own route for an administrator's.

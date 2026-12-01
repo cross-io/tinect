@@ -1169,10 +1169,14 @@ impl Router {
                     .expect("relay label table lock")
                     .get(&key.incoming_instance)
                 {
-                    table
-                        .write()
-                        .expect("relay label lock")
-                        .remove(key.circuit_id);
+                    let mut table = table.write().expect("relay label lock");
+                    if table.forward(key.circuit_id).is_some_and(|label| {
+                        binding.outgoing.as_ref().is_some_and(|outgoing| {
+                            outgoing.instance() == label.outgoing.instance()
+                        })
+                    }) {
+                        table.remove(key.circuit_id);
+                    }
                 }
                 if let Some(outgoing) = &binding.outgoing
                     && let Some(table) = self
@@ -1181,10 +1185,13 @@ impl Router {
                         .expect("relay label table lock")
                         .get(&outgoing.instance())
                 {
-                    table
-                        .write()
-                        .expect("reverse relay label lock")
-                        .remove(key.circuit_id);
+                    let mut table = table.write().expect("reverse relay label lock");
+                    if table
+                        .forward(key.circuit_id)
+                        .is_none_or(|label| label.outgoing.instance() == key.incoming_instance)
+                    {
+                        table.remove(key.circuit_id);
+                    }
                 }
             }
             expired_bindings
@@ -2927,6 +2934,101 @@ mod tests {
                 .unwrap()
                 .bindings
                 .contains_key(&(third.instance(), id))
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_expiry_preserves_an_installed_sources_reverse_label() {
+        let source_a = crate::identity::generate();
+        let source_b = crate::identity::generate();
+        let exit_key = crate::identity::generate();
+        let relay = crate::identity::node_id(&crate::identity::generate().verifying_key());
+        let identity_a = crate::identity::node_id(&source_a.verifying_key());
+        let identity_b = crate::identity::node_id(&source_b.verifying_key());
+        let exit = crate::identity::node_id(&exit_key.verifying_key());
+        let first = TestLink::make("source-a", identity_a.clone(), 41);
+        let pending = TestLink::make("source-b", identity_b.clone(), 42);
+        let outgoing = TestLink::make("exit", exit.clone(), 43);
+        let router = Router::new(
+            relay.clone(),
+            TransitPolicy::new(true, HashMap::new()),
+            TestDirectory {
+                links: vec![first.clone(), pending.clone(), outgoing.clone()],
+            },
+        );
+        router
+            .set_known_sources(HashSet::from([identity_a.clone(), identity_b.clone()]))
+            .await;
+        let id = CircuitId([124; 16]);
+        let first_open = OpenRequest::new(
+            identity_a.clone(),
+            &source_a,
+            exit.clone(),
+            vec![
+                identity_a,
+                relay.clone(),
+                outgoing.peer_identity().to_owned(),
+            ],
+            id,
+            [201; 32],
+        );
+        let binding = router
+            .handle_open(first.as_ref(), &first_open)
+            .await
+            .unwrap()
+            .unwrap();
+        router.install_relay_open(first.clone(), &binding).unwrap();
+        let pending_open = OpenRequest::new(
+            identity_b.clone(),
+            &source_b,
+            exit,
+            vec![identity_b, relay, outgoing.peer_identity().to_owned()],
+            id,
+            [202; 32],
+        );
+        router
+            .handle_open(pending.as_ref(), &pending_open)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let deadline = Instant::now() - std::time::Duration::from_secs(1);
+        let key = LeaseKey {
+            incoming_instance: pending.instance(),
+            circuit_id: id,
+        };
+        {
+            let mut state = router.binding_state.write().unwrap();
+            let generation = {
+                let binding = state.bindings.get_mut(&(pending.instance(), id)).unwrap();
+                binding.lease_deadline = deadline;
+                binding.lease_generation
+            };
+            state.deadlines.insert_or_reset(key, deadline, generation);
+        }
+        assert_eq!(
+            router.expire_due_bindings(Instant::now()).await,
+            vec![(pending.instance(), id)]
+        );
+
+        let labels = router.relay_labels_for(outgoing.instance());
+        assert_eq!(
+            labels
+                .read()
+                .unwrap()
+                .forward(id)
+                .unwrap()
+                .outgoing
+                .instance(),
+            first.instance()
+        );
+        assert!(
+            router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(first.instance(), id))
         );
     }
 

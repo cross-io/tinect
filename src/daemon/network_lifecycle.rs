@@ -301,7 +301,7 @@ pub(crate) async fn sync_managed_overlay_routes(
         // A partially successful withdrawal is no longer logically active,
         // even when another selected prefix still needs cleanup.
         active.retain(|prefix| {
-            !to_remove_set.contains(prefix) || withdrawing.overlay.owns_prefix(prefix)
+            !to_remove_set.contains(prefix) || withdrawing.overlay.needs_tun_delete(prefix)
         });
         ownership.extend(withdrawing.overlay);
         if let Err(error) = result {

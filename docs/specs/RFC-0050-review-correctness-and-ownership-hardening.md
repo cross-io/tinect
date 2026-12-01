@@ -2,7 +2,7 @@
 
 - Number: RFC-0050
 - Title: Review Correctness and Ownership Hardening
-- Status: Accepted
+- Status: Implemented
 - Created: 2026-12-01
 - Last updated: 2026-12-01
 
@@ -174,6 +174,18 @@ new state instead of dropping newer valid state or extending leases.
 - `cargo fmt --check`, strict Clippy, workspace tests, strict rustdoc, and the
   relevant privileged network matrix all pass without leftover namespaces,
   TUN devices, routes, sockets, or firewall rules.
+
+## Implementation Record
+
+The implementation landed on the `hardening/review-followups` branch. Unit tests,
+strict Linux Clippy and workspace tests, strict rustdoc, ShellCheck and privileged
+namespace tests cover renewal propagation, bounded topology capacity and hop-limited
+search, exact egress matching, DNS response identity and admission, relay signature
+roles, status ownership, TUN retention, displaced-route restoration, cleanup failures,
+and per-instance macOS NAT anchors. The privileged CI matrix also passes stable
+four-node TTL renewals and direct/two-relay fault injection with downstream restart,
+Link replacement, loss, delay, and duplicate underlay packets. Coverage and all
+other network integration checks pass in CI run `46640094188`.
 
 ## Open Questions
 

@@ -515,6 +515,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cleanup_collects_route_operation_after_caller_cancellation() {
+        use futures_util::TryStreamExt as _;
         if unsafe { libc::geteuid() } != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {

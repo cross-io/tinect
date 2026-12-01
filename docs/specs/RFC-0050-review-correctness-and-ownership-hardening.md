@@ -57,10 +57,14 @@ unauthenticated messages do neither. Snapshot application remains staged and
 atomic. Pruning an expired edge and restoring an expired LSA are semantic
 changes even when its neighbor list is unchanged.
 
-Topology has global LSA and stored-neighbor budgets. Existing-origin renewal at
-capacity remains valid when it does not increase the counts. Replacement that
-would exceed a budget is rejected instead of evicting authoritative LSAs.
-Capacity generations are allocated from a topology-wide monotonic sequence;
+Topology has global LSA, stored-neighbor, and Snapshot wire-byte budgets. The
+byte budget accounts for control-frame overhead and actual chunk boundaries in
+the common local/remote admission path, with pruning reducing the space used by
+future Snapshots. Existing-origin renewal at capacity remains valid when it
+replaces its previous size and counts. Replacement that would exceed a budget is
+rejected instead of evicting authoritative LSAs, and cannot create state that
+receivers could never reassemble. Capacity generations use a topology-wide
+monotonic sequence;
 entries for removed edges may be reclaimed because re-adding an edge obtains a
 new generation.
 
@@ -102,15 +106,16 @@ happen synchronously before any network await. The captured reverse Link is used
 for best-effort forwarding afterward. A late result cannot look up and destroy a
 replacement binding.
 
-Final relay OPEN installation and Link teardown serialize binding and both
-label directions through the same state owner. Installation rechecks duplicate
-and closed state, including a reverse label owned by another incoming Link.
-Multiple legal rejection candidates fail closed rather than selecting one by
-hash iteration. Abort cleanup has the expected incoming and outgoing Link
-instances even if teardown already removed the binding, and removes each label
-only when it still points at that exact peer. No standard mutex guard is held
-across network admission or Tokio awaits; filtered binding iterators do not
-retain a read guard while acquiring the mutation lock.
+Final relay OPEN installation, Link teardown, and lease expiry serialize binding
+and both label directions through the same state owner. Installation rechecks
+duplicate and closed state, including a reverse label owned by another incoming
+Link. A rejection selects the exact binding identified by its installed reverse
+label, even when another duplicate OPEN is pending. A missing or conflicting
+owner fails closed; a directory Link is not a substitute for ownership proof.
+Abort cleanup has the expected incoming and outgoing Link instances even if
+teardown already removed the binding, and removes each label only when it still
+points at that exact peer. No standard mutex guard or filtered binding iterator
+borrow is held across a mutation lock acquisition or Tokio await.
 
 ### 4. Host resource ownership
 
@@ -120,7 +125,9 @@ choosing transit-local mode cannot silently drop the only handle.
 
 The management listener binds before Link or host-network setup. Existing
 regular files, symlinks, foreign-UID sockets, and active sockets are failed
-closed; only a stale locally-owned socket can be replaced. Its guard records the
+closed; only a stale locally-owned socket can be replaced. A nonblocking socket
+probe treats in-progress/backlog-full connections as occupied and reclaims the
+pathname only after an explicit connection refusal. Its guard records the
 bound socket identity and unlinks the pathname only while it still identifies
 that same socket. Application shutdown never performs an unguarded pathname
 removal.
@@ -133,20 +140,31 @@ shutdown. This preserves deliberate default-route takeover without silently
 deleting an administrator route.
 
 Each successful kernel mutation is recorded immediately in caller-owned
-ownership, even if a later installation step fails. Failed installation
-preserves this partial token for `NetworkResources`, and an immediate rollback
-failure is appended to the original installation error rather than discarding
-that token. Before reinstalling a prefix, dynamic reconciliation cleans any
-uncommitted retained route; it never snapshots its own leftover route as an
-administrator predecessor. Failed synchronization publishes the retained token
-to the same shutdown ledger as successful synchronization.
+ownership, even if a later installation step fails. Restored routes preserve
+their kernel route flags, including `onlink` gateway semantics. Failed
+installation preserves residual ownership for `NetworkResources`, and an
+immediate rollback failure is appended to the original installation error.
+Successful rollback removes its ownership debt. Remaining deletion and
+predecessor-restoration work are tracked separately, so retrying a failed
+restoration never deletes the predecessor it just restored. A deleted TUN's
+attached routes are already gone, but predecessor restoration still proceeds.
+
+Route operations publish their residual token through a persistent watch
+result. Supervised cancellation does not abort the platform operation or lose
+an unconsumed result; `NetworkResources` joins those results before final
+cleanup with a bounded wait and retains unfinished operations on timeout.
+Before reinstalling a prefix, dynamic reconciliation cleans any uncommitted
+retained route; it never snapshots its own leftover route as an administrator
+predecessor. Partial withdrawal updates active prefixes according to actual
+residual ownership, and failed addition rollback retains only failed residuals.
+Failed synchronization publishes retained ownership to the same shutdown ledger
+as successful synchronization.
 
 Cleanup attempts every owned item and reports aggregate failures. Already-absent
-objects are idempotent success, including an empty token with no TUN. A nonempty
-token cannot be discarded merely because the TUN lookup failed. Startup rollback
-preserves the original failure and records cleanup failure, while normal
-shutdown records and returns cleanup failure. macOS exit NAT uses an
-instance-specific anchor derived from the effective TUN name.
+objects are idempotent success. Startup rollback preserves the original failure
+and records cleanup failure, while normal shutdown records and returns cleanup
+failure. macOS exit NAT uses an instance-specific anchor derived from the
+effective TUN name.
 
 ### 5. UDP socket-pool notification
 
@@ -171,8 +189,9 @@ new state instead of dropping newer valid state or extending leases.
 
 - Stable four-node topology survives more than two LSA TTLs while renewal
   fanout does not cause another OPEN or reconciliation generation change.
-- Topology admission, generation reuse, dense path search, and path-length
-  boundaries have deterministic positive and rejection tests.
+- Topology admission, generation reuse, dense path search, path-length, and
+  aggregate encoded Snapshot byte boundaries have deterministic positive and
+  rejection tests, including existing-origin renewal at the boundary.
 - Empty ACL, exact-address, IPv4/IPv6 sibling-prefix, legacy bridge, and return
   paths cover both allowed and denied traffic.
 - Wrong-Link/Circuit DNS responses leave pending queries intact; task and
@@ -182,11 +201,14 @@ new state instead of dropping newer valid state or extending leases.
   teardown interleavings leave no stale labels and converge in bounded time.
   Privileged tests include direct and two-relay Circuits.
 - Delayed first-Link and transit-local tests retain TUN. Status guard tests
-  protect regular files and replacement sockets. Route tests restore an
-  administrator route after partial failure and normal shutdown. A later-prefix
-  installation failure combined with injected rollback/restoration failure
-  retains the complete token; ordinary cleanup retry restores the administrator
-  route and removes the pinned underlay host route.
+  protect regular files and replacement sockets using nonblocking liveness
+  probing. Route tests restore administrator routes after partial failure and
+  normal shutdown, preserving kernel flags and predecessors after TUN removal.
+  Distinct injected deletion and restoration failures retain their respective
+  residual work without replaying completed recovery, and ordinary cleanup
+  converges while removing owned underlay host routes. Cancelling the logical
+  worker before consuming a route-operation receipt still lets final cleanup
+  collect the residual token and restore the administrator route.
 - `cargo fmt --check`, strict Clippy, workspace tests, strict rustdoc, and the
   relevant privileged network matrix all pass without leftover namespaces,
   TUN devices, routes, sockets, or firewall rules.

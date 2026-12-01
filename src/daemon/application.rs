@@ -277,14 +277,11 @@ async fn up_loaded(
         if has_routes && c.managed_routes {
             let underlay = collect_underlay_endpoints(&c, &dns).await;
             let prefixes = managed_overlay_prefixes(&c);
-            let mut installed_routes = platform::RouteInstallOwnership::default();
-            let result = platform::install_overlay_routes(
-                &c.tun.name,
-                &prefixes,
-                &underlay,
-                &mut installed_routes,
-            )
-            .await;
+            let (installed_routes, result) = network_resources
+                .route_operations()
+                .install(&c.tun.name, &prefixes, &underlay)
+                .wait()
+                .await;
             network_resources.underlay_routes = Some(installed_routes.underlay);
             *overlay_route_ownership.write().await = installed_routes.overlay;
             if let Err(error) = result {
@@ -431,6 +428,7 @@ async fn up_loaded(
             let refresh_fake_ip = fake_ip.clone();
             let managed_route_tun = c.tun.name.clone();
             let managed_routes_enabled = c.managed_routes && has_routes;
+            let managed_route_operations = network_resources.route_operations();
             let managed_route_ownership = managed_route_ownership.clone();
             let mut active_overlay_ownership = overlay_route_ownership.read().await.clone();
             let initial_tun_mtu = initial_tun_mtu(&c);
@@ -474,6 +472,7 @@ async fn up_loaded(
                                 || active_overlay_ownership.has_uncommitted(&active_managed_overlay_routes) {
                                 let sync_result = sync_managed_overlay_routes(
                                     &managed_route_tun,
+                                    &managed_route_operations,
                                     &mut active_managed_overlay_routes,
                                     &mut active_overlay_ownership,
                                     desired_managed_routes,

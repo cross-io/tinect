@@ -82,11 +82,12 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   paths. `DaemonSupervisor` cancels, joins, and enforces shutdown deadlines for top-level tasks.
   `runtime::TaskGroup` is used only by services with multiple long-lived subtasks; it currently
   manages the FakeIP DNS listener. Services that already use a `JoinSet` are not wrapped again.
-  `NetworkResources` retains the TUN handle until all workers stop, incrementally records installed
-  routes and displaced predecessors even when installation fails, and preserves failed cleanup
-  tokens for retry. Before retrying an uncommitted prefix, route synchronization cleans its retained
-  token rather than capturing Tinect's own route as the predecessor. The status listener binds before
-  network setup and uses a device/inode ownership guard. The application still holds Router,
+  `NetworkResources` retains the TUN handle until all workers stop, tracks residual route deletion
+  and predecessor-restoration work, and collects detached operation results when the logical worker
+  is cancelled. Partial route operations update the shared token before logical reconciliation
+  commits, preserving kernel route flags and never replaying completed rollback debt. The status
+  listener binds before network setup, uses a nonblocking liveness probe, and uses a device/inode
+  ownership guard. The application still holds Router,
   FakeIP runtime, and network resources separately after startup, so runtime ownership is not yet
   fully unified.
 - `status`, `observability`: Provide bounded PCAP capture, status snapshots, the Unix management

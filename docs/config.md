@@ -263,7 +263,7 @@ The same packet first enters the TUN and is then reinjected with the same tuple,
 
 With `managed_routes: false`, Tinect does not install automatic masquerade rules or operating-system routes, but still runs the ctnetlink worker and installs the directional conntrack zone. The operator configures NAT and policy routing: direct selected traffic into the TUN, route reinjected packets to the default egress, and apply SNAT/masquerade to those packets in the default egress's postrouting chain. See `tests/remote_direct_fallback_unmanaged.sh` for an example.
 
-`runtime.status_socket` is a native-only Unix socket bound before Link or host-network setup. Startup fails if the path is a regular file, a symlink, a foreign-UID socket, or an active daemon socket; only a stale same-UID socket can be carefully replaced. Its ownership guard records the bound socket's device/inode, so shutdown never removes a regular file or a later replacement socket. `runtime.metrics_listen` must be the loopback
+`runtime.status_socket` is a native-only Unix socket bound before Link or host-network setup. Startup fails if the path is a regular file, a symlink, a foreign-UID socket, or an active daemon socket; only a stale same-UID socket with an explicit connection refusal can be carefully replaced; liveness probing is nonblocking and treats a full accept backlog as occupied. Its ownership guard records the bound socket's device/inode, so shutdown never removes a regular file or a later replacement socket. `runtime.metrics_listen` must be the loopback
 address (either `127.0.0.0/8` or `::1`). PCAP contains the decrypted inner IP payload,
 `pcap_buffer_packets` remains `0` by default (off), and the upper limit is `65536`.
 
@@ -307,9 +307,10 @@ Each manual path can specify `override_routes`. An item with `ip_cidr`, `domain`
 The destination of `path_policies` must also be a configured peer; it only constrains the automatic
 path: `prefer_via` is prioritized, `require_via` and `avoid` are hard constraints, and `max_hops`
 limits the maximum number of edges in 1..=15 (thus at most 16 nodes). Waypoint lists reject
-duplicates. Topology admission is capped at 65,536 LSAs and 262,144 directed neighbors; duplicate
-neighbors, excess origins, and replacements that would exceed these budgets are rejected rather
-than silently consuming unbounded memory. Ordinary automatic search uses deterministic Dijkstra;
+duplicates. Topology admission is capped at 65,536 LSAs, 262,144 directed neighbors, and 4 MiB of
+encoded Snapshot frames including transport overhead. Duplicate neighbors, excess origins, and
+replacements that would exceed any of these budgets are rejected rather than silently consuming
+unbounded memory or creating an unsendable Snapshot. Ordinary automatic search uses deterministic Dijkstra;
 waypoint-aware search has a fixed expansion budget and fails closed when exhausted. Nodes publish
 signed Link-State advertisements every 15 seconds, and the advertisements are valid for 50 seconds.
 

@@ -874,7 +874,7 @@ impl Router {
         let rejected = {
             let _commit = self.relay_commit.write().expect("relay commit lock");
             let state = self.binding_state.read().expect("binding state lock");
-            let mut candidates = state
+            let candidates = state
                 .bindings
                 .iter()
                 .filter(|((_, bound_circuit), binding)| {
@@ -895,21 +895,12 @@ impl Router {
                         *incoming_instance,
                         binding.outgoing.clone(),
                     )
-                });
-            let Some((authorized, incoming_instance, outgoing)) = candidates.next() else {
-                return Ok(None);
-            };
-            if !authorized {
-                return Err(CircuitError::Denied);
-            }
-            if candidates.next().is_some() {
-                return Err(CircuitError::Rebinding);
-            }
-            // The filtered iterator also borrows the read guard. Release both
-            // before reacquiring the binding state for the exact mutation.
-            drop(candidates);
+                })
+                .collect::<Vec<_>>();
             drop(state);
-            let outgoing = outgoing.expect("matched bindings always have a relay next hop");
+            if candidates.is_empty() {
+                return Ok(None);
+            }
             let previous = self
                 .relay_labels
                 .read()
@@ -922,13 +913,18 @@ impl Router {
                         .forward(circuit_id)
                         .map(|binding| binding.outgoing)
                 })
-                .or_else(|| self.links.by_instance(incoming_instance));
-            if previous
-                .as_ref()
-                .is_some_and(|previous| previous.instance() != incoming_instance)
-            {
-                return Err(CircuitError::Rebinding);
+                .ok_or(CircuitError::Rebinding)?;
+            // The reverse label proves which OPEN has actually been installed.
+            // An uninstalled duplicate neither authorizes nor suppresses a
+            // rejection for that exact owner, and vice versa.
+            let (authorized, incoming_instance, outgoing) = candidates
+                .into_iter()
+                .find(|(_, incoming_instance, _)| *incoming_instance == previous.instance())
+                .ok_or(CircuitError::Rebinding)?;
+            if !authorized {
+                return Err(CircuitError::Denied);
             }
+            let outgoing = outgoing.expect("matched bindings always have a relay next hop");
             let mut state = self.binding_state.write().expect("binding state lock");
             let current_outgoing = state
                 .bindings
@@ -969,7 +965,7 @@ impl Router {
             }
             Some(RejectedRelay {
                 incoming_instance,
-                previous,
+                previous: Some(previous),
                 circuit_id,
                 outgoing,
             })
@@ -1139,60 +1135,65 @@ impl Router {
     }
     pub async fn expire_due_bindings(&self, now: Instant) -> Vec<(u64, CircuitId)> {
         let expired_bindings = {
-            let mut state = self.binding_state.write().expect("binding state lock");
-            let due = state.deadlines.pop_due(now);
-            due.into_iter()
-                .filter_map(|deadline| {
-                    let key = deadline.key;
-                    let (lease_deadline, lease_generation) = state
-                        .bindings
-                        .get(&(key.incoming_instance, key.circuit_id))
-                        .map(|binding| (binding.lease_deadline, binding.lease_generation))?;
-                    if lease_generation != deadline.generation || lease_deadline > now {
+            let _commit = self.relay_commit.write().expect("relay commit lock");
+            let expired_bindings = {
+                let mut state = self.binding_state.write().expect("binding state lock");
+                let due = state.deadlines.pop_due(now);
+                due.into_iter()
+                    .filter_map(|deadline| {
+                        let key = deadline.key;
+                        let (lease_deadline, lease_generation) = state
+                            .bindings
+                            .get(&(key.incoming_instance, key.circuit_id))
+                            .map(|binding| (binding.lease_deadline, binding.lease_generation))?;
+                        if lease_generation != deadline.generation || lease_deadline > now {
+                            state
+                                .deadlines
+                                .insert_or_reset(key, lease_deadline, lease_generation);
+                            return None;
+                        }
                         state
-                            .deadlines
-                            .insert_or_reset(key, lease_deadline, lease_generation);
-                        return None;
-                    }
-                    state
-                        .bindings
-                        .remove(&(key.incoming_instance, key.circuit_id))
-                        .map(|binding| (key, binding))
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut expired = Vec::with_capacity(expired_bindings.len());
-        for (key, binding) in expired_bindings {
-            // Expired bindings join the same tombstone set as closes/aborts:
-            // without it an expired CircuitId is immediately re-OPENable with
-            // different path/key material.
-            insert_closed_tombstone(&self.closed, (key.incoming_instance, key.circuit_id));
-            self.authorizations
-                .remove(key.incoming_instance, key.circuit_id)
-                .await;
-            if let Some(table) = self
-                .relay_labels
-                .read()
-                .expect("relay label table lock")
-                .get(&key.incoming_instance)
-            {
-                table
-                    .write()
-                    .expect("relay label lock")
-                    .remove(key.circuit_id);
-            }
-            if let Some(outgoing) = &binding.outgoing
-                && let Some(table) = self
+                            .bindings
+                            .remove(&(key.incoming_instance, key.circuit_id))
+                            .map(|binding| (key, binding))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (key, binding) in &expired_bindings {
+                // Keep binding invalidation and label removal atomic with a
+                // concurrent final OPEN installation.
+                insert_closed_tombstone(&self.closed, (key.incoming_instance, key.circuit_id));
+                if let Some(table) = self
                     .relay_labels
                     .read()
                     .expect("relay label table lock")
-                    .get(&outgoing.instance())
-            {
-                table
-                    .write()
-                    .expect("reverse relay label lock")
-                    .remove(key.circuit_id);
+                    .get(&key.incoming_instance)
+                {
+                    table
+                        .write()
+                        .expect("relay label lock")
+                        .remove(key.circuit_id);
+                }
+                if let Some(outgoing) = &binding.outgoing
+                    && let Some(table) = self
+                        .relay_labels
+                        .read()
+                        .expect("relay label table lock")
+                        .get(&outgoing.instance())
+                {
+                    table
+                        .write()
+                        .expect("reverse relay label lock")
+                        .remove(key.circuit_id);
+                }
             }
+            expired_bindings
+        };
+        let mut expired = Vec::with_capacity(expired_bindings.len());
+        for (key, _) in expired_bindings {
+            self.authorizations
+                .remove(key.incoming_instance, key.circuit_id)
+                .await;
             expired.push((key.incoming_instance, key.circuit_id));
         }
         expired
@@ -2765,18 +2766,30 @@ mod tests {
         let exit = crate::identity::node_id(&exit_key.verifying_key());
         let identity_a = crate::identity::node_id(&source_a.verifying_key());
         let identity_b = crate::identity::node_id(&source_b.verifying_key());
+        let source_c = crate::identity::generate();
+        let identity_c = crate::identity::node_id(&source_c.verifying_key());
         let first = TestLink::make("source-a", identity_a.clone(), 1);
         let second = TestLink::make("source-b", identity_b.clone(), 2);
+        let third = TestLink::make("source-c", identity_c.clone(), 4);
         let outgoing = TestLink::make("exit", exit.clone(), 3);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::new()),
             TestDirectory {
-                links: vec![first.clone(), second.clone(), outgoing.clone()],
+                links: vec![
+                    first.clone(),
+                    second.clone(),
+                    third.clone(),
+                    outgoing.clone(),
+                ],
             },
         );
         router
-            .set_known_sources(HashSet::from([identity_a.clone(), identity_b.clone()]))
+            .set_known_sources(HashSet::from([
+                identity_a.clone(),
+                identity_b.clone(),
+                identity_c.clone(),
+            ]))
             .await;
         let id = CircuitId([123; 16]);
         let first_open = OpenRequest::new(
@@ -2799,7 +2812,11 @@ mod tests {
             identity_b.clone(),
             &source_b,
             outgoing.peer_identity().to_owned(),
-            vec![identity_b, relay, outgoing.peer_identity().to_owned()],
+            vec![
+                identity_b,
+                relay.clone(),
+                outgoing.peer_identity().to_owned(),
+            ],
             id,
             [12; 32],
         );
@@ -2824,28 +2841,6 @@ mod tests {
             first.instance()
         );
         let exit_public = crate::identity::encode_public(&exit_key.verifying_key());
-        assert!(matches!(
-            router
-                .abort_relay_reject(outgoing.instance(), id, &exit_public)
-                .await,
-            Err(CircuitError::Rebinding)
-        ));
-        assert!(
-            router
-                .binding_state
-                .read()
-                .unwrap()
-                .bindings
-                .contains_key(&(first.instance(), id))
-        );
-        assert!(
-            router
-                .binding_state
-                .read()
-                .unwrap()
-                .bindings
-                .contains_key(&(second.instance(), id))
-        );
 
         // The losing OPEN's abort must not reclaim the winning source's
         // reverse path just because it shares the outgoing label key.
@@ -2878,6 +2873,60 @@ mod tests {
                 .unwrap()
                 .bindings
                 .contains_key(&(second.instance(), id))
+        );
+
+        let third_open = OpenRequest::new(
+            identity_c.clone(),
+            &source_c,
+            outgoing.peer_identity().to_owned(),
+            vec![identity_c, relay, outgoing.peer_identity().to_owned()],
+            id,
+            [13; 32],
+        );
+        router
+            .handle_open(third.as_ref(), &third_open)
+            .await
+            .unwrap()
+            .unwrap();
+        let rejected = router
+            .abort_relay_reject(outgoing.instance(), id, &exit_public)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected.previous.unwrap().instance(), first.instance());
+        assert!(
+            !router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(first.instance(), id))
+        );
+        assert!(
+            router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(third.instance(), id))
+        );
+        assert!(table.read().unwrap().forward(id).is_none());
+
+        // A stale rejection has no installed owner to act on. The directory
+        // entry for a pending OPEN must not substitute for that proof.
+        assert!(matches!(
+            router
+                .abort_relay_reject(outgoing.instance(), id, &exit_public)
+                .await,
+            Err(CircuitError::Rebinding)
+        ));
+        assert!(
+            router
+                .binding_state
+                .read()
+                .unwrap()
+                .bindings
+                .contains_key(&(third.instance(), id))
         );
     }
 

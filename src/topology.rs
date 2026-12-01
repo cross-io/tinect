@@ -16,6 +16,12 @@ use tokio::sync::Notify;
 pub const MAX_NEIGHBORS_PER_LSA: usize = 1024;
 pub const MAX_TOPOLOGY_LSAS: usize = 65_536;
 pub const MAX_TOPOLOGY_NEIGHBORS: usize = 262_144;
+/// Maximum encoded Snapshot size, including every transport frame overhead.
+/// The daemon receiver applies the same limit to the LSA-only accounting.
+pub const MAX_TOPOLOGY_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const TOPOLOGY_FRAME_HEADER_LEN: usize = 18;
+const MAX_TOPOLOGY_FRAME_BYTES: usize = u16::MAX as usize + 3;
+const MAX_TOPOLOGY_FRAME_LSAS: usize = 512;
 const MAX_PATH_SEARCH_EXPANSIONS: usize = 65_536;
 const MAX_PATH_WAYPOINTS: usize = crate::circuit::MAX_OPEN_PATH_HOPS;
 
@@ -105,6 +111,11 @@ impl LinkStateAdvertisement {
             .map_err(|error| TopologyError::Signature(error.to_string()))?;
         key.verify(&self.signing_bytes(), &signature)
             .map_err(|error| TopologyError::Signature(error.to_string()))
+    }
+    /// Exact LSA wire length: the 66-byte signing header and 64-byte signature,
+    /// each written raw, plus 22 bytes per neighbor.
+    pub fn wire_len(&self) -> usize {
+        self.neighbors.len().saturating_mul(22).saturating_add(130)
     }
     pub fn encode_wire(&self, out: &mut crate::wire::Writer) -> Result<(), crate::wire::Error> {
         out.bytes(&self.signing_bytes());
@@ -237,6 +248,29 @@ pub enum TopologyError {
     Capacity,
 }
 
+/// Encoded bytes occupied by Snapshot frames, including each control frame's
+/// header and the actual chunk boundaries used by the sender.
+pub fn snapshot_wire_bytes<'a>(
+    advertisements: impl IntoIterator<Item = &'a LinkStateAdvertisement>,
+) -> usize {
+    let mut total = 0usize;
+    let mut chunk_bytes = TOPOLOGY_FRAME_HEADER_LEN;
+    let mut chunk_lsas = 0usize;
+    for advertisement in advertisements {
+        let lsa_bytes = advertisement.wire_len();
+        if chunk_lsas == MAX_TOPOLOGY_FRAME_LSAS
+            || chunk_bytes.saturating_add(lsa_bytes) > MAX_TOPOLOGY_FRAME_BYTES
+        {
+            total = total.saturating_add(chunk_bytes);
+            chunk_bytes = TOPOLOGY_FRAME_HEADER_LEN;
+            chunk_lsas = 0;
+        }
+        chunk_bytes = chunk_bytes.saturating_add(lsa_bytes);
+        chunk_lsas += 1;
+    }
+    total.saturating_add(chunk_bytes)
+}
+
 impl Topology {
     fn check_admission(&self, advertisement: &LinkStateAdvertisement) -> Result<(), TopologyError> {
         if advertisement.neighbors.len() > MAX_NEIGHBORS_PER_LSA {
@@ -259,6 +293,15 @@ impl Topology {
             .saturating_sub(previous.map_or(0, |previous| previous.neighbors.len()))
             .saturating_add(advertisement.neighbors.len());
         if projected > MAX_TOPOLOGY_NEIGHBORS {
+            return Err(TopologyError::Capacity);
+        }
+        let snapshot_bytes = snapshot_wire_bytes(
+            self.advertisements
+                .values()
+                .filter(|existing| existing.origin != advertisement.origin)
+                .chain(std::iter::once(advertisement)),
+        );
+        if snapshot_bytes > MAX_TOPOLOGY_SNAPSHOT_BYTES {
             return Err(TopologyError::Capacity);
         }
         Ok(())
@@ -1288,29 +1331,26 @@ mod tests {
         };
         let mut topology = Topology::default();
         topology.apply(advertisement(1), 1).unwrap();
-        let filler = advertisement(1);
-        for index in 0..MAX_TOPOLOGY_LSAS - 1 {
-            let mut duplicate = filler.clone();
-            duplicate.origin = format!("{index:032x}");
-            topology
-                .advertisements
-                .insert(duplicate.origin.clone(), duplicate);
-        }
-        assert_eq!(topology.advertisements.len(), MAX_TOPOLOGY_LSAS);
+        // Exercise the independent stored-neighbor counter without creating
+        // a physically unencodable Snapshot that the new byte cap must reject.
+        topology.neighbor_count = MAX_TOPOLOGY_NEIGHBORS;
         let unrelated = crate::identity::generate();
         let unrelated_lsa = LinkStateAdvertisement::new(
             node_id(&unrelated.verifying_key()),
             &unrelated,
             1,
             100,
-            vec![],
+            vec![LinkMetric {
+                node: peer_id.clone(),
+                cost: 1,
+                inner_mtu: 1200,
+            }],
         );
         assert_eq!(
             topology.apply(unrelated_lsa, 1),
             Err(TopologyError::Capacity)
         );
         assert!(topology.apply(advertisement(2), 1).unwrap());
-        topology.neighbor_count = MAX_TOPOLOGY_NEIGHBORS;
         assert!(topology.apply(advertisement(3), 1).unwrap());
         assert_eq!(
             topology.apply(advertisement(1), 1),
@@ -1511,6 +1551,65 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn lsa_admission_enforces_snapshot_wire_budget_without_rejecting_renewal() {
+        let key = crate::identity::generate();
+        let local_origin = node_id(&key.verifying_key());
+        let neighbors = (0..=MAX_NEIGHBORS_PER_LSA)
+            .map(|index| LinkMetric {
+                node: format!("{index:032x}"),
+                cost: 1,
+                inner_mtu: 1280,
+            })
+            .filter(|metric| metric.node != local_origin)
+            .take(MAX_NEIGHBORS_PER_LSA)
+            .collect::<Vec<_>>();
+        let mut topology = Topology::default();
+        topology
+            .insert_local(LinkStateAdvertisement::new(
+                local_origin.clone(),
+                &key,
+                1,
+                100,
+                neighbors.clone(),
+            ))
+            .unwrap();
+        for origin in 2048..MAX_TOPOLOGY_LSAS + 2048 {
+            let origin = format!("{origin:032x}");
+            if origin == local_origin {
+                continue;
+            }
+            let advertisement =
+                LinkStateAdvertisement::new(origin, &key, 1, 100, neighbors.clone());
+            if topology.insert_local(advertisement).is_err() {
+                break;
+            }
+        }
+        assert!(!topology.advertisements.is_empty());
+        assert!(topology.advertisements.len() < MAX_TOPOLOGY_LSAS);
+        assert!(topology.neighbor_count <= MAX_TOPOLOGY_NEIGHBORS);
+        assert!(
+            snapshot_wire_bytes(topology.active_advertisements(1).iter())
+                <= MAX_TOPOLOGY_SNAPSHOT_BYTES
+        );
+        assert_eq!(
+            topology.insert_local(LinkStateAdvertisement::new(
+                format!("{:032x}", MAX_TOPOLOGY_LSAS + 2048),
+                &key,
+                1,
+                100,
+                neighbors.clone(),
+            )),
+            Err(TopologyError::Capacity)
+        );
+        topology
+            .apply(
+                LinkStateAdvertisement::new(local_origin, &key, 2, 101, neighbors),
+                1,
+            )
+            .unwrap();
     }
 
     #[test]

@@ -80,6 +80,69 @@ fn remove_if_identity_matches(path: &Path, expected: StatusSocketIdentity) -> io
     }
 }
 
+struct StatusProbeSocket(libc::c_int);
+
+impl Drop for StatusProbeSocket {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+/// Perform an immediate local liveness probe. A backlog-full listener looks
+/// like an in-progress nonblocking connect and is therefore conservatively
+/// occupied; only an explicit refusal proves a stale pathname.
+fn status_socket_is_stale(path: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _socket = StatusProbeSocket(fd);
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() + 1 > address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "status socket path exceeds the platform limit",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as u8;
+    }
+    let connected = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::from_ref(&address).cast::<libc::sockaddr>(),
+            length as libc::socklen_t,
+        )
+    } == 0;
+    if connected {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ECONNREFUSED) => Ok(true),
+        Some(libc::EAGAIN | libc::EINPROGRESS | libc::EALREADY) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 /// Bind the management socket synchronously and transfer pathname ownership
 /// to the returned guard. Active sockets and every non-socket file are kept.
 pub fn bind_status_socket(path: impl AsRef<Path>) -> io::Result<BoundStatusSocket> {
@@ -94,15 +157,13 @@ pub fn bind_status_socket(path: impl AsRef<Path>) -> io::Result<BoundStatusSocke
                 "refusing to replace a foreign-UID status socket",
             ));
         }
-        match std::os::unix::net::UnixStream::connect(path) {
-            Ok(_) => {
+        match status_socket_is_stale(path) {
+            Ok(true) => remove_if_identity_matches(path, identity)?,
+            Ok(false) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
                     "an active daemon already owns this status socket",
                 ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                remove_if_identity_matches(path, identity)?;
             }
             Err(error) => return Err(error),
         }

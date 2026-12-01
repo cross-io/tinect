@@ -90,7 +90,9 @@ TopologySync's `mode` is Snapshot or Delta; a Delta must fit in a single chunk. 
 fragmented. The receiver applies it atomically only after it has been fully reassembled, validated,
 and checked against size limits, then returns SnapshotAck. Valid higher-sequence renewals continue
 to fan out even when neighbors and capacities are unchanged; only semantic generation changes wake
-Circuit reconciliation. Topology admission is capped at 65,536 LSAs and 262,144 directed neighbors.
+Circuit reconciliation. Topology admission is capped at 65,536 LSAs, 262,144 directed neighbors,
+and 4 MiB of encoded Snapshot frames including transport overhead. Admission enforces all three
+budgets so valid Delta updates cannot accumulate a Snapshot receivers cannot reassemble.
 Duplicate neighbors are rejected. A monotonic capacity generation is allocated globally, allowing
 removed edges to be reclaimed without letting stale events reuse their old generation. The LSA format is:
 

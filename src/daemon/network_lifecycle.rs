@@ -240,11 +240,22 @@ mod tests {
         let (connection, handle, _) = rtnetlink::new_connection().unwrap();
         let connection_task = tokio::spawn(connection);
         let exists = || async {
-            let mut links = handle.link().get().match_name(name.clone()).execute();
-            futures_util::TryStreamExt::try_next(&mut links)
+            let mut links = handle.link().get().execute();
+            while let Some(link) = futures_util::TryStreamExt::try_next(&mut links)
                 .await
                 .unwrap()
-                .is_some()
+            {
+                if link.attributes.iter().any(|attribute| {
+                    matches!(
+                        attribute,
+                        rtnetlink::packet_route::link::LinkAttribute::IfName(if_name)
+                            if if_name == &name
+                    )
+                }) {
+                    return true;
+                }
+            }
+            false
         };
         assert!(exists().await);
         resources.cleanup().await.unwrap();

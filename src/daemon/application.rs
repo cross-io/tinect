@@ -90,14 +90,7 @@ async fn up_loaded(
         }
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    // Contexts keep the `nft_healthy_set` keyword: startup tests assert the
-    // Display contains it, so the inner error text is preserved inline.
-    let mut healthy_set_manager = platform::HealthyRouteSetManager::open(
-        c.nft_healthy_set_targets()
-            .map_err(|error| anyhow::anyhow!("resolving nft_healthy_set targets: {error}"))?,
-    )
-    .map_err(|error| anyhow::anyhow!("opening nft_healthy_set manager: {error}"))?;
+    let mut network_resources = NetworkResources::default();
     let socket = c.status_socket();
     let observability = runtime.observability.clone();
     let source_policy = dataplane::SourceAddressPolicy::from_config(&c, observability.clone());
@@ -118,6 +111,22 @@ async fn up_loaded(
             }
         })
         .await;
+    #[cfg(target_os = "linux")]
+    // Contexts keep the `nft_healthy_set` keyword: startup tests assert the
+    // Display contains it, so the inner error text is preserved inline.
+    let mut healthy_set_manager = match c
+        .nft_healthy_set_targets()
+        .map_err(|error| anyhow::anyhow!("resolving nft_healthy_set targets: {error}"))
+        .and_then(|targets| {
+            platform::HealthyRouteSetManager::open(targets)
+                .map_err(|error| anyhow::anyhow!("opening nft_healthy_set manager: {error}"))
+        }) {
+        Ok(manager) => manager,
+        Err(error) => {
+            network_resources.rollback(&supervisor, &c).await;
+            return Err(error);
+        }
+    };
     if let Some(bind) = c.runtime.metrics_listen {
         let metrics_state = state.clone();
         let metrics_cancellation = supervisor.token();
@@ -139,8 +148,13 @@ async fn up_loaded(
     // must never re-read the key file at runtime: if the file disappears or
     // is corrupted mid-flight, a worker would fail (or panic) and leave the
     // destination or LSA advertisement permanently unrecoverable.
-    let daemon_key = Arc::new(c.load_identity().context("loading node identity key")?);
-    let mut network_resources = NetworkResources::default();
+    let daemon_key = match c.load_identity().context("loading node identity key") {
+        Ok(key) => Arc::new(key),
+        Err(error) => {
+            network_resources.rollback(&supervisor, &c).await;
+            return Err(error);
+        }
+    };
     let circuit_router = match start_links(&c, &runtime, supervisor.clone(), &daemon_key).await {
         Ok((router, _listen_addr)) => router,
         Err(error) => {
@@ -414,10 +428,7 @@ async fn up_loaded(
             let managed_route_tun = c.tun.name.clone();
             let managed_routes_enabled = c.managed_routes && has_routes;
             let managed_route_ownership = managed_route_ownership.clone();
-            let mut active_overlay_ownership = {
-                let mut current = overlay_route_ownership.write().await;
-                std::mem::take(&mut *current)
-            };
+            let mut active_overlay_ownership = overlay_route_ownership.read().await.clone();
             let initial_tun_mtu = initial_tun_mtu(&c);
             // Start at the conservative initial capacity, then allow the
             // route refresher to raise the interface as soon as every hop

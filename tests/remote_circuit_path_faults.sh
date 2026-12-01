@@ -34,6 +34,8 @@ for ns in fault-b fault-d; do
 done
 # The direct scenario crosses the same L3 forwarding fixtures but no Tinect
 # relay, so its single first hop is also the exit Link.
+sudo -n ip netns exec "$(remote_ns fault-b)" ip route add 10.253.0.0/24 via 10.252.0.2 dev fb2
+sudo -n ip netns exec "$(remote_ns fault-d)" ip route add 10.251.0.0/24 via 10.252.0.1 dev fd
 sudo -n ip netns exec "$(remote_ns fault-a)" ip route add 10.253.0.0/24 via 10.251.0.2 dev fa
 sudo -n ip netns exec "$(remote_ns fault-c)" ip route add 10.251.0.0/24 via 10.253.0.1 dev fc
 

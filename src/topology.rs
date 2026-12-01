@@ -444,7 +444,6 @@ impl Topology {
                 "topology advertisement has too many neighbors".into(),
             ));
         }
-        self.check_admission(&advertisement)?;
         if self
             .advertisements
             .get(&advertisement.origin)
@@ -452,6 +451,7 @@ impl Topology {
         {
             return Err(TopologyError::Replay);
         }
+        self.check_admission(&advertisement)?;
         let previous = self.advertisements.get(&advertisement.origin).cloned();
         let changed = self
             .advertisements
@@ -622,7 +622,11 @@ impl Topology {
             &mut best,
             &mut expansions,
         );
-        best
+        if expansions >= MAX_PATH_SEARCH_EXPANSIONS {
+            None
+        } else {
+            best
+        }
     }
 
     fn dijkstra(
@@ -633,20 +637,21 @@ impl Topology {
         max_hops: usize,
         forbidden: &HashSet<String>,
     ) -> Option<ComputedPath> {
-        // Heap entries and the best table use the same deterministic ordering:
-        // cost, hop count, then the complete node sequence.
+        // A cheaper route with more hops may not extend to the hop limit.
+        // Retain the best cost/lexicographic sequence per node *and hop count*.
         let initial = vec![source.to_owned()];
         let mut heap = BinaryHeap::from([Reverse((0_u64, initial.len(), initial.clone()))]);
-        let mut best = HashMap::from([(source.to_owned(), (0_u64, initial.len(), initial))]);
+        let mut best = HashMap::from([((source.to_owned(), 0_usize), (0_u64, initial))]);
         while let Some(Reverse((cost, _, nodes))) = heap.pop() {
             let current = nodes.last().expect("nonempty path");
-            if best.get(current) != Some(&(cost, nodes.len(), nodes.clone())) {
+            let hops = nodes.len().saturating_sub(1);
+            if best.get(&(current.clone(), hops)) != Some(&(cost, nodes.clone())) {
                 continue;
             }
             if current == destination {
                 return Some(ComputedPath { nodes, cost });
             }
-            if nodes.len().saturating_sub(1) >= max_hops {
+            if hops >= max_hops {
                 continue;
             }
             let Some(advertisement) = self.advertisements.get(current) else {
@@ -662,13 +667,14 @@ impl Topology {
                 let mut next = nodes.clone();
                 next.push(neighbor.node.clone());
                 let next_cost = cost.saturating_add(u64::from(neighbor.cost));
-                let rank = (next_cost, next.len(), next.clone());
+                let key = (neighbor.node.clone(), next.len().saturating_sub(1));
+                let value = (next_cost, next.clone());
                 if best
-                    .get(&neighbor.node)
-                    .is_none_or(|current_best| rank < *current_best)
+                    .get(&key)
+                    .is_none_or(|current_best| value < *current_best)
                 {
-                    best.insert(neighbor.node.clone(), rank.clone());
-                    heap.push(Reverse(rank));
+                    best.insert(key, value.clone());
+                    heap.push(Reverse((next_cost, next.len(), next)));
                 }
             }
         }
@@ -694,26 +700,6 @@ impl Topology {
             return;
         }
         *expansions += 1;
-        if let Some(incumbent) = best.as_ref() {
-            let missing = constraint
-                .prefer_via
-                .iter()
-                .filter(|node| !nodes.contains(node))
-                .count();
-            let best_missing = constraint
-                .prefer_via
-                .iter()
-                .filter(|node| !incumbent.nodes.contains(node))
-                .count();
-            if missing > best_missing
-                || (missing == best_missing && cost > incumbent.cost)
-                || (missing == best_missing
-                    && cost == incumbent.cost
-                    && nodes.len() >= incumbent.nodes.len())
-            {
-                return;
-            }
-        }
         if current == destination {
             if constraint
                 .require_via
@@ -1323,6 +1309,10 @@ mod tests {
         assert!(topology.apply(advertisement(2), 1).unwrap());
         topology.neighbor_count = MAX_TOPOLOGY_NEIGHBORS;
         assert!(topology.apply(advertisement(3), 1).unwrap());
+        assert_eq!(
+            topology.apply(advertisement(1), 1),
+            Err(TopologyError::Replay)
+        );
         let enlarged = LinkStateAdvertisement::new(
             origin.clone(),
             &key,
@@ -1426,6 +1416,75 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dijkstra_keeps_longer_cheap_paths_from_hiding_feasible_short_paths() {
+        let source_key = crate::identity::generate();
+        let middle_key = crate::identity::generate();
+        let next_key = crate::identity::generate();
+        let destination_key = crate::identity::generate();
+        let source = node_id(&source_key.verifying_key());
+        let middle = node_id(&middle_key.verifying_key());
+        let next = node_id(&next_key.verifying_key());
+        let destination = node_id(&destination_key.verifying_key());
+        let mut topology = Topology::default();
+        for (key, origin, neighbors) in [
+            (
+                &source_key,
+                source.clone(),
+                vec![
+                    LinkMetric {
+                        node: next.clone(),
+                        cost: 10,
+                        inner_mtu: 1200,
+                    },
+                    LinkMetric {
+                        node: middle.clone(),
+                        cost: 1,
+                        inner_mtu: 1200,
+                    },
+                ],
+            ),
+            (
+                &middle_key,
+                middle.clone(),
+                vec![LinkMetric {
+                    node: next.clone(),
+                    cost: 1,
+                    inner_mtu: 1200,
+                }],
+            ),
+            (
+                &next_key,
+                next.clone(),
+                vec![LinkMetric {
+                    node: destination.clone(),
+                    cost: 1,
+                    inner_mtu: 1200,
+                }],
+            ),
+        ] {
+            topology
+                .apply(
+                    LinkStateAdvertisement::new(origin, key, 1, 100, neighbors),
+                    1,
+                )
+                .unwrap();
+        }
+        let path = topology
+            .best_path(
+                &source,
+                &destination,
+                &PathConstraint {
+                    max_hops: Some(2),
+                    ..Default::default()
+                },
+                1,
+            )
+            .expect("the feasible direct path must not be hidden by a cheaper longer path");
+        assert_eq!(path.nodes, vec![source, next, destination]);
+        assert_eq!(path.cost, 11);
     }
 
     #[test]

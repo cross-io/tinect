@@ -3032,14 +3032,14 @@ fn netlink_error(error: impl std::fmt::Display) -> PlatformError {
 #[cfg(target_os = "linux")]
 fn linux_netlink_is_missing(error: &rtnetlink::Error) -> bool {
     matches!(error, rtnetlink::Error::NetlinkError(message)
-        if matches!(message.error.code.map(|code| code.get()),
+        if matches!(message.code.map(|code| code.get()),
             Some(code) if code == -libc::ESRCH || code == -libc::ENODEV))
 }
 
 #[cfg(target_os = "linux")]
 fn linux_netlink_route_exists(error: &rtnetlink::Error) -> bool {
     matches!(error, rtnetlink::Error::NetlinkError(message)
-        if message.error.code.map(|code| code.get()) == Some(-libc::EEXIST))
+        if message.code.map(|code| code.get()) == Some(-libc::EEXIST))
 }
 
 #[cfg(target_os = "linux")]
@@ -3438,7 +3438,7 @@ async fn linux_cleanup_overlay_routes(
             for mut route in predecessors.iter().rev().cloned() {
                 // Netlink ownership fields refer to the recording socket, not
                 // to the old route being restored.
-                route.header.flags = 0;
+                route.header.flags = rtnetlink::packet_route::route::RouteFlags::empty();
                 if let Err(error) = handle.route().add(route).execute().await
                     && !linux_netlink_route_exists(&error)
                 {

@@ -2495,7 +2495,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         vec![client_link.clone()],
         identity_a,
         RouterEgress {
-            remote: EgressPolicy::allow_all_for_test(metrics.clone()),
+            remote: EgressPolicy::allow_all_for_test(metrics_a.clone()),
             source_policy: SourceAddressPolicy::default(),
             direct: None,
             clamp_mss: false,

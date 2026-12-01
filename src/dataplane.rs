@@ -4258,11 +4258,11 @@ mod tests {
 mod path_mtu_tests {
     use super::FakeIpMode;
     use super::{
-        CircuitDnsClient, DirectEgress, QueuedSecurePacket, RouteSnapshot, SecureRoute, TunRouter,
-        apply_topology, apply_topology_snapshot, encode_dns_response, frame_fits_current_budget,
-        is_transient_datagram_backpressure, resolve_overlay_dns, run_secure_sender_worker,
-        secure_sender_rejection, send_circuit_broken_feedback, source_send_rejection,
-        user_packet_fits_current_budget,
+        CircuitDnsClient, DirectEgress, EgressPolicy, QueuedSecurePacket, RouteSnapshot,
+        SecureRoute, TunRouter, apply_topology, apply_topology_snapshot, encode_dns_response,
+        frame_fits_current_budget, is_transient_datagram_backpressure, resolve_overlay_dns,
+        run_secure_sender_worker, secure_sender_rejection, send_circuit_broken_feedback,
+        source_send_rejection, user_packet_fits_current_budget,
     };
     #[cfg(target_os = "linux")]
     use super::{SourceAddressPolicy, spawn_tun_link};

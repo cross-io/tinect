@@ -45,7 +45,7 @@ pub use circuit_open::{InboundDispatch, should_report_circuit_broken_feedback};
 use circuit_open::{MAX_CIRCUIT_BROKEN_FEEDBACKS, circuit_broken_feedback_ttl};
 pub use route::{CircuitDnsClient, RouteSnapshot, SecureRoute};
 use route::{
-    DNS_RESPONSE_CHUNK, DomainResolutionCandidate, RouteSelection, decode_dns_query,
+    DNS_RESPONSE_CHUNK, DomainResolutionCandidate, RouteSelection, SharedRoutes, decode_dns_query,
     encode_dns_response,
 };
 #[cfg(test)]
@@ -801,7 +801,7 @@ const MAX_DIRECT_FALLBACK_FLOWS: usize = 65_536;
 /// Owns a mutable set of source-side route bindings. Replacing bindings is
 /// used after a QUIC reconnect so new flows never keep a closed Link.
 pub struct TunRouter {
-    routes: Arc<RwLock<Arc<RouteSnapshot>>>,
+    routes: SharedRoutes,
     receiver_tx: mpsc::UnboundedSender<Arc<Link>>,
     #[cfg(test)]
     cancellation: CancellationToken,
@@ -818,12 +818,12 @@ impl TunRouter {
         let _ = self.receiver_tx.send(link);
     }
 
-    pub async fn replace_routes(&self, snapshot: RouteSnapshot) {
+    pub fn replace_routes(&self, snapshot: RouteSnapshot) {
         // Route snapshots carry send capabilities only. Inbound receive
         // workers are attached separately from the concrete Link registry
         // via `attach_link`, so route selection never observes transport
         // internals.
-        *self.routes.write().await = Arc::new(snapshot);
+        self.routes.replace(snapshot);
     }
 
     /// Stop all router workers and discard cryptographic state that is scoped
@@ -1213,12 +1213,11 @@ fn is_transient_datagram_backpressure(error: &LinkError) -> bool {
 
 async fn resolve_overlay_dns(
     request: crate::fake_ip::OverlayDnsRequest,
-    routes: Arc<RwLock<Arc<RouteSnapshot>>>,
+    snapshot: Arc<RouteSnapshot>,
     client: CircuitDnsClient,
     opens: CircuitOpenManager,
     allow_fallback: bool,
 ) {
-    let snapshot = routes.read().await.clone();
     let candidates = snapshot.domain_candidates(&request.domain);
     if candidates.is_empty() {
         let hint = crate::fake_ip::FakeRouteHint {
@@ -1465,7 +1464,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     // transport owns the forward receiver and lifecycle. The route snapshot
     // contributes send-only handles.
     let initial_links = receive_links;
-    let routes = Arc::new(RwLock::new(Arc::new(snapshot)));
+    let routes = SharedRoutes::new(snapshot);
     if let Some(fake_ip) = fake_ip.runtime() {
         let (dns_tx, mut dns_rx) = mpsc::channel(256);
         let allow_fallback = egress.direct.as_ref().is_some_and(|direct| direct.fallback);
@@ -1476,11 +1475,11 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
         let dns_supervisor = supervisor.clone();
         supervisor.spawn_background(async move {
             while let Some(request) = dns_rx.recv().await {
-                let routes = dns_routes.clone();
+                let snapshot = dns_routes.load();
                 let client = dns_client.clone();
                 let opens = dns_opens.clone();
                 dns_supervisor.spawn_background(async move {
-                    resolve_overlay_dns(request, routes, client, opens, allow_fallback).await;
+                    resolve_overlay_dns(request, snapshot, client, opens, allow_fallback).await;
                 });
             }
         });
@@ -1574,7 +1573,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                 tx_metrics.reject("fake_ip:unknown_or_expired");
                 continue;
             }
-            let snapshot = tx_routes.read().await.clone();
+            let snapshot = tx_routes.load();
             let route_started = Instant::now();
             let selection = snapshot.select_route(destination, route_hint.as_ref());
             tx_metrics.route_lookup(route_started.elapsed());
@@ -4079,10 +4078,10 @@ mod path_mtu_tests {
     use super::FakeIpMode;
     use super::{
         CircuitDnsClient, DirectEgress, QueuedSecurePacket, RouteSnapshot, SecureRoute,
-        SendRejection, TunRouter, apply_topology, apply_topology_snapshot, encode_dns_response,
-        is_transient_datagram_backpressure, resolve_overlay_dns, run_secure_sender_worker,
-        secure_sender_rejection, send_circuit_broken_feedback, source_send_rejection,
-        user_packet_fits_current_budget,
+        SendRejection, SharedRoutes, TunRouter, apply_topology, apply_topology_snapshot,
+        encode_dns_response, is_transient_datagram_backpressure, resolve_overlay_dns,
+        run_secure_sender_worker, secure_sender_rejection, send_circuit_broken_feedback,
+        source_send_rejection, user_packet_fits_current_budget,
     };
     #[cfg(target_os = "linux")]
     use super::{EgressPolicy, SourceAddressPolicy, spawn_tun_link};
@@ -4685,15 +4684,13 @@ mod path_mtu_tests {
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),
         };
-        let routes = Arc::new(tokio::sync::RwLock::new(Arc::new(
-            RouteSnapshot::new_with_domains(
-                Vec::new(),
-                Vec::new(),
-                vec![(set_id, binding.clone(), Arc::from([upstream]))],
-                Vec::new(),
-                Arc::new(loader.finish()),
-            ),
-        )));
+        let routes = Arc::new(RouteSnapshot::new_with_domains(
+            Vec::new(),
+            Vec::new(),
+            vec![(set_id, binding.clone(), Arc::from([upstream]))],
+            Vec::new(),
+            Arc::new(loader.finish()),
+        ));
         let make_request = || {
             let (response, receiver) = tokio::sync::oneshot::channel();
             let mut query = hickory_proto::op::Message::query();
@@ -5142,10 +5139,7 @@ mod path_mtu_tests {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let (receiver_tx, mut receiver_rx) = mpsc::unbounded_channel();
         let router = TunRouter {
-            routes: Arc::new(tokio::sync::RwLock::new(Arc::new(RouteSnapshot::new(
-                Vec::new(),
-                Vec::new(),
-            )))),
+            routes: SharedRoutes::new(RouteSnapshot::new(Vec::new(), Vec::new())),
             receiver_tx,
             cancellation: CancellationToken::new(),
             sessions: crate::dataplane::SessionManager::default(),
@@ -5163,9 +5157,7 @@ mod path_mtu_tests {
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),
         };
-        router
-            .replace_routes(RouteSnapshot::new(vec![secure_route.clone()], Vec::new()))
-            .await;
+        router.replace_routes(RouteSnapshot::new(vec![secure_route.clone()], Vec::new()));
         // Route snapshots carry send capabilities only; inbound receive
         // workers are attached explicitly from concrete Links.
         router.attach_link(link.clone());
@@ -5396,10 +5388,7 @@ mod dns_resolution_tests {
                 .await
                 .unwrap();
         });
-        let routes = Arc::new(RwLock::new(Arc::new(RouteSnapshot::new(
-            Vec::new(),
-            Vec::new(),
-        ))));
+        let routes = Arc::new(RouteSnapshot::new(Vec::new(), Vec::new()));
         let (request, response) = make_request(vec![DnsServer::from_socket_addr(address)]);
         resolve_overlay_dns(
             request,
@@ -5448,7 +5437,7 @@ mod dns_resolution_tests {
         });
         let mut loader = crate::route_sets::RouteSetLoader::new(".");
         let set_id = loader.load_inline("example.test\n").unwrap();
-        let routes = Arc::new(RwLock::new(Arc::new(
+        let routes = Arc::new(
             RouteSnapshot::new_with_domains(
                 Vec::new(),
                 Vec::new(),
@@ -5457,7 +5446,7 @@ mod dns_resolution_tests {
                 Arc::new(loader.finish()),
             )
             .with_direct_routes(Vec::new(), vec![(set_id, 100)]),
-        )));
+        );
         let (request, response) = make_request(vec![DnsServer::from_socket_addr(address)]);
         resolve_overlay_dns(
             request,
@@ -5479,7 +5468,7 @@ mod dns_resolution_tests {
     async fn overlay_dns_reports_direct_upstream_failures() {
         let mut loader = crate::route_sets::RouteSetLoader::new(".");
         let set_id = loader.load_inline("example.test\n").unwrap();
-        let routes = Arc::new(RwLock::new(Arc::new(
+        let routes = Arc::new(
             RouteSnapshot::new_with_domains(
                 Vec::new(),
                 Vec::new(),
@@ -5488,7 +5477,7 @@ mod dns_resolution_tests {
                 Arc::new(loader.finish()),
             )
             .with_direct_routes(Vec::new(), vec![(set_id, 100)]),
-        )));
+        );
         // Nothing listens on this port: the connected UDP socket fails the
         // exchange immediately (or, at worst, at the two-second upstream
         // timeout), which must surface as a direct-upstream failure.
@@ -5530,7 +5519,7 @@ mod dns_resolution_tests {
         let set_id = loader.load_inline("example.test\n").unwrap();
         // A direct route candidate is tried before falling back, and its
         // success is reported with the Direct preference.
-        let routes = Arc::new(RwLock::new(Arc::new(
+        let routes = Arc::new(
             RouteSnapshot::new_with_domains(
                 Vec::new(),
                 Vec::new(),
@@ -5539,7 +5528,7 @@ mod dns_resolution_tests {
                 Arc::new(loader.finish()),
             )
             .with_direct_routes(Vec::new(), vec![(set_id, 100)]),
-        )));
+        );
         let (request, response) = make_request(vec![DnsServer::from_socket_addr(address)]);
         resolve_overlay_dns(
             request,
@@ -5557,7 +5546,7 @@ mod dns_resolution_tests {
         // the resolver requests circuit admission for every import node.
         let mut loader = crate::route_sets::RouteSetLoader::new(".");
         let set_id = loader.load_inline("example.test\n").unwrap();
-        let routes = Arc::new(RwLock::new(Arc::new(RouteSnapshot::new_with_domains(
+        let routes = Arc::new(RouteSnapshot::new_with_domains(
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -5569,7 +5558,7 @@ mod dns_resolution_tests {
                 }],
             }],
             Arc::new(loader.finish()),
-        ))));
+        ));
         let opens = CircuitOpenManager::default();
         let (request, response) = make_request(Vec::new());
         resolve_overlay_dns(
@@ -5606,18 +5595,13 @@ mod router_lifecycle_tests {
     async fn empty_route_snapshots_can_be_replaced_and_shutdown_is_idempotent() {
         let (receiver_tx, mut receiver_rx) = mpsc::unbounded_channel();
         let router = TunRouter {
-            routes: Arc::new(RwLock::new(Arc::new(RouteSnapshot::new(
-                Vec::new(),
-                Vec::new(),
-            )))),
+            routes: SharedRoutes::new(RouteSnapshot::new(Vec::new(), Vec::new())),
             receiver_tx,
             cancellation: CancellationToken::new(),
             sessions: SessionManager::default(),
         };
 
-        router
-            .replace_routes(RouteSnapshot::new(Vec::new(), Vec::new()))
-            .await;
+        router.replace_routes(RouteSnapshot::new(Vec::new(), Vec::new()));
         assert!(receiver_rx.try_recv().is_err());
 
         router.shutdown();

@@ -1728,19 +1728,17 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
         .send_to(b"fallback-first", "203.0.113.8:443")
         .unwrap();
     wait_for_tun_tx(&metrics, 2).await;
-    router
-        .replace_routes(RouteSnapshot::new(
-            vec![
-                route("192.0.2.0/24", 241, 242),
-                route("203.0.113.8/32", 245, 246),
-            ],
-            vec![
-                import("192.0.2.0/24"),
-                import("203.0.113.0/24"),
-                import("203.0.113.8/32"),
-            ],
-        ))
-        .await;
+    router.replace_routes(RouteSnapshot::new(
+        vec![
+            route("192.0.2.0/24", 241, 242),
+            route("203.0.113.8/32", 245, 246),
+        ],
+        vec![
+            import("192.0.2.0/24"),
+            import("203.0.113.0/24"),
+            import("203.0.113.8/32"),
+        ],
+    ));
     recovery_socket
         .send_to(b"secure-now", "203.0.113.8:443")
         .unwrap();
@@ -2412,15 +2410,13 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     );
 
     // Withdrawing the routes leaves the fake hint without any candidate.
-    router_a
-        .replace_routes(RouteSnapshot::new_with_domains(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            registry,
-        ))
-        .await;
+    router_a.replace_routes(RouteSnapshot::new_with_domains(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        registry,
+    ));
     client
         .send_to(b"orphaned", std::net::SocketAddr::new(fake_address, 8080))
         .await

@@ -31,6 +31,28 @@ pub struct RouteSnapshot {
     direct_domain_routes: Vec<(crate::route_sets::SetId, u32)>,
 }
 
+/// The current route snapshot. The route refresher replaces it whole; packet
+/// paths clone it out under a short synchronous read lock, so no lock is
+/// held across an await.
+#[derive(Clone)]
+pub(super) struct SharedRoutes(Arc<parking_lot::RwLock<Arc<RouteSnapshot>>>);
+
+impl SharedRoutes {
+    pub(super) fn new(snapshot: RouteSnapshot) -> Self {
+        Self(Arc::new(parking_lot::RwLock::new(Arc::new(snapshot))))
+    }
+
+    pub(super) fn load(&self) -> Arc<RouteSnapshot> {
+        self.0.read().clone()
+    }
+
+    pub(super) fn replace(&self, snapshot: RouteSnapshot) {
+        let previous = std::mem::replace(&mut *self.0.write(), Arc::new(snapshot));
+        // The last reference to a snapshot is released outside the lock.
+        drop(previous);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum RouteSelection<'a> {
     Secure(&'a SecureRoute),

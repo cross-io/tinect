@@ -20,15 +20,11 @@ pub(crate) async fn hard_revoke_active_circuit(
     let close = link
         .as_ref()
         .map(|_| ControlMessage::circuit_close(source_key, active.circuit_id, 1, 1));
-    circuit_opens
-        .deactivate(destination, active.circuit_id)
-        .await;
-    sessions
-        .remove_circuit(active.link_instance, active.circuit_id)
-        .await;
+    circuit_opens.deactivate(destination, active.circuit_id);
+    sessions.remove_circuit(active.link_instance, active.circuit_id);
     return_flows.remove_circuit(active.link_instance, active.circuit_id);
     circuit_dns.remove_circuit(active.link_instance, active.circuit_id);
-    circuit_opens.clear_migration(destination).await;
+    circuit_opens.clear_migration(destination);
     tracing::info!(destination, reason, "active circuit hard-revoked");
     if let (Some(link), Some(close)) = (link, close) {
         let destination = destination.to_owned();

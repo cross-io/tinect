@@ -303,13 +303,12 @@ pub(crate) async fn start_links(
                             .authorizations()
                             .remove_link(link.instance())
                             .await;
-                        outbound_control_plane.sessions.remove_link(link.instance()).await;
+                        outbound_control_plane.sessions.remove_link(link.instance());
                         outbound_control_plane.return_flows.remove_link(link.instance());
                         outbound_control_plane.circuit_dns.remove_link(link.instance());
                         outbound_control_plane
                             .opens
-                            .remove_link(link.instance(), link.lifecycle_token())
-                            .await;
+                            .remove_link(link.instance(), link.lifecycle_token());
                         let broken = outbound_router.remove_link(link.instance());
                         notify_broken(&outbound_links, outbound_key.as_ref(), broken).await;
                         remove_link_if_current(
@@ -1061,23 +1060,19 @@ mod tests {
             .insert("exit".into(), server_link.clone());
         server_link.set_healthy(true);
         let circuit_id = crate::circuit::CircuitId([7; 16]);
-        runtime
-            .circuits
-            .opens
-            .activate(
-                "exit".into(),
-                circuit_id,
-                chacha20poly1305::Key::from([3; 32]),
-                server_link.instance(),
-                (
-                    vec![
-                        crate::test_support::directory(&config).local(),
-                        identity::NodeId::of(&source_key.verifying_key()),
-                    ],
-                    1200,
-                ),
-            )
-            .await;
+        runtime.circuits.opens.activate(
+            "exit".into(),
+            circuit_id,
+            chacha20poly1305::Key::from([3; 32]),
+            server_link.instance(),
+            (
+                vec![
+                    crate::test_support::directory(&config).local(),
+                    identity::NodeId::of(&source_key.verifying_key()),
+                ],
+                1200,
+            ),
+        );
         let snapshot = build_route_snapshot(
             &config,
             &crate::test_support::directory(&config),

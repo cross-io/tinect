@@ -864,19 +864,14 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
     let client_public = harness.client_key.verifying_key();
     let circuit_id = crate::circuit::CircuitId([41; 16]);
 
-    let ack_waiter = harness
-        .runtime
-        .circuits
-        .opens
-        .register(
-            harness.server_link.instance(),
-            circuit_id,
-            client_public,
-            vec![client_public],
-            None,
-            harness.server_link.lifecycle_token(),
-        )
-        .await;
+    let ack_waiter = harness.runtime.circuits.opens.register(
+        harness.server_link.instance(),
+        circuit_id,
+        client_public,
+        vec![client_public],
+        None,
+        harness.server_link.lifecycle_token(),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::open_ack(&harness.server_key, circuit_id))
@@ -900,23 +895,17 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .circuits
             .opens
             .is_authorized(harness.server_link.instance(), circuit_id)
-            .await
     );
 
     let rejected_id = crate::circuit::CircuitId([42; 16]);
-    let reject_waiter = harness
-        .runtime
-        .circuits
-        .opens
-        .register(
-            harness.server_link.instance(),
-            rejected_id,
-            client_public,
-            vec![client_public],
-            None,
-            harness.server_link.lifecycle_token(),
-        )
-        .await;
+    let reject_waiter = harness.runtime.circuits.opens.register(
+        harness.server_link.instance(),
+        rejected_id,
+        client_public,
+        vec![client_public],
+        None,
+        harness.server_link.lifecycle_token(),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::open_reject(
@@ -949,19 +938,14 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
     );
 
     let renewal_id = crate::circuit::CircuitId([43; 16]);
-    let renew_waiter = harness
-        .runtime
-        .circuits
-        .opens
-        .register(
-            harness.server_link.instance(),
-            renewal_id,
-            client_public,
-            vec![harness.client_key.verifying_key()],
-            Some(9),
-            harness.server_link.lifecycle_token(),
-        )
-        .await;
+    let renew_waiter = harness.runtime.circuits.opens.register(
+        harness.server_link.instance(),
+        renewal_id,
+        client_public,
+        vec![harness.client_key.verifying_key()],
+        Some(9),
+        harness.server_link.lifecycle_token(),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::circuit_renew_ack(
@@ -989,18 +973,13 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
     );
 
     let broken_id = crate::circuit::CircuitId([44; 16]);
-    harness
-        .runtime
-        .circuits
-        .opens
-        .activate(
-            "client".into(),
-            broken_id,
-            chacha20poly1305::Key::from([7; 32]),
-            harness.server_link.instance(),
-            (vec![harness.server_identity, harness.client_identity], 1200),
-        )
-        .await;
+    harness.runtime.circuits.opens.activate(
+        "client".into(),
+        broken_id,
+        chacha20poly1305::Key::from([7; 32]),
+        harness.server_link.instance(),
+        (vec![harness.server_identity, harness.client_identity], 1200),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::circuit_broken(
@@ -1017,7 +996,6 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .circuits
             .opens
             .active_for_destination("client")
-            .await
             .is_some()
     );
     harness
@@ -1036,7 +1014,6 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
                 .circuits
                 .opens
                 .active_for_destination("client")
-                .await
                 .is_none()
             {
                 break;
@@ -4619,7 +4596,6 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
                 .circuits
                 .opens
                 .active_for_destination("server")
-                .await
             {
                 break active.circuit_id;
             }
@@ -4635,16 +4611,11 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         }
         Err(error) => panic!("source reconciler did not establish OPEN: {error:?}"),
     };
+    source_runtime.circuits.opens.request_rebuild("server");
     source_runtime
         .circuits
         .opens
-        .request_rebuild("server")
-        .await;
-    source_runtime
-        .circuits
-        .opens
-        .deactivate("server", opened_id)
-        .await;
+        .deactivate("server", opened_id);
     source_worker.abort();
     let _ = source_worker.await;
     source_supervisor

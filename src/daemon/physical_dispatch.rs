@@ -31,13 +31,11 @@ pub(crate) fn spawn_capacity_event_listener(
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let changed = opens
-                        .update_active_link_capacity(
-                            event.link_instance,
-                            event.user_ip_capacity,
-                            event.capacity_generation,
-                        )
-                        .await;
+                    let changed = opens.update_active_link_capacity(
+                        event.link_instance,
+                        event.user_ip_capacity,
+                        event.capacity_generation,
+                    );
                     if changed != 0 {
                         tracing::debug!(
                             link_instance = event.link_instance,

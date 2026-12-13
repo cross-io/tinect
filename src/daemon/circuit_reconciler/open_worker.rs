@@ -31,16 +31,16 @@ pub(crate) async fn open_configured_circuit(
     while !opened {
         let config = runtime_config.as_ref();
         if !config.circuit_destinations().contains(destination) {
-            circuit_opens.clear_migration(destination).await;
-            circuit_opens.take_rebuild_request(destination).await;
+            circuit_opens.clear_migration(destination);
+            circuit_opens.take_rebuild_request(destination);
             return Ok(());
         }
         // A sequence-exhausted sender may have requested a rebuild while this
         // worker was between attempts. Consume the request here so a later
         // worker does not inherit an already-handled rebuild trigger.
-        circuit_opens.take_rebuild_request(destination).await;
+        circuit_opens.take_rebuild_request(destination);
         let c = config;
-        let active = circuit_opens.active_for_destination(destination).await;
+        let active = circuit_opens.active_for_destination(destination);
         if renewal_failure_grace.is_some_and(|grace| {
             active
                 .as_ref()
@@ -90,9 +90,7 @@ pub(crate) async fn open_configured_circuit(
         } else {
             resolution.desired.clone()
         };
-        circuit_opens
-            .set_desired_resolution(destination.to_owned(), desired)
-            .await;
+        circuit_opens.set_desired_resolution(destination.to_owned(), desired);
         let preferred_identity = candidate
             .as_ref()
             .map(|candidate| candidate.path.identity());
@@ -121,7 +119,7 @@ pub(crate) async fn open_configured_circuit(
             continue;
         }
         let has_preferred_candidate = candidate.is_some();
-        let migration = circuit_opens.migration_snapshot(destination).await;
+        let migration = circuit_opens.migration_snapshot(destination);
         let stale_migration = migration
             .as_ref()
             .and_then(|(identity, started, _)| started.as_ref().map(|_| identity.clone()))
@@ -135,7 +133,7 @@ pub(crate) async fn open_configured_circuit(
             // A preferred path can disappear while its migration attempt is
             // waiting for an ACK. Do not keep filtering every retry to that
             // stale path; the current resolver candidates are authoritative.
-            circuit_opens.clear_migration(destination).await;
+            circuit_opens.clear_migration(destination);
         }
         let migration = if stale_migration { None } else { migration };
         let migration_target = migration
@@ -159,7 +157,7 @@ pub(crate) async fn open_configured_circuit(
             let path = &candidate.path.ordered_path;
             let link = candidate.link.clone();
             let candidate_identity = candidate.path.identity();
-            let circuit_id = circuit_opens.next_circuit_id().await;
+            let circuit_id = circuit_opens.next_circuit_id();
             let ephemeral = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
             let ephemeral_public_key = PublicKey::from(&ephemeral).to_bytes();
             let destination_key = directory
@@ -188,8 +186,8 @@ pub(crate) async fn open_configured_circuit(
                 circuit_id,
                 ephemeral_public_key,
             );
-            let attempt = match circuit_opens
-                .begin_attempt_with_capacity(crate::circuit::lease::OpenAttemptInput {
+            let attempt = match circuit_opens.begin_attempt_with_capacity(
+                crate::circuit::lease::OpenAttemptInput {
                     destination: destination.to_owned(),
                     circuit_id: request.circuit_id,
                     identity: crate::reconcile::CircuitIdentity {
@@ -201,30 +199,25 @@ pub(crate) async fn open_configured_circuit(
                     link_instance: link.instance(),
                     capacity_vector,
                     route_overrides: c.route_overrides_for_wire(directory, destination, path),
-                })
-                .await
-            {
+                },
+            ) {
                 Some(attempt) => attempt,
                 None => continue,
             };
-            let waiter = circuit_opens
-                .register_for_attempt(
-                    &attempt,
-                    destination_key,
-                    path.iter()
-                        .filter_map(|node| directory.peer_key_by_identity(node))
-                        .collect(),
-                    link.lifecycle_token(),
-                )
-                .await;
+            let waiter = circuit_opens.register_for_attempt(
+                &attempt,
+                destination_key,
+                path.iter()
+                    .filter_map(|node| directory.peer_key_by_identity(node))
+                    .collect(),
+                link.lifecycle_token(),
+            );
             let open_message = ControlMessage::Open(request.clone());
             if let Err(error) =
                 send_control_with_admission_retry(link.as_ref(), &open_message).await
             {
-                circuit_opens
-                    .clear(link.instance(), request.circuit_id)
-                    .await;
-                circuit_opens.cancel_attempt(&attempt).await;
+                circuit_opens.clear(link.instance(), request.circuit_id);
+                circuit_opens.cancel_attempt(&attempt);
                 let local_admission = is_local_control_admission(&error);
                 if !local_admission {
                     record_candidate_failure(
@@ -250,12 +243,10 @@ pub(crate) async fn open_configured_circuit(
                 }
                 if migration_target.is_some() && !local_admission {
                     let reason = format!("OPEN send failed: {error}");
-                    circuit_opens
-                        .migration_error(destination, reason.clone())
-                        .await;
+                    circuit_opens.migration_error(destination, reason.clone());
                     log_migration_failure(directory, destination, circuit_opens, &reason).await;
                     if let Some((preferred, Some(started), _)) =
-                        circuit_opens.migration_snapshot(destination).await
+                        circuit_opens.migration_snapshot(destination)
                     {
                         let state_name = if started.elapsed()
                             >= std::time::Duration::from_secs(c.path_migration.deadline_secs)
@@ -288,7 +279,6 @@ pub(crate) async fn open_configured_circuit(
             let ack_timeout = if migration_target.is_some() {
                 circuit_opens
                     .migration_snapshot(destination)
-                    .await
                     .and_then(|(_, started, _)| started)
                     .map(|started| {
                         std::time::Duration::from_secs(c.path_migration.deadline_secs)
@@ -301,15 +291,15 @@ pub(crate) async fn open_configured_circuit(
             };
             match tokio::time::timeout(ack_timeout, waiter).await {
                 Ok(Ok(crate::circuit::lease::OpenResult::Acknowledged)) => {
-                    let old_active = circuit_opens.active_for_destination(destination).await;
-                    if let Err(error) = circuit_opens
-                        .commit_if_current(&attempt, data_key, path.clone(), path_inner_mtu)
-                        .await
-                    {
-                        circuit_opens.cancel_attempt(&attempt).await;
-                        circuit_opens
-                            .deactivate(destination, request.circuit_id)
-                            .await;
+                    let old_active = circuit_opens.active_for_destination(destination);
+                    if let Err(error) = circuit_opens.commit_if_current(
+                        &attempt,
+                        data_key,
+                        path.clone(),
+                        path_inner_mtu,
+                    ) {
+                        circuit_opens.cancel_attempt(&attempt);
+                        circuit_opens.deactivate(destination, request.circuit_id);
                         let close = ControlMessage::circuit_close(&key, request.circuit_id, 1, 1);
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(1),
@@ -321,14 +311,12 @@ pub(crate) async fn open_configured_circuit(
                     }
                     candidate_failures.remove(&candidate_identity);
                     if c.fake_ip.is_some() {
-                        sessions
-                            .install_return(
-                                link.instance(),
-                                request.circuit_id,
-                                destination_key,
-                                data_key,
-                            )
-                            .await;
+                        sessions.install_return(
+                            link.instance(),
+                            request.circuit_id,
+                            destination_key,
+                            data_key,
+                        );
                     }
                     if let Some(old) = old_active
                         && old.circuit_id != request.circuit_id
@@ -359,16 +347,14 @@ pub(crate) async fn open_configured_circuit(
                                 }
                             }
                         }
-                        circuit_opens.deactivate(destination, old.circuit_id).await;
-                        sessions
-                            .remove_circuit(old.link_instance, old.circuit_id)
-                            .await;
+                        circuit_opens.deactivate(destination, old.circuit_id);
+                        sessions.remove_circuit(old.link_instance, old.circuit_id);
                         context
                             .return_flows
                             .remove_circuit(old.link_instance, old.circuit_id);
                         circuit_dns.remove_circuit(old.link_instance, old.circuit_id);
                     }
-                    circuit_opens.clear_migration(destination).await;
+                    circuit_opens.clear_migration(destination);
                     // A committed OPEN always owns a fresh lease epoch. Do
                     // not carry a failure budget from a retired circuit or
                     // an earlier migration attempt into this lease.
@@ -411,13 +397,13 @@ pub(crate) async fn open_configured_circuit(
                     loop {
                         let config = runtime_config.as_ref();
                         if !config.circuit_destinations().contains(destination) {
-                            circuit_opens.clear_migration(destination).await;
-                            circuit_opens.take_rebuild_request(destination).await;
+                            circuit_opens.clear_migration(destination);
+                            circuit_opens.take_rebuild_request(destination);
                             opened = false;
                             break;
                         }
                         let c = config;
-                        if circuit_opens.take_rebuild_request(destination).await {
+                        if circuit_opens.take_rebuild_request(destination) {
                             opened = false;
                             break;
                         }
@@ -427,10 +413,7 @@ pub(crate) async fn open_configured_circuit(
                         // waiter observes a newer generation. Reversing
                         // these two reads can miss the withdrawal forever.
                         let active_generation = circuit_opens.active_generation();
-                        if !circuit_opens
-                            .is_active(destination, request.circuit_id)
-                            .await
-                        {
+                        if !circuit_opens.is_active(destination, request.circuit_id) {
                             opened = false;
                             break;
                         }
@@ -450,7 +433,7 @@ pub(crate) async fn open_configured_circuit(
                         let topology_notified = topology_changed.notified();
                         tokio::pin!(topology_notified);
                         topology_notified.as_mut().enable();
-                        let active = circuit_opens.active_for_destination(destination).await;
+                        let active = circuit_opens.active_for_destination(destination);
                         let resolution_generation = topology.read().await.generation();
                         let resolution = resolve_destination(
                             c,
@@ -481,9 +464,7 @@ pub(crate) async fn open_configured_circuit(
                                 desired_resolution_for_candidate(&resolution, Some(candidate))
                             },
                         );
-                        circuit_opens
-                            .set_desired_resolution(destination.to_owned(), desired)
-                            .await;
+                        circuit_opens.set_desired_resolution(destination.to_owned(), desired);
                         let mut migration_ready_at = None;
                         if let Some(preferred_candidate) = selected_candidate.as_ref() {
                             let preferred_resolution = &preferred_candidate.path;
@@ -495,22 +476,18 @@ pub(crate) async fn open_configured_circuit(
                                 first_hop_link_instance: link.instance(),
                             };
                             if preferred_identity == active_identity {
-                                circuit_opens.clear_migration(destination).await;
-                            } else if let Some(readiness) = circuit_opens
-                                .migration_readiness(
-                                    destination,
-                                    &preferred_identity,
-                                    true,
-                                    std::time::Duration::from_secs(
-                                        c.path_migration.readiness_stability_secs,
-                                    ),
-                                )
-                                .await
-                            {
+                                circuit_opens.clear_migration(destination);
+                            } else if let Some(readiness) = circuit_opens.migration_readiness(
+                                destination,
+                                &preferred_identity,
+                                true,
+                                std::time::Duration::from_secs(
+                                    c.path_migration.readiness_stability_secs,
+                                ),
+                            ) {
                                 match readiness {
                                     crate::circuit::lease::MigrationReadiness::Ready => {
-                                        let started =
-                                            circuit_opens.begin_migration(destination).await;
+                                        let started = circuit_opens.begin_migration(destination);
                                         update_migration_status(
                                             state,
                                             directory,
@@ -540,7 +517,7 @@ pub(crate) async fn open_configured_circuit(
                                 }
                             }
                         } else {
-                            circuit_opens.reset_migration_readiness(destination).await;
+                            circuit_opens.reset_migration_readiness(destination);
                         }
                         if let Some(deadline) = migration_ready_at {
                             tokio::select! {
@@ -559,7 +536,7 @@ pub(crate) async fn open_configured_circuit(
                                 }
                                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => continue,
                                 _ = circuit_opens.wait_active_change(active_generation) => {
-                                    if !circuit_opens.is_active(destination, request.circuit_id).await {
+                                    if !circuit_opens.is_active(destination, request.circuit_id) {
                                         opened = false;
                                         break;
                                     }
@@ -578,7 +555,7 @@ pub(crate) async fn open_configured_circuit(
                                         + crate::circuit::circuit_renew_interval();
                                 }
                                 _ = circuit_opens.wait_active_change(active_generation) => {
-                                    if !circuit_opens.is_active(destination, request.circuit_id).await {
+                                    if !circuit_opens.is_active(destination, request.circuit_id) {
                                         opened = false;
                                         break;
                                     }
@@ -586,10 +563,7 @@ pub(crate) async fn open_configured_circuit(
                                 }
                             }
                         }
-                        if !circuit_opens
-                            .is_active(destination, request.circuit_id)
-                            .await
-                        {
+                        if !circuit_opens.is_active(destination, request.circuit_id) {
                             // Configuration/topology reconciliation withdrew
                             // this snapshot and sent CLOSE if possible.
                             opened = false;
@@ -631,10 +605,8 @@ pub(crate) async fn open_configured_circuit(
                     // A RenewAck can never satisfy an OPEN waiter. This is
                     // defensive handling for a future waiter implementation
                     // change: retire the attempt and its remote binding.
-                    circuit_opens.cancel_attempt(&attempt).await;
-                    circuit_opens
-                        .clear(link.instance(), request.circuit_id)
-                        .await;
+                    circuit_opens.cancel_attempt(&attempt);
+                    circuit_opens.clear(link.instance(), request.circuit_id);
                     let close = ControlMessage::circuit_close(&key, request.circuit_id, 1, 1);
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(1),
@@ -647,7 +619,7 @@ pub(crate) async fn open_configured_circuit(
                     retryable,
                     reason_code,
                 })) => {
-                    circuit_opens.cancel_attempt(&attempt).await;
+                    circuit_opens.cancel_attempt(&attempt);
                     let local_admission =
                         is_local_control_admission_rejection(retryable, reason_code);
                     let reason = format!("code:{reason_code}");
@@ -675,12 +647,10 @@ pub(crate) async fn open_configured_circuit(
                         .await;
                     }
                     if migration_target.is_some() && !local_admission {
-                        circuit_opens
-                            .migration_error(destination, reason.clone())
-                            .await;
+                        circuit_opens.migration_error(destination, reason.clone());
                         log_migration_failure(directory, destination, circuit_opens, &reason).await;
                         if let Some((preferred, Some(started), _)) =
-                            circuit_opens.migration_snapshot(destination).await
+                            circuit_opens.migration_snapshot(destination)
                         {
                             let state_name = if started.elapsed()
                                 >= std::time::Duration::from_secs(c.path_migration.deadline_secs)
@@ -714,10 +684,8 @@ pub(crate) async fn open_configured_circuit(
                     }
                 }
                 Ok(Err(_)) | Err(_) => {
-                    circuit_opens.cancel_attempt(&attempt).await;
-                    circuit_opens
-                        .clear(link.instance(), request.circuit_id)
-                        .await;
+                    circuit_opens.cancel_attempt(&attempt);
+                    circuit_opens.clear(link.instance(), request.circuit_id);
                     record_candidate_failure(
                         &mut candidate_failures,
                         destination,
@@ -738,12 +706,10 @@ pub(crate) async fn open_configured_circuit(
                         )
                         .await;
                         let reason = "OpenAck timeout".to_owned();
-                        circuit_opens
-                            .migration_error(destination, reason.clone())
-                            .await;
+                        circuit_opens.migration_error(destination, reason.clone());
                         log_migration_failure(directory, destination, circuit_opens, &reason).await;
                         if let Some((preferred, Some(started), _)) =
-                            circuit_opens.migration_snapshot(destination).await
+                            circuit_opens.migration_snapshot(destination)
                         {
                             let state_name = if started.elapsed()
                                 >= std::time::Duration::from_secs(c.path_migration.deadline_secs)

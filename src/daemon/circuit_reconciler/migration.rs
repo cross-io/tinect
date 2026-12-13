@@ -40,12 +40,11 @@ pub(crate) async fn log_migration_failure(
     opens: &crate::circuit::lease::CircuitOpenManager,
     reason: &str,
 ) {
-    let Some((preferred, Some(started), _)) = opens.migration_snapshot(destination).await else {
+    let Some((preferred, Some(started), _)) = opens.migration_snapshot(destination) else {
         return;
     };
     let current = opens
         .active_for_destination(destination)
-        .await
         .map(|active| directory.display_path(&active.path))
         .unwrap_or_else(|| "<none>".into());
     tracing::warn!(

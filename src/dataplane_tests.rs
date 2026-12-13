@@ -158,44 +158,34 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         .await
         .unwrap();
     let sessions = SessionManager::default();
-    sessions
-        .install_open(
-            server_link.instance(),
-            circuit_id,
-            source_key.verifying_key(),
-            circuit_key,
-        )
-        .await;
-    sessions
-        .install_return(
-            server_link.instance(),
-            circuit_id,
-            source_key.verifying_key(),
-            circuit_key,
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        circuit_id,
+        source_key.verifying_key(),
+        circuit_key,
+    );
+    sessions.install_return(
+        server_link.instance(),
+        circuit_id,
+        source_key.verifying_key(),
+        circuit_key,
+    );
     let opens = CircuitOpenManager::default();
     let token = crate::link::LinkToken::default();
-    let waiter = opens
-        .register(
-            server_link.instance(),
-            circuit_id,
-            source_public,
-            Vec::new(),
-            None,
-            token,
-        )
-        .await;
-    assert!(
-        opens
-            .resolve(
-                server_link.instance(),
-                circuit_id,
-                &source_public,
-                OpenResult::Acknowledged,
-            )
-            .await
+    let waiter = opens.register(
+        server_link.instance(),
+        circuit_id,
+        source_public,
+        Vec::new(),
+        None,
+        token,
     );
+    assert!(opens.resolve(
+        server_link.instance(),
+        circuit_id,
+        &source_public,
+        OpenResult::Acknowledged,
+    ));
     assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
 
     let metrics = Arc::new(Observability::new(0));
@@ -251,25 +241,21 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
     // A frame with an authenticated circuit id but the wrong session key is
     // an ordinary cryptographic rejection, distinct from the unknown-session
     // feedback path below.  Restore the valid receiver before continuing.
-    sessions
-        .install_open(
-            server_link.instance(),
-            circuit_id,
-            source_key.verifying_key(),
-            chacha20poly1305::Key::from([222; 32]),
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        circuit_id,
+        source_key.verifying_key(),
+        chacha20poly1305::Key::from([222; 32]),
+    );
     let mut wrong_key =
         crate::crypto::SenderSession::from_key(circuit_id, chacha20poly1305::Key::from([223; 32]));
     send_encrypted(&client_link, &mut wrong_key, &packet).await;
-    sessions
-        .install_open(
-            server_link.instance(),
-            circuit_id,
-            source_key.verifying_key(),
-            circuit_key,
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        circuit_id,
+        source_key.verifying_key(),
+        circuit_key,
+    );
     // A truncated locally published frame has no circuit id and must be
     // discarded without attempting circuit-broken feedback.
     server_link.publish_forward(vec![1, 2, 3]);
@@ -285,14 +271,12 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         CircuitId([205; 16]),
         chacha20poly1305::Key::from([206; 32]),
     );
-    sessions
-        .install_open(
-            server_link.instance(),
-            CircuitId([205; 16]),
-            source_key.verifying_key(),
-            chacha20poly1305::Key::from([206; 32]),
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        CircuitId([205; 16]),
+        source_key.verifying_key(),
+        chacha20poly1305::Key::from([206; 32]),
+    );
     send_encrypted(&client_link, &mut unauthorized, &packet).await;
     wait_for_rejection(&metrics, "egress:unopened_circuit").await;
 
@@ -362,14 +346,12 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         CircuitId([207; 16]),
         chacha20poly1305::Key::from([208; 32]),
     );
-    sessions
-        .install_return(
-            server_link.instance(),
-            CircuitId([207; 16]),
-            source_key.verifying_key(),
-            chacha20poly1305::Key::from([208; 32]),
-        )
-        .await;
+    sessions.install_return(
+        server_link.instance(),
+        CircuitId([207; 16]),
+        source_key.verifying_key(),
+        chacha20poly1305::Key::from([208; 32]),
+    );
     send_encrypted(&client_link, &mut unauthorized_return, &packet).await;
     wait_for_rejection(&metrics, "return_path:unauthorized_circuit").await;
 
@@ -579,7 +561,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
             .contains_key("route:direct_conntrack_failed")
     );
 
-    router.shutdown().await;
+    router.shutdown();
     crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
@@ -1444,14 +1426,12 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     let local_socket = tokio::net::UdpSocket::bind("10.67.0.1:9999").await.unwrap();
     let track_circuit = CircuitId([161; 16]);
     let track_key = chacha20poly1305::Key::from([162; 32]);
-    sessions
-        .install_open(
-            server_link.instance(),
-            track_circuit,
-            source_key.verifying_key(),
-            track_key,
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        track_circuit,
+        source_key.verifying_key(),
+        track_key,
+    );
     authorizations
         .install(server_link.instance(), track_circuit, source_public)
         .await
@@ -1490,14 +1470,12 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     // A failed upstream exchange is reported as a status-1 DNS return chunk.
     let dns_circuit = CircuitId([163; 16]);
     let dns_key = chacha20poly1305::Key::from([164; 32]);
-    sessions
-        .install_open(
-            server_link.instance(),
-            dns_circuit,
-            source_key.verifying_key(),
-            dns_key,
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        dns_circuit,
+        source_key.verifying_key(),
+        dns_key,
+    );
     authorizations
         .install(server_link.instance(), dns_circuit, source_public)
         .await
@@ -1531,14 +1509,12 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     // encrypted and is rejected.
     let keyless_circuit = CircuitId([165; 16]);
     let keyless_key = chacha20poly1305::Key::from([166; 32]);
-    sessions
-        .install_open(
-            server_link.instance(),
-            keyless_circuit,
-            source_key.verifying_key(),
-            keyless_key,
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        keyless_circuit,
+        source_key.verifying_key(),
+        keyless_key,
+    );
     authorizations
         .install(server_link.instance(), keyless_circuit, source_public)
         .await
@@ -1568,14 +1544,12 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     });
     let closed_circuit = CircuitId([167; 16]);
     let closed_key = chacha20poly1305::Key::from([168; 32]);
-    sessions
-        .install_open(
-            server_link.instance(),
-            closed_circuit,
-            source_key.verifying_key(),
-            closed_key,
-        )
-        .await;
+    sessions.install_open(
+        server_link.instance(),
+        closed_circuit,
+        source_key.verifying_key(),
+        closed_key,
+    );
     authorizations
         .install(server_link.instance(), closed_circuit, source_public)
         .await
@@ -1946,7 +1920,7 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
     .await
     .expect("both attached links must start receive workers");
 
-    router.shutdown().await;
+    router.shutdown();
     crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
@@ -2176,7 +2150,7 @@ async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
     wait_for_rejection(&metrics, "fake_ip:unknown_or_expired").await;
 
     dns_cancellation.cancel();
-    router.shutdown().await;
+    router.shutdown();
     crate::platform::cleanup_overlay_routes(&tun_name, &ownership.overlay)
         .await
         .unwrap();
@@ -2229,14 +2203,12 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     let metrics_b = Arc::new(Observability::new(0));
     let supervisor_b = DaemonSupervisor::default();
     let sessions_b = SessionManager::default();
-    sessions_b
-        .install_open(
-            server_link.instance(),
-            circuit_id,
-            source_key.verifying_key(),
-            data_key,
-        )
-        .await;
+    sessions_b.install_open(
+        server_link.instance(),
+        circuit_id,
+        source_key.verifying_key(),
+        data_key,
+    );
     let authorizations_b = CircuitAuthorizations::default();
     authorizations_b
         .install(server_link.instance(), circuit_id, source_public)
@@ -2317,35 +2289,27 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
 
     let identity_a = Arc::new(identity::generate());
     let sessions_a = SessionManager::default();
-    sessions_a
-        .install_return(
-            client_link.instance(),
-            circuit_id,
-            source_key.verifying_key(),
-            data_key,
-        )
-        .await;
-    let opens_a = CircuitOpenManager::default();
-    let waiter = opens_a
-        .register(
-            client_link.instance(),
-            circuit_id,
-            source_public,
-            Vec::new(),
-            None,
-            crate::link::LinkToken::default(),
-        )
-        .await;
-    assert!(
-        opens_a
-            .resolve(
-                client_link.instance(),
-                circuit_id,
-                &source_public,
-                OpenResult::Acknowledged,
-            )
-            .await
+    sessions_a.install_return(
+        client_link.instance(),
+        circuit_id,
+        source_key.verifying_key(),
+        data_key,
     );
+    let opens_a = CircuitOpenManager::default();
+    let waiter = opens_a.register(
+        client_link.instance(),
+        circuit_id,
+        source_public,
+        Vec::new(),
+        None,
+        crate::link::LinkToken::default(),
+    );
+    assert!(opens_a.resolve(
+        client_link.instance(),
+        circuit_id,
+        &source_public,
+        OpenResult::Acknowledged,
+    ));
     assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
 
     let upstream_dns: Arc<[crate::config::DnsServer]> =
@@ -2464,7 +2428,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     wait_for_rejection(&metrics_a, "fake_ip:no_healthy_candidate").await;
 
     dns_cancellation.cancel();
-    router_a.shutdown().await;
+    router_a.shutdown();
     crate::platform::cleanup_overlay_routes(&tun_a, &ownership.overlay)
         .await
         .unwrap();

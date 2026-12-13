@@ -11,6 +11,7 @@ use crate::{
     reconcile::{CapacityEdge, CapacityVector},
 };
 use ed25519_dalek::VerifyingKey;
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -19,7 +20,7 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 
 struct OpenWaiter {
     attempt_id: Option<u64>,
@@ -130,7 +131,7 @@ type CircuitSlots = Arc<Mutex<HashMap<String, CircuitSlot>>>;
 /// any exit path, including a panic unwind) releases the claim, so a worker
 /// that dies cannot strand its destination forever.
 pub struct WorkerClaim {
-    workers: Arc<parking_lot::Mutex<HashSet<String>>>,
+    workers: Arc<Mutex<HashSet<String>>>,
     destination: String,
 }
 impl Drop for WorkerClaim {
@@ -209,7 +210,7 @@ pub struct CircuitOpenManager {
     circuit_id_generator: Arc<CircuitIdGenerator>,
     authorized_links: AuthorizedOpenLinks,
     slots: CircuitSlots,
-    active_workers: Arc<parking_lot::Mutex<HashSet<String>>>,
+    active_workers: Arc<Mutex<HashSet<String>>>,
     active_changed: Arc<tokio::sync::Notify>,
     active_generation: Arc<AtomicU64>,
     next_lease_epoch: Arc<AtomicU64>,
@@ -220,10 +221,10 @@ impl CircuitOpenManager {
     /// CircuitId values are prefixed with a process-lifetime random value and
     /// suffixed with a monotonic counter. A node restart is the explicitly
     /// stateless boundary defined by RFC-0008.
-    pub async fn next_circuit_id(&self) -> CircuitId {
+    pub fn next_circuit_id(&self) -> CircuitId {
         self.circuit_id_generator.next()
     }
-    async fn register_inner(
+    fn register_inner(
         &self,
         key: (u64, CircuitId),
         expected_public_key: VerifyingKey,
@@ -233,7 +234,7 @@ impl CircuitOpenManager {
         attempt_id: Option<u64>,
     ) -> oneshot::Receiver<OpenResult> {
         let (sender, receiver) = oneshot::channel();
-        let mut waiters = self.waiters.lock().await;
+        let mut waiters = self.waiters.lock();
         if link_token.is_active() {
             waiters.insert(
                 key,
@@ -249,7 +250,7 @@ impl CircuitOpenManager {
         }
         receiver
     }
-    pub async fn register(
+    pub fn register(
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
@@ -266,9 +267,8 @@ impl CircuitOpenManager {
             link_token,
             None,
         )
-        .await
     }
-    pub async fn register_for_attempt(
+    pub fn register_for_attempt(
         &self,
         attempt: &OpenAttempt,
         expected_public_key: VerifyingKey,
@@ -283,9 +283,8 @@ impl CircuitOpenManager {
             link_token,
             Some(attempt.attempt_id),
         )
-        .await
     }
-    pub async fn resolve(
+    pub fn resolve(
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
@@ -294,7 +293,7 @@ impl CircuitOpenManager {
     ) -> bool {
         let key = (link_instance, circuit_id);
         let (waiter, link_token) = {
-            let mut waiters = self.waiters.lock().await;
+            let mut waiters = self.waiters.lock();
             let permitted = waiters.get(&key).is_some_and(|waiter| match &result {
                 OpenResult::Acknowledged => {
                     waiter.link_token.is_active()
@@ -328,7 +327,7 @@ impl CircuitOpenManager {
             // authorized_links so cancellation cannot clear the attempt and
             // then lose a race with ACK publication. remove_link and
             // commit_if_current use the same order.
-            let slots = self.slots.lock().await;
+            let slots = self.slots.lock();
             if let Some(attempt_id) = waiter.attempt_id
                 && !slots.values().any(|slot| {
                     slot.attempt.as_ref().is_some_and(|attempt| {
@@ -347,7 +346,7 @@ impl CircuitOpenManager {
             // cannot leave an authorization behind. Publish authorization
             // before waking the worker, so commit_if_current cannot observe
             // an ACK without its corresponding authorization.
-            let mut authorized_links = self.authorized_links.lock().await;
+            let mut authorized_links = self.authorized_links.lock();
             if link_token.is_active() {
                 authorized_links.insert(circuit_id, link_instance);
                 let delivered = waiter.sender.send(result).is_ok();
@@ -362,25 +361,21 @@ impl CircuitOpenManager {
             waiter.sender.send(result).is_ok()
         }
     }
-    pub async fn clear(&self, link_instance: u64, circuit_id: CircuitId) {
-        self.waiters
-            .lock()
-            .await
-            .remove(&(link_instance, circuit_id));
+    pub fn clear(&self, link_instance: u64, circuit_id: CircuitId) {
+        self.waiters.lock().remove(&(link_instance, circuit_id));
     }
-    pub async fn remove_link(&self, link_instance: u64, link_token: crate::link::LinkToken) {
+    pub fn remove_link(&self, link_instance: u64, link_token: crate::link::LinkToken) {
         link_token.revoke();
         {
             self.waiters
                 .lock()
-                .await
                 .retain(|(instance, _), _| *instance != link_instance);
 
             // Keep the lock order slots -> authorized_links consistent with
             // commit_if_current. Holding both locks makes Link teardown
             // linearizable with a concurrent OPEN acknowledgement.
-            let mut slots = self.slots.lock().await;
-            let mut authorized_links = self.authorized_links.lock().await;
+            let mut slots = self.slots.lock();
+            let mut authorized_links = self.authorized_links.lock();
             authorized_links.retain(|_, instance| *instance != link_instance);
             for slot in slots.values_mut() {
                 if slot
@@ -413,15 +408,14 @@ impl CircuitOpenManager {
         // so Link replacement/removal is reconciled immediately.
         self.notify_active_change();
     }
-    pub async fn is_authorized(&self, link_instance: u64, circuit_id: CircuitId) -> bool {
+    pub fn is_authorized(&self, link_instance: u64, circuit_id: CircuitId) -> bool {
         self.authorized_links
             .lock()
-            .await
             .get(&circuit_id)
             .is_some_and(|instance| *instance == link_instance)
     }
     #[cfg(test)]
-    pub async fn activate(
+    pub fn activate(
         &self,
         destination: String,
         circuit_id: CircuitId,
@@ -430,7 +424,7 @@ impl CircuitOpenManager {
         path: (Vec<crate::identity::NodeId>, u16),
     ) {
         let (path, path_inner_mtu) = path;
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let slot = slots.entry(destination).or_default();
         if let Some(previous) = &slot.active {
             previous.send_gate.store(false, Ordering::Release);
@@ -455,14 +449,14 @@ impl CircuitOpenManager {
         });
         self.notify_active_change();
     }
-    pub async fn deactivate(&self, destination: &str, circuit_id: CircuitId) {
+    pub fn deactivate(&self, destination: &str, circuit_id: CircuitId) {
         // Keep this order aligned with commit_if_current and remove_link.
         // Otherwise a concurrent commit can hold slots while waiting for
         // authorized_links and teardown can hold authorized_links while
         // waiting for slots.
         let removed = {
-            let mut slots = self.slots.lock().await;
-            let mut authorized_links = self.authorized_links.lock().await;
+            let mut slots = self.slots.lock();
+            let mut authorized_links = self.authorized_links.lock();
             authorized_links.remove(&circuit_id);
             slots.get_mut(destination).and_then(|slot| {
                 slot.active
@@ -478,7 +472,7 @@ impl CircuitOpenManager {
     /// Publish the resolver's current guard before starting or completing an
     /// OPEN.  A capacity-only update must leave the identity unchanged.
     #[cfg(test)]
-    pub async fn set_desired_guard(
+    pub fn set_desired_guard(
         &self,
         destination: impl Into<String>,
         identity: Option<crate::reconcile::CircuitIdentity>,
@@ -487,7 +481,6 @@ impl CircuitOpenManager {
     ) {
         self.slots
             .lock()
-            .await
             .entry(destination.into())
             .or_default()
             .desired = Some(DesiredGuard {
@@ -507,7 +500,7 @@ impl CircuitOpenManager {
         });
     }
 
-    pub async fn set_desired_resolution(
+    pub fn set_desired_resolution(
         &self,
         destination: impl Into<String>,
         resolution: crate::reconcile::DesiredResolution,
@@ -519,7 +512,7 @@ impl CircuitOpenManager {
             .map(|path| path.capacity_vector.clone())
             .unwrap_or_default();
         let verified_inner_mtu = resolution.path.as_ref().map(|path| path.verified_inner_mtu);
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let slot = slots.entry(destination).or_default();
         if slot.desired.as_ref().is_some_and(|current| {
             resolution.config_generation < current.config_generation
@@ -538,10 +531,9 @@ impl CircuitOpenManager {
         });
     }
 
-    pub async fn desired_is_hard_revoked(&self, destination: &str) -> bool {
+    pub fn desired_is_hard_revoked(&self, destination: &str) -> bool {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.desired.as_ref())
             .is_some_and(|guard| {
@@ -553,7 +545,7 @@ impl CircuitOpenManager {
     }
 
     #[cfg(test)]
-    pub async fn begin_attempt(
+    pub fn begin_attempt(
         &self,
         destination: impl Into<String>,
         circuit_id: CircuitId,
@@ -570,15 +562,11 @@ impl CircuitOpenManager {
             capacity_vector: CapacityVector::default(),
             route_overrides: Vec::new(),
         })
-        .await
     }
 
-    pub async fn begin_attempt_with_capacity(
-        &self,
-        input: OpenAttemptInput,
-    ) -> Option<OpenAttempt> {
+    pub fn begin_attempt_with_capacity(&self, input: OpenAttemptInput) -> Option<OpenAttempt> {
         let destination = input.destination;
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let slot = slots.entry(destination.clone()).or_default();
         if slot.attempt.is_some() {
             return None;
@@ -609,8 +597,8 @@ impl CircuitOpenManager {
             + 1
     }
 
-    pub async fn cancel_attempt(&self, attempt: &OpenAttempt) {
-        let mut slots = self.slots.lock().await;
+    pub fn cancel_attempt(&self, attempt: &OpenAttempt) {
+        let mut slots = self.slots.lock();
         let cancelled = if slots
             .get(&attempt.destination)
             .and_then(|slot| slot.attempt.as_ref())
@@ -627,10 +615,7 @@ impl CircuitOpenManager {
         if cancelled {
             // Keep authorization cleanup under the same slots ->
             // authorized_links order as commit_if_current and Link teardown.
-            self.authorized_links
-                .lock()
-                .await
-                .remove(&attempt.circuit_id);
+            self.authorized_links.lock().remove(&attempt.circuit_id);
         }
     }
 
@@ -638,20 +623,18 @@ impl CircuitOpenManager {
     /// per-destination OPEN worker. Sequence exhaustion is a worker event, so
     /// the request must wake the existing worker instead of being dropped by
     /// the one-worker claim gate.
-    pub async fn request_rebuild(&self, destination: &str) {
+    pub fn request_rebuild(&self, destination: &str) {
         self.slots
             .lock()
-            .await
             .entry(destination.to_owned())
             .or_default()
             .rebuild_requested = true;
         self.notify_active_change();
     }
 
-    pub async fn take_rebuild_request(&self, destination: &str) -> bool {
+    pub fn take_rebuild_request(&self, destination: &str) -> bool {
         self.slots
             .lock()
-            .await
             .get_mut(destination)
             .is_some_and(|slot| std::mem::take(&mut slot.rebuild_requested))
     }
@@ -659,11 +642,10 @@ impl CircuitOpenManager {
     /// Coalesce packet-driven recovery requests per destination. A route can
     /// reject many packets while its worker waits for topology; those packets
     /// must not create an unbounded control-plane queue.
-    pub async fn request_ensure(&self, destination: &str) {
+    pub fn request_ensure(&self, destination: &str) {
         self.desired
             .ensure_requests
             .lock()
-            .await
             .insert(destination.to_owned());
         self.desired.ensure_changed.notify_waiters();
     }
@@ -672,7 +654,7 @@ impl CircuitOpenManager {
         loop {
             let notified = self.desired.ensure_changed.notified();
             let requests = {
-                let mut pending = self.desired.ensure_requests.lock().await;
+                let mut pending = self.desired.ensure_requests.lock();
                 pending.drain().collect::<Vec<_>>()
             };
             if !requests.is_empty() {
@@ -685,14 +667,14 @@ impl CircuitOpenManager {
     /// The sole active-lease linearization point.  The attempt, desired guard,
     /// authorization and old send gate are checked while the active map is
     /// locked; no caller can publish a stale ACK by racing this operation.
-    pub async fn commit_if_current(
+    pub fn commit_if_current(
         &self,
         attempt: &OpenAttempt,
         key: chacha20poly1305::Key,
         path: Vec<crate::identity::NodeId>,
         circuit_ceiling: u16,
     ) -> Result<ActiveCircuit, CommitError> {
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let Some(slot) = slots.get_mut(&attempt.destination) else {
             return Err(CommitError::StaleAttempt);
         };
@@ -709,10 +691,7 @@ impl CircuitOpenManager {
             let Some(guard) = slot.desired.as_ref() else {
                 slot.attempt = None;
                 drop(slots);
-                self.authorized_links
-                    .lock()
-                    .await
-                    .remove(&attempt.circuit_id);
+                self.authorized_links.lock().remove(&attempt.circuit_id);
                 return Err(CommitError::StaleAttempt);
             };
             if (!attempt.capacity_vector.edges.is_empty()
@@ -740,10 +719,7 @@ impl CircuitOpenManager {
         if let Some(error) = rejection {
             slot.attempt = None;
             drop(slots);
-            self.authorized_links
-                .lock()
-                .await
-                .remove(&attempt.circuit_id);
+            self.authorized_links.lock().remove(&attempt.circuit_id);
             return Err(error);
         }
         let guard = slot
@@ -775,10 +751,7 @@ impl CircuitOpenManager {
             (false, false) => {
                 slot.attempt = None;
                 drop(slots);
-                self.authorized_links
-                    .lock()
-                    .await
-                    .remove(&attempt.circuit_id);
+                self.authorized_links.lock().remove(&attempt.circuit_id);
                 return Err(CommitError::StaleAttempt);
             }
         };
@@ -788,16 +761,12 @@ impl CircuitOpenManager {
         if initial_budget == 0 {
             slot.attempt = None;
             drop(slots);
-            self.authorized_links
-                .lock()
-                .await
-                .remove(&attempt.circuit_id);
+            self.authorized_links.lock().remove(&attempt.circuit_id);
             return Err(CommitError::StaleAttempt);
         }
         if !self
             .authorized_links
             .lock()
-            .await
             .get(&attempt.circuit_id)
             .is_some_and(|instance| *instance == attempt.link_instance)
         {
@@ -832,7 +801,7 @@ impl CircuitOpenManager {
     }
 
     #[cfg(test)]
-    pub async fn update_active_budget(
+    pub fn update_active_budget(
         &self,
         destination: &str,
         link_instance: u64,
@@ -846,11 +815,10 @@ impl CircuitOpenManager {
             verified_inner_mtu,
             CapacityVector::default(),
         )
-        .await
     }
 
     #[cfg(test)]
-    pub async fn update_active_budget_with_vector(
+    pub fn update_active_budget_with_vector(
         &self,
         destination: &str,
         link_instance: u64,
@@ -858,7 +826,7 @@ impl CircuitOpenManager {
         verified_inner_mtu: u16,
         capacity_vector: CapacityVector,
     ) -> bool {
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let Some(circuit) = slots
             .get_mut(destination)
             .and_then(|slot| slot.active.as_mut())
@@ -877,7 +845,7 @@ impl CircuitOpenManager {
     /// Refresh a route's budget only if the lease observed by the caller is
     /// still the same lease.  This keeps route publication from combining an
     /// old circuit id/key with a replacement lease that reused the first hop.
-    pub async fn update_active_budget_for_lease(
+    pub fn update_active_budget_for_lease(
         &self,
         (destination, circuit_id, path, link_instance): (
             &str,
@@ -889,7 +857,7 @@ impl CircuitOpenManager {
         verified_inner_mtu: u16,
         capacity_vector: CapacityVector,
     ) -> bool {
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let Some(circuit) = slots
             .get_mut(destination)
             .and_then(|slot| slot.active.as_mut())
@@ -950,13 +918,13 @@ impl CircuitOpenManager {
     /// Apply a confirmed capacity event from the first-hop Link without
     /// waiting for an LSA round trip or the route refresher.  Only the exact
     /// active first edge is eligible; a stale generation is ignored.
-    pub async fn update_active_link_capacity(
+    pub fn update_active_link_capacity(
         &self,
         link_instance: u64,
         capacity: u16,
         generation: u64,
     ) -> usize {
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let mut changed = 0;
         for circuit in slots.values_mut().filter_map(|slot| slot.active.as_mut()) {
             if circuit.link_instance != link_instance {
@@ -1023,24 +991,23 @@ impl CircuitOpenManager {
         }
         changed
     }
-    pub async fn active_for_destination(&self, destination: &str) -> Option<ActiveCircuit> {
+    pub fn active_for_destination(&self, destination: &str) -> Option<ActiveCircuit> {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.active.clone())
     }
     /// Record preferred-path readiness. Changing the path or losing readiness
     /// resets its timer. A pending result gives the exact time at which the
     /// worker should re-evaluate, avoiding a periodic readiness poll.
-    pub async fn migration_readiness(
+    pub fn migration_readiness(
         &self,
         destination: &str,
         preferred_identity: &crate::reconcile::CircuitIdentity,
         ready: bool,
         stability: std::time::Duration,
     ) -> Option<MigrationReadiness> {
-        let mut slots = self.slots.lock().await;
+        let mut slots = self.slots.lock();
         let slot = slots.entry(destination.to_owned()).or_default();
         if !ready {
             slot.migration = None;
@@ -1065,15 +1032,14 @@ impl CircuitOpenManager {
             None => MigrationReadiness::Pending,
         })
     }
-    pub async fn begin_migration(&self, destination: &str) -> Option<Instant> {
+    pub fn begin_migration(&self, destination: &str) -> Option<Instant> {
         self.slots
             .lock()
-            .await
             .get_mut(destination)
             .and_then(|slot| slot.migration.as_mut())
             .map(|entry| *entry.started_at.get_or_insert_with(Instant::now))
     }
-    pub async fn migration_snapshot(
+    pub fn migration_snapshot(
         &self,
         destination: &str,
     ) -> Option<(
@@ -1083,7 +1049,6 @@ impl CircuitOpenManager {
     )> {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.migration.as_ref())
             .map(|entry| {
@@ -1094,11 +1059,10 @@ impl CircuitOpenManager {
                 )
             })
     }
-    pub async fn migration_error(&self, destination: &str, error: impl Into<String>) {
+    pub fn migration_error(&self, destination: &str, error: impl Into<String>) {
         if let Some(entry) = self
             .slots
             .lock()
-            .await
             .get_mut(destination)
             .and_then(|slot| slot.migration.as_mut())
         {
@@ -1106,90 +1070,73 @@ impl CircuitOpenManager {
         }
     }
     #[cfg(test)]
-    pub async fn migration_overdue(
-        &self,
-        destination: &str,
-        deadline: std::time::Duration,
-    ) -> bool {
+    pub fn migration_overdue(&self, destination: &str, deadline: std::time::Duration) -> bool {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.migration.as_ref())
             .and_then(|entry| entry.started_at)
             .is_some_and(|started| started.elapsed() >= deadline)
     }
-    pub async fn clear_migration(&self, destination: &str) {
-        if let Some(slot) = self.slots.lock().await.get_mut(destination) {
+    pub fn clear_migration(&self, destination: &str) {
+        if let Some(slot) = self.slots.lock().get_mut(destination) {
             slot.migration = None;
         }
     }
-    pub async fn reset_migration_readiness(&self, destination: &str) {
-        if let Some(slot) = self.slots.lock().await.get_mut(destination) {
+    pub fn reset_migration_readiness(&self, destination: &str) {
+        if let Some(slot) = self.slots.lock().get_mut(destination) {
             slot.migration = None;
         }
     }
     /// Invalidate a lease after an authenticated receiver reports an unknown
     /// session/relay label. The source-side CircuitId is daemon-unique and is
     /// matched to the exact first-hop Link instance.
-    pub async fn invalidate_circuit(&self, link_instance: u64, circuit_id: CircuitId) -> bool {
-        let destination = self
-            .slots
-            .lock()
-            .await
-            .iter()
-            .find_map(|(destination, slot)| {
-                slot.active
-                    .as_ref()
-                    .filter(|active| {
-                        active.link_instance == link_instance && active.circuit_id == circuit_id
-                    })
-                    .map(|_| destination.clone())
-            });
+    pub fn invalidate_circuit(&self, link_instance: u64, circuit_id: CircuitId) -> bool {
+        let destination = self.slots.lock().iter().find_map(|(destination, slot)| {
+            slot.active
+                .as_ref()
+                .filter(|active| {
+                    active.link_instance == link_instance && active.circuit_id == circuit_id
+                })
+                .map(|_| destination.clone())
+        });
         let Some(destination) = destination else {
             return false;
         };
-        self.deactivate(&destination, circuit_id).await;
-        self.clear_migration(&destination).await;
+        self.deactivate(&destination, circuit_id);
+        self.clear_migration(&destination);
         true
     }
     #[cfg(test)]
-    pub async fn active_for(
+    pub fn active_for(
         &self,
         destination: &str,
         link_instance: u64,
     ) -> Option<(CircuitId, chacha20poly1305::Key)> {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.active.as_ref())
             .filter(|active| active.link_instance == link_instance)
             .map(|active| (active.circuit_id, active.data_key))
     }
     #[cfg(test)]
-    pub async fn active_path_inner_mtu(
-        &self,
-        destination: &str,
-        link_instance: u64,
-    ) -> Option<u16> {
+    pub fn active_path_inner_mtu(&self, destination: &str, link_instance: u64) -> Option<u16> {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.active.as_ref())
             .filter(|active| active.link_instance == link_instance)
             .map(|active| active.send_budget.load(Ordering::Acquire) as u16)
     }
     #[cfg(test)]
-    pub async fn active_send_context(
+    pub fn active_send_context(
         &self,
         destination: &str,
         link_instance: u64,
     ) -> Option<(u64, Arc<std::sync::atomic::AtomicBool>, Arc<AtomicUsize>)> {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.active.as_ref())
             .filter(|active| active.link_instance == link_instance)
@@ -1201,10 +1148,9 @@ impl CircuitOpenManager {
                 )
             })
     }
-    pub async fn active_circuits(&self) -> Vec<(String, ActiveCircuit)> {
+    pub fn active_circuits(&self) -> Vec<(String, ActiveCircuit)> {
         self.slots
             .lock()
-            .await
             .iter()
             .filter_map(|(destination, slot)| {
                 slot.active
@@ -1213,10 +1159,9 @@ impl CircuitOpenManager {
             })
             .collect()
     }
-    pub async fn is_active(&self, destination: &str, circuit_id: CircuitId) -> bool {
+    pub fn is_active(&self, destination: &str, circuit_id: CircuitId) -> bool {
         self.slots
             .lock()
-            .await
             .get(destination)
             .and_then(|slot| slot.active.as_ref())
             .is_some_and(|active| active.circuit_id == circuit_id)
@@ -1288,30 +1233,30 @@ impl SessionManager {
     fn shard(&self, link_instance: u64) -> &Mutex<HashMap<u64, crypto::ReceiverSessions>> {
         &self.receivers[(link_instance as usize) % SESSION_SHARDS]
     }
-    pub async fn install_open(
+    pub fn install_open(
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
         source: ed25519_dalek::VerifyingKey,
         key: chacha20poly1305::Key,
     ) {
-        let mut receivers = self.shard(link_instance).lock().await;
+        let mut receivers = self.shard(link_instance).lock();
         let sessions = receivers.entry(link_instance).or_default();
         sessions.install(circuit_id, source, key);
     }
 
-    pub async fn install_return(
+    pub fn install_return(
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
         destination: ed25519_dalek::VerifyingKey,
         key: chacha20poly1305::Key,
     ) {
-        let mut receivers = self.shard(link_instance).lock().await;
+        let mut receivers = self.shard(link_instance).lock();
         let sessions = receivers.entry(link_instance).or_default();
         sessions.install_return(circuit_id, destination, key);
     }
-    pub async fn open_data(
+    pub fn open_data(
         &self,
         link_instance: u64,
         frame: &[u8],
@@ -1326,31 +1271,22 @@ impl SessionManager {
     > {
         self.shard(link_instance)
             .lock()
-            .await
             .entry(link_instance)
             .or_default()
             .open_data(frame)
     }
-    pub async fn remove_link(&self, link_instance: u64) {
-        self.shard(link_instance)
-            .lock()
-            .await
-            .remove(&link_instance);
+    pub fn remove_link(&self, link_instance: u64) {
+        self.shard(link_instance).lock().remove(&link_instance);
     }
-    pub async fn remove_circuit(&self, link_instance: u64, circuit_id: CircuitId) {
-        if let Some(sessions) = self
-            .shard(link_instance)
-            .lock()
-            .await
-            .get_mut(&link_instance)
-        {
+    pub fn remove_circuit(&self, link_instance: u64, circuit_id: CircuitId) {
+        if let Some(sessions) = self.shard(link_instance).lock().get_mut(&link_instance) {
             sessions.remove(circuit_id);
         }
     }
     #[cfg(test)]
-    pub async fn clear(&self) {
+    pub fn clear(&self) {
         for shard in self.receivers.iter() {
-            shard.lock().await.clear();
+            shard.lock().clear();
         }
     }
 }
@@ -1361,96 +1297,88 @@ mod tests {
     use super::*;
     use crate::test_support::{node, verifying_key};
 
-    #[tokio::test]
-    async fn acknowledged_open_is_not_delivered_before_authorization_is_published() {
+    #[test]
+    fn acknowledged_open_is_not_delivered_before_authorization_is_published() {
         let opens = CircuitOpenManager::default();
         let circuit_id = CircuitId([91; 16]);
         let link_token = crate::link::LinkToken::default();
-        let mut receiver = opens
-            .register(
+        let mut receiver = opens.register(
+            17,
+            circuit_id,
+            verifying_key("peer-key"),
+            Vec::new(),
+            None,
+            link_token,
+        );
+
+        let authorization_lock = opens.authorized_links.lock();
+        let opens_for_resolve = opens.clone();
+        let resolve = std::thread::spawn(move || {
+            opens_for_resolve.resolve(
                 17,
                 circuit_id,
-                verifying_key("peer-key"),
-                Vec::new(),
-                None,
-                link_token,
+                &verifying_key("peer-key"),
+                OpenResult::Acknowledged,
             )
-            .await;
-
-        let authorization_lock = opens.authorized_links.lock().await;
-        let opens_for_resolve = opens.clone();
-        let resolve = tokio::spawn(async move {
-            opens_for_resolve
-                .resolve(
-                    17,
-                    circuit_id,
-                    &verifying_key("peer-key"),
-                    OpenResult::Acknowledged,
-                )
-                .await
         });
 
+        std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), &mut receiver)
-                .await
-                .is_err(),
+            receiver.try_recv().is_err(),
             "ACK must wait until its authorization can be published"
         );
         drop(authorization_lock);
 
-        assert!(resolve.await.unwrap());
-        assert_eq!(receiver.await.unwrap(), OpenResult::Acknowledged);
-        assert!(opens.is_authorized(17, circuit_id).await);
+        assert!(resolve.join().unwrap());
+        assert_eq!(receiver.try_recv().unwrap(), OpenResult::Acknowledged);
+        assert!(opens.is_authorized(17, circuit_id));
     }
 
-    #[tokio::test]
-    async fn revoked_link_drops_ack_after_waiter_is_removed() {
+    #[test]
+    fn revoked_link_drops_ack_after_waiter_is_removed() {
         let opens = CircuitOpenManager::default();
         let circuit_id = CircuitId([92; 16]);
         let link_token = crate::link::LinkToken::default();
-        let receiver = opens
-            .register(
+        let mut receiver = opens.register(
+            18,
+            circuit_id,
+            verifying_key("peer-key"),
+            Vec::new(),
+            None,
+            link_token.clone(),
+        );
+
+        let authorization_lock = opens.authorized_links.lock();
+        let opens_for_resolve = opens.clone();
+        let resolve = std::thread::spawn(move || {
+            opens_for_resolve.resolve(
                 18,
                 circuit_id,
-                verifying_key("peer-key"),
-                Vec::new(),
-                None,
-                link_token.clone(),
+                &verifying_key("peer-key"),
+                OpenResult::Acknowledged,
             )
-            .await;
-
-        let authorization_lock = opens.authorized_links.lock().await;
-        let opens_for_resolve = opens.clone();
-        let resolve = tokio::spawn(async move {
-            opens_for_resolve
-                .resolve(
-                    18,
-                    circuit_id,
-                    &verifying_key("peer-key"),
-                    OpenResult::Acknowledged,
-                )
-                .await
         });
-        tokio::time::timeout(std::time::Duration::from_millis(100), async {
-            loop {
-                if opens.waiters.lock().await.is_empty() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("resolve must remove the waiter before waiting on authorization");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while !opens.waiters.lock().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resolve must remove the waiter before waiting on authorization"
+            );
+            std::thread::yield_now();
+        }
 
         link_token.revoke();
         drop(authorization_lock);
 
-        assert!(!resolve.await.unwrap());
-        assert!(receiver.await.is_err());
+        assert!(!resolve.join().unwrap());
+        assert_eq!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
     }
 
-    #[tokio::test]
-    async fn cancelling_attempt_removes_ack_authorization() {
+    #[test]
+    fn cancelling_attempt_removes_ack_authorization() {
         let opens = CircuitOpenManager::default();
         let circuit_id = CircuitId([93; 16]);
         let identity = crate::reconcile::CircuitIdentity {
@@ -1458,36 +1386,27 @@ mod tests {
             ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 19,
         };
-        opens
-            .set_desired_guard("exit", Some(identity.clone()), 0, false)
-            .await;
+        opens.set_desired_guard("exit", Some(identity.clone()), 0, false);
         let attempt = opens
             .begin_attempt("exit", circuit_id, identity, 0, 19)
-            .await
             .expect("attempt should be registered");
-        let receiver = opens
-            .register_for_attempt(
-                &attempt,
-                verifying_key("peer-key"),
-                Vec::new(),
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            opens
-                .resolve(
-                    19,
-                    circuit_id,
-                    &verifying_key("peer-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let receiver = opens.register_for_attempt(
+            &attempt,
+            verifying_key("peer-key"),
+            Vec::new(),
+            crate::link::LinkToken::default(),
         );
-        assert!(opens.is_authorized(19, circuit_id).await);
+        assert!(opens.resolve(
+            19,
+            circuit_id,
+            &verifying_key("peer-key"),
+            OpenResult::Acknowledged
+        ));
+        assert!(opens.is_authorized(19, circuit_id));
 
-        opens.cancel_attempt(&attempt).await;
+        opens.cancel_attempt(&attempt);
 
-        assert!(!opens.is_authorized(19, circuit_id).await);
+        assert!(!opens.is_authorized(19, circuit_id));
         drop(receiver);
     }
 
@@ -1500,34 +1419,25 @@ mod tests {
             ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 20,
         };
-        opens
-            .set_desired_guard("exit", Some(identity.clone()), 0, false)
-            .await;
+        opens.set_desired_guard("exit", Some(identity.clone()), 0, false);
         let attempt = opens
             .begin_attempt("exit", circuit_id, identity, 0, 20)
-            .await
             .expect("attempt should be registered");
-        let receiver = opens
-            .register_for_attempt(
-                &attempt,
-                verifying_key("peer-key"),
-                Vec::new(),
-                crate::link::LinkToken::default(),
-            )
-            .await;
-
-        opens.cancel_attempt(&attempt).await;
-        assert!(
-            !opens
-                .resolve(
-                    20,
-                    circuit_id,
-                    &verifying_key("peer-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let receiver = opens.register_for_attempt(
+            &attempt,
+            verifying_key("peer-key"),
+            Vec::new(),
+            crate::link::LinkToken::default(),
         );
+
+        opens.cancel_attempt(&attempt);
+        assert!(!opens.resolve(
+            20,
+            circuit_id,
+            &verifying_key("peer-key"),
+            OpenResult::Acknowledged
+        ));
         assert!(receiver.await.is_err());
-        assert!(!opens.is_authorized(20, circuit_id).await);
+        assert!(!opens.is_authorized(20, circuit_id));
     }
 }

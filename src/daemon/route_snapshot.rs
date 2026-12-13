@@ -25,7 +25,6 @@ pub(crate) async fn build_route_snapshot(
     let connected = links.lock().values().cloned().collect::<Vec<_>>();
     let active_circuits = circuit_opens
         .active_circuits()
-        .await
         .into_iter()
         .collect::<HashMap<_, _>>();
     let active_path_overrides = active_circuits
@@ -98,15 +97,12 @@ pub(crate) async fn build_route_snapshot(
                 .unwrap_or(crate::mtu::user_ip_capacity_from_physical(
                     crate::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
                 ) as u16);
-            if !circuit_opens
-                .update_active_budget_for_lease(
-                    (&candidate.node, active.circuit_id, path, link.instance()),
-                    configured_inner_mtu,
-                    verified_inner_mtu,
-                    capacity_vector,
-                )
-                .await
-            {
+            if !circuit_opens.update_active_budget_for_lease(
+                (&candidate.node, active.circuit_id, path, link.instance()),
+                configured_inner_mtu,
+                verified_inner_mtu,
+                capacity_vector,
+            ) {
                 continue;
             }
         } else if !active_path_has_valid_proof(active, links, topology).await {
@@ -218,15 +214,13 @@ mod tests {
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                crate::circuit::CircuitId([9; 16]),
-                chacha20poly1305::Key::from([9; 32]),
-                pair.server_link.instance(),
-                (vec![local, exit], 1200),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            crate::circuit::CircuitId([9; 16]),
+            chacha20poly1305::Key::from([9; 32]),
+            pair.server_link.instance(),
+            (vec![local, exit], 1200),
+        );
 
         let snapshot =
             build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
@@ -274,30 +268,26 @@ mod tests {
 
         // A one-hop lease has no second hop to bridge.
         let opens = crate::circuit::lease::CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                crate::circuit::CircuitId([1; 16]),
-                chacha20poly1305::Key::from([1; 32]),
-                pair.server_link.instance(),
-                (vec![local], 1200),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            crate::circuit::CircuitId([1; 16]),
+            chacha20poly1305::Key::from([1; 32]),
+            pair.server_link.instance(),
+            (vec![local], 1200),
+        );
         let snapshot =
             build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
 
         // A lease whose link instance is not registered has no bridge Link.
         let opens = crate::circuit::lease::CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                crate::circuit::CircuitId([2; 16]),
-                chacha20poly1305::Key::from([2; 32]),
-                999,
-                (vec![local, exit], 1200),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            crate::circuit::CircuitId([2; 16]),
+            chacha20poly1305::Key::from([2; 32]),
+            999,
+            (vec![local, exit], 1200),
+        );
         let snapshot =
             build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
@@ -329,15 +319,13 @@ mod tests {
         // path evidence nor an existing proof is available.
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                crate::circuit::CircuitId([3; 16]),
-                chacha20poly1305::Key::from([3; 32]),
-                pair.server_link.instance(),
-                (vec![local, relay, exit], 1200),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            crate::circuit::CircuitId([3; 16]),
+            chacha20poly1305::Key::from([3; 32]),
+            pair.server_link.instance(),
+            (vec![local, relay, exit], 1200),
+        );
         let snapshot =
             build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
@@ -371,15 +359,13 @@ mod tests {
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                crate::circuit::CircuitId([4; 16]),
-                chacha20poly1305::Key::from([4; 32]),
-                pair.server_link.instance(),
-                (vec![local, exit], 1200),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            crate::circuit::CircuitId([4; 16]),
+            chacha20poly1305::Key::from([4; 32]),
+            pair.server_link.instance(),
+            (vec![local, exit], 1200),
+        );
         // The binding's health snapshot mirrors the Link's current health.
         pair.server_link.set_healthy(true);
 

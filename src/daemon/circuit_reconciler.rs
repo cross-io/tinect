@@ -102,7 +102,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
     let topology_generation = topology.read().await.generation();
     let mut resolutions = HashMap::new();
     for destination in &destinations {
-        let active = circuit_opens.active_for_destination(destination).await;
+        let active = circuit_opens.active_for_destination(destination);
         let resolution = resolve_destination(
             c,
             &context.directory,
@@ -114,12 +114,10 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
             topology_generation,
         )
         .await;
-        circuit_opens
-            .set_desired_resolution(destination.clone(), resolution.desired.clone())
-            .await;
+        circuit_opens.set_desired_resolution(destination.clone(), resolution.desired.clone());
         resolutions.insert(destination.clone(), resolution);
     }
-    for (destination, active) in circuit_opens.active_circuits().await {
+    for (destination, active) in circuit_opens.active_circuits() {
         if active.config_generation != config_generation {
             hard_revoke_active_circuit(
                 circuit_opens,
@@ -147,7 +145,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
             .as_ref()
             == Some(&active_identity)
         {
-            circuit_opens.clear_migration(&destination).await;
+            circuit_opens.clear_migration(&destination);
             continue;
         }
         // A configured destination with a still-live circuit is a migration,
@@ -187,7 +185,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
         .await;
     }
     for destination in destinations {
-        if circuit_opens.desired_is_hard_revoked(&destination).await {
+        if circuit_opens.desired_is_hard_revoked(&destination) {
             continue;
         }
         let Some(worker_claim) = circuit_opens.claim_worker(&destination) else {

@@ -741,8 +741,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                     tracing::info!(incoming_peer_name = %link.peer, incoming_peer_identity = %link.peer_identity, circuit_id = ?circuit_id, "circuit exit authorization installed");
                                     control_plane
                                         .sessions
-                                        .install_open(link.instance(), circuit_id, source, data_key)
-                                        .await;
+                                        .install_open(link.instance(), circuit_id, source, data_key);
                                     control_plane.return_flows.install_circuit(
                                         link.instance(),
                                         circuit_id,
@@ -823,7 +822,6 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             &public_key,
                             crate::circuit::lease::OpenResult::Acknowledged,
                         )
-                        .await
                     {
                         tracing::debug!(peer_name = %link.peer, circuit_id = ?circuit_id, "ignored stale circuit OPEN acknowledgement");
                     }
@@ -872,7 +870,6 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                         reason_code,
                                     },
                                 )
-                                .await
                             {
                                 tracing::debug!(%link.peer, circuit_id = ?circuit_id, "ignored stale circuit OPEN rejection");
                             }
@@ -898,8 +895,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     {
                         control_plane
                             .sessions
-                            .remove_circuit(link.instance(), circuit_id)
-                            .await;
+                            .remove_circuit(link.instance(), circuit_id);
                         control_plane
                             .return_flows
                             .remove_circuit(link.instance(), circuit_id);
@@ -1037,7 +1033,6 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             &public_key,
                             crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                         )
-                        .await
                     {
                         tracing::debug!(peer_name = %link.peer, circuit_id = ?circuit_id, "ignored stale circuit RENEW acknowledgement");
                     }
@@ -1076,12 +1071,10 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     } else if control_plane
                         .opens
                         .invalidate_circuit(link.instance(), circuit_id)
-                        .await
                     {
                         control_plane
                             .sessions
-                            .remove_circuit(link.instance(), circuit_id)
-                            .await;
+                            .remove_circuit(link.instance(), circuit_id);
                         control_plane
                             .return_flows
                             .remove_circuit(link.instance(), circuit_id);
@@ -1129,13 +1122,12 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
             }
         }
         router.authorizations().remove_link(link.instance()).await;
-        control_plane.sessions.remove_link(link.instance()).await;
+        control_plane.sessions.remove_link(link.instance());
         control_plane.return_flows.remove_link(link.instance());
         control_plane.circuit_dns.remove_link(link.instance());
         control_plane
             .opens
-            .remove_link(link.instance(), link.lifecycle_token())
-            .await;
+            .remove_link(link.instance(), link.lifecycle_token());
         let broken = router.remove_link(link.instance());
         notify_broken(&links, identity.as_ref(), broken).await;
         // Inbound Links do not have the outbound connector's `wait_closed`

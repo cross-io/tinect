@@ -185,7 +185,7 @@ async fn up_loaded(
                     _ = lease_router.wait_for_lease_change() => continue,
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                         for (link_instance, circuit_id) in lease_router.expire_due_bindings(std::time::Instant::now()).await {
-                            lease_sessions.remove_circuit(link_instance, circuit_id).await;
+                            lease_sessions.remove_circuit(link_instance, circuit_id);
                             lease_return_flows.remove_circuit(link_instance, circuit_id);
                             lease_circuit_dns.remove_circuit(link_instance, circuit_id);
                             tracing::info!(?circuit_id, link_instance, "circuit lease expired and state was reclaimed");

@@ -113,33 +113,25 @@ fn renewal_failure_grace_uses_one_long_lease_and_then_expires() {
 #[tokio::test]
 async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
     let opens = crate::circuit::lease::CircuitOpenManager::default();
-    opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([21; 16]),
-            chacha20poly1305::Key::from([21; 32]),
-            7,
-            (vec![node("source"), node("exit")], 1200),
-        )
-        .await;
-    let first = opens
-        .active_for_destination("exit")
-        .await
-        .expect("first lease");
+    opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([21; 16]),
+        chacha20poly1305::Key::from([21; 32]),
+        7,
+        (vec![node("source"), node("exit")], 1200),
+    );
+    let first = opens.active_for_destination("exit").expect("first lease");
     let grace = RenewalFailureGrace::for_active(&first, Instant::now());
 
-    opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([22; 16]),
-            chacha20poly1305::Key::from([22; 32]),
-            7,
-            (vec![node("source"), node("exit")], 1200),
-        )
-        .await;
+    opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([22; 16]),
+        chacha20poly1305::Key::from([22; 32]),
+        7,
+        (vec![node("source"), node("exit")], 1200),
+    );
     let replacement = opens
         .active_for_destination("exit")
-        .await
         .expect("replacement lease");
     assert_ne!(first.lease_epoch, replacement.lease_epoch);
     assert!(!grace.belongs_to(&replacement));
@@ -173,22 +165,17 @@ async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let circuit_id = crate::circuit::CircuitId([25; 16]);
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            chacha20poly1305::Key::from([25; 32]),
-            25,
-            (vec![node("source"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        circuit_id,
+        chacha20poly1305::Key::from([25; 32]),
+        25,
+        (vec![node("source"), node("exit")], 1200),
+    );
     let active = runtime
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .expect("active circuit");
     let mut grace = Some(RenewalFailureGrace {
         circuit_id: crate::circuit::CircuitId([26; 16]),
@@ -212,7 +199,6 @@ async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     supervisor
@@ -238,17 +224,13 @@ async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
     );
     let runtime = Runtime::new(config.clone()).unwrap();
     let circuit_id = crate::circuit::CircuitId([27; 16]);
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            chacha20poly1305::Key::from([27; 32]),
-            999,
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        circuit_id,
+        chacha20poly1305::Key::from([27; 32]),
+        999,
+        (vec![node("a"), node("exit")], 1200),
+    );
     assert!(
         !renew_active_circuit_once(
             &directory(&config),
@@ -264,7 +246,6 @@ async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
 }
@@ -291,17 +272,13 @@ async fn expired_renewal_grace_performs_complete_local_revoke() {
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let circuit_id = crate::circuit::CircuitId([23; 16]);
     let circuit_key = chacha20poly1305::Key::from([23; 32]);
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            circuit_key,
-            23,
-            (vec![node("source"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        circuit_id,
+        circuit_key,
+        23,
+        (vec![node("source"), node("exit")], 1200),
+    );
     runtime
         .circuits
         .return_flows
@@ -310,15 +287,13 @@ async fn expired_renewal_grace_performs_complete_local_revoke() {
     runtime
         .circuits
         .sessions
-        .install_open(23, circuit_id, source.verifying_key(), circuit_key)
-        .await;
+        .install_open(23, circuit_id, source.verifying_key(), circuit_key);
     let mut sender = crate::crypto::SenderSession::from_key(circuit_id, circuit_key);
     let frame = sender.encrypt(b"payload").expect("session frame").to_vec();
     let active = runtime
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .expect("active circuit");
     let mut grace = Some(RenewalFailureGrace {
         circuit_id: active.circuit_id,
@@ -336,11 +311,10 @@ async fn expired_renewal_grace_performs_complete_local_revoke() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     assert_eq!(
-        runtime.circuits.sessions.open_data(23, &frame).await,
+        runtime.circuits.sessions.open_data(23, &frame),
         Err(crate::crypto::CryptoError::UnknownSession)
     );
     assert!(
@@ -460,7 +434,7 @@ async fn removed_destination_worker_exits_before_path_resolution() {
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     open_configured_circuit(&context, "removed").await.unwrap();
-    assert!(runtime.circuits.opens.active_circuits().await.is_empty());
+    assert!(runtime.circuits.opens.active_circuits().is_empty());
     supervisor
         .shutdown(std::time::Duration::from_secs(1))
         .await
@@ -487,17 +461,15 @@ async fn renewal_rejects_missing_active_state_peer_and_link() {
             ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
-    opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([9; 16]),
-            chacha20poly1305::Key::from([9; 32]),
-            99,
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([9; 16]),
+        chacha20poly1305::Key::from([9; 32]),
+        99,
+        (vec![node("a"), node("exit")], 1200),
+    );
     assert!(!renew_active_circuit_once(&directory(&config), "exit", &links, &opens, &key).await);
-    assert!(opens.active_for_destination("exit").await.is_none());
+    assert!(opens.active_for_destination("exit").is_none());
 }
 
 #[tokio::test]
@@ -584,17 +556,13 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
         .lock()
         .insert("destination".into(), source_link.clone());
     let circuit_id = crate::circuit::CircuitId([31; 16]);
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "destination".into(),
-            circuit_id,
-            chacha20poly1305::Key::from([32; 32]),
-            source_link.instance(),
-            (vec![node("source"), node("destination")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "destination".into(),
+        circuit_id,
+        chacha20poly1305::Key::from([32; 32]),
+        source_link.instance(),
+        (vec![node("source"), node("destination")], 1200),
+    );
 
     let renew_link = destination_link.clone();
     let renew_server_key = destination_key.clone();
@@ -630,16 +598,12 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
         else {
             panic!("expected CircuitRenewAck");
         };
-        assert!(
-            resolve_opens
-                .resolve(
-                    resolve_link.instance(),
-                    circuit_id,
-                    &resolve_public,
-                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
-                )
-                .await
-        );
+        assert!(resolve_opens.resolve(
+            resolve_link.instance(),
+            circuit_id,
+            &resolve_public,
+            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
+        ));
     });
 
     assert!(
@@ -659,7 +623,6 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
             .circuits
             .opens
             .active_for_destination("destination")
-            .await
             .is_some()
     );
     source_link.close("renewal test complete");
@@ -761,16 +724,12 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
         let ControlMessage::OpenAck { circuit_id, .. } = message else {
             panic!("expected OpenAck");
         };
-        assert!(
-            resolve_opens
-                .resolve(
-                    resolve_link.instance(),
-                    circuit_id,
-                    &resolve_public,
-                    crate::circuit::lease::OpenResult::Acknowledged,
-                )
-                .await
-        );
+        assert!(resolve_opens.resolve(
+            resolve_link.instance(),
+            circuit_id,
+            &resolve_public,
+            crate::circuit::lease::OpenResult::Acknowledged,
+        ));
     });
     let acknowledge_link = destination_link.clone();
     let acknowledge_key = destination_key.clone();
@@ -794,12 +753,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
         tokio::spawn(async move { open_configured_circuit(&context, "destination").await });
     let active = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
-            if let Some(active) = runtime
-                .circuits
-                .opens
-                .active_for_destination("destination")
-                .await
-            {
+            if let Some(active) = runtime.circuits.opens.active_for_destination("destination") {
                 break active;
             }
             tokio::task::yield_now().await;
@@ -818,8 +772,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     runtime
         .circuits
         .opens
-        .deactivate("destination", active.circuit_id)
-        .await;
+        .deactivate("destination", active.circuit_id);
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     worker.abort();
     let _ = worker.await;
@@ -830,8 +783,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     runtime
         .circuits
         .opens
-        .deactivate("destination", active.circuit_id)
-        .await;
+        .deactivate("destination", active.circuit_id);
     let reject_source_link = source_link.clone();
     let reject_opens = runtime.circuits.opens.clone();
     let reject_public = destination_public;
@@ -847,19 +799,15 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
         else {
             panic!("expected OpenReject");
         };
-        assert!(
-            reject_opens
-                .resolve(
-                    reject_source_link.instance(),
-                    *circuit_id,
-                    &reject_public,
-                    crate::circuit::lease::OpenResult::Rejected {
-                        retryable: *retryable,
-                        reason_code: *reason_code,
-                    },
-                )
-                .await
-        );
+        assert!(reject_opens.resolve(
+            reject_source_link.instance(),
+            *circuit_id,
+            &reject_public,
+            crate::circuit::lease::OpenResult::Rejected {
+                retryable: *retryable,
+                reason_code: *reason_code,
+            },
+        ));
         assert_eq!(signed_by.public_key, reject_public);
     });
     let reject_destination_link = destination_link.clone();
@@ -894,7 +842,6 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
             .circuits
             .opens
             .active_for_destination("destination")
-            .await
             .is_none()
     );
 
@@ -925,17 +872,13 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([10; 16]),
-            chacha20poly1305::Key::from([10; 32]),
-            10,
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([10; 16]),
+        chacha20poly1305::Key::from([10; 32]),
+        10,
+        (vec![node("a"), node("exit")], 1200),
+    );
     runtime.circuits.opens.bump_config_generation();
     open_configured_circuits(&context).await.unwrap();
     assert!(
@@ -943,7 +886,6 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     supervisor
@@ -958,24 +900,19 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
         Arc::new(identity::generate()),
         removed_supervisor.clone(),
     );
-    removed_runtime
-        .circuits
-        .opens
-        .activate(
-            "removed".into(),
-            crate::circuit::CircuitId([11; 16]),
-            chacha20poly1305::Key::from([11; 32]),
-            11,
-            (vec![node("a"), node("removed")], 1200),
-        )
-        .await;
+    removed_runtime.circuits.opens.activate(
+        "removed".into(),
+        crate::circuit::CircuitId([11; 16]),
+        chacha20poly1305::Key::from([11; 32]),
+        11,
+        (vec![node("a"), node("removed")], 1200),
+    );
     open_configured_circuits(&removed_context).await.unwrap();
     assert!(
         removed_runtime
             .circuits
             .opens
             .active_for_destination("removed")
-            .await
             .is_none()
     );
     removed_supervisor
@@ -1170,16 +1107,15 @@ async fn migration_failure_logging_requires_a_started_migration() {
     assert!(
         opens
             .migration_readiness("exit", &target, true, std::time::Duration::from_secs(60),)
-            .await
             .is_some()
     );
     // A readiness record without a start timestamp is not a failed
     // migration attempt yet.
     log_migration_failure(&directory(&config), "exit", &opens, "not started").await;
 
-    assert!(opens.begin_migration("exit").await.is_some());
+    assert!(opens.begin_migration("exit").is_some());
     log_migration_failure(&directory(&config), "exit", &opens, "open failed").await;
-    let (_, started, _) = opens.migration_snapshot("exit").await.expect("migration");
+    let (_, started, _) = opens.migration_snapshot("exit").expect("migration");
     assert!(started.is_some());
 }
 
@@ -1193,27 +1129,19 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
         .insert("client".into(), pair.server_link.clone());
     let circuit_id = crate::circuit::CircuitId([41; 16]);
     let circuit_key = chacha20poly1305::Key::from([41; 32]);
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            circuit_key,
-            pair.server_link.instance(),
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
-    runtime
-        .circuits
-        .sessions
-        .install_open(
-            pair.server_link.instance(),
-            circuit_id,
-            pair.client_key.verifying_key(),
-            circuit_key,
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        circuit_id,
+        circuit_key,
+        pair.server_link.instance(),
+        (vec![node("a"), node("exit")], 1200),
+    );
+    runtime.circuits.sessions.install_open(
+        pair.server_link.instance(),
+        circuit_id,
+        pair.client_key.verifying_key(),
+        circuit_key,
+    );
     runtime.circuits.return_flows.install_circuit(
         pair.server_link.instance(),
         circuit_id,
@@ -1223,7 +1151,6 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .expect("active circuit");
     let close_link = pair.client_link.clone();
     let close_receiver = tokio::spawn(async move { close_link.recv_control().await.unwrap() });
@@ -1249,7 +1176,6 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     let mut sender = crate::crypto::SenderSession::from_key(circuit_id, circuit_key);
@@ -1258,8 +1184,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
         runtime
             .circuits
             .sessions
-            .open_data(pair.server_link.instance(), &frame)
-            .await,
+            .open_data(pair.server_link.instance(), &frame),
         Err(crate::crypto::CryptoError::UnknownSession)
     );
     assert!(
@@ -1289,15 +1214,13 @@ async fn renewal_without_a_configured_peer_keeps_the_lease() {
     let config = crate::test_support::minimal_config();
     let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = crate::circuit::lease::CircuitOpenManager::default();
-    opens
-        .activate(
-            "ghost".into(),
-            crate::circuit::CircuitId([8; 16]),
-            chacha20poly1305::Key::from([8; 32]),
-            8,
-            (vec![node("a"), node("ghost")], 1200),
-        )
-        .await;
+    opens.activate(
+        "ghost".into(),
+        crate::circuit::CircuitId([8; 16]),
+        chacha20poly1305::Key::from([8; 32]),
+        8,
+        (vec![node("a"), node("ghost")], 1200),
+    );
     // A vanished peer entry fails the renewal but must not withdraw the
     // lease: only a missing first-hop Link authorizes deactivation.
     assert!(
@@ -1310,7 +1233,7 @@ async fn renewal_without_a_configured_peer_keeps_the_lease() {
         )
         .await
     );
-    assert!(opens.active_for_destination("ghost").await.is_some());
+    assert!(opens.active_for_destination("ghost").is_some());
 }
 
 #[tokio::test]
@@ -1326,15 +1249,13 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
     )])));
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     let circuit_id = crate::circuit::CircuitId([42; 16]);
-    opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            chacha20poly1305::Key::from([42; 32]),
-            pair.server_link.instance(),
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    opens.activate(
+        "exit".into(),
+        circuit_id,
+        chacha20poly1305::Key::from([42; 32]),
+        pair.server_link.instance(),
+        (vec![node("a"), node("exit")], 1200),
+    );
     pair.server_link.close("renewal send failure test");
     assert!(
         !renew_active_circuit_once(
@@ -1348,7 +1269,7 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
     );
     // A transient control-stream failure retracts the waiter but retains
     // the active lease.
-    assert!(opens.active_for_destination("exit").await.is_some());
+    assert!(opens.active_for_destination("exit").is_some());
     pair.client_link.close("test complete");
     pair.client_endpoint.close(0u32.into(), b"test complete");
 }
@@ -1385,15 +1306,13 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         directory: directory(&config),
     };
     let circuit_id = crate::circuit::CircuitId([47; 16]);
-    opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            chacha20poly1305::Key::from([47; 32]),
-            pair.server_link.instance(),
-            (active_path, 1200),
-        )
-        .await;
+    opens.activate(
+        "exit".into(),
+        circuit_id,
+        chacha20poly1305::Key::from([47; 32]),
+        pair.server_link.instance(),
+        (active_path, 1200),
+    );
     let resolver_link = pair.client_link.clone();
     let resolver_opens = opens.clone();
     let resolver_instance = pair.server_link.instance();
@@ -1404,19 +1323,15 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         else {
             panic!("expected CircuitRenew");
         };
-        assert!(
-            resolver_opens
-                .resolve(
-                    resolver_instance,
-                    circuit_id,
-                    &resolver_public,
-                    crate::circuit::lease::OpenResult::Rejected {
-                        retryable: false,
-                        reason_code: crate::control::OpenRejectReason::Generic.into(),
-                    },
-                )
-                .await
-        );
+        assert!(resolver_opens.resolve(
+            resolver_instance,
+            circuit_id,
+            &resolver_public,
+            crate::circuit::lease::OpenResult::Rejected {
+                retryable: false,
+                reason_code: crate::control::OpenRejectReason::Generic.into(),
+            },
+        ));
     });
     assert!(
         !renew_active_circuit_once(
@@ -1429,14 +1344,13 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         .await
     );
     responder.await.unwrap();
-    assert!(opens.active_for_destination("exit").await.is_some());
+    assert!(opens.active_for_destination("exit").is_some());
 
     // Let the failure grace expire while the control response is in
     // flight. This covers the post-renewal expiry check, which is
     // distinct from the fast-path check made before sending Renew.
     let active = opens
         .active_for_destination("exit")
-        .await
         .expect("active lease remains within grace");
     let mut grace = Some(RenewalFailureGrace {
         circuit_id: active.circuit_id,
@@ -1453,19 +1367,15 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
             panic!("expected delayed CircuitRenew");
         };
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        assert!(
-            resolver_opens
-                .resolve(
-                    resolver_instance,
-                    circuit_id,
-                    &resolver_public,
-                    crate::circuit::lease::OpenResult::Rejected {
-                        retryable: false,
-                        reason_code: crate::control::OpenRejectReason::Generic.into(),
-                    },
-                )
-                .await
-        );
+        assert!(resolver_opens.resolve(
+            resolver_instance,
+            circuit_id,
+            &resolver_public,
+            crate::circuit::lease::OpenResult::Rejected {
+                retryable: false,
+                reason_code: crate::control::OpenRejectReason::Generic.into(),
+            },
+        ));
     });
     assert_eq!(
         renew_active_circuit_with_grace(&context, "exit", &mut grace).await,
@@ -1473,7 +1383,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
     );
     assert!(grace.is_none());
     responder.await.unwrap();
-    assert!(opens.active_for_destination("exit").await.is_none());
+    assert!(opens.active_for_destination("exit").is_none());
     supervisor
         .shutdown(std::time::Duration::from_secs(1))
         .await
@@ -1501,22 +1411,17 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([43; 16]),
-            chacha20poly1305::Key::from([43; 32]),
-            999,
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([43; 16]),
+        chacha20poly1305::Key::from([43; 32]),
+        999,
+        (vec![node("a"), node("exit")], 1200),
+    );
     let active = runtime
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .expect("active circuit");
     // A grace record belonging to a retired circuit must be dropped, not
     // charged against the current lease.
@@ -1535,7 +1440,6 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     supervisor
@@ -1557,17 +1461,13 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([45; 16]),
-            chacha20poly1305::Key::from([45; 32]),
-            pair.server_link.instance(),
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([45; 16]),
+        chacha20poly1305::Key::from([45; 32]),
+        pair.server_link.instance(),
+        (vec![node("a"), node("exit")], 1200),
+    );
 
     let renew_link = pair.client_link.clone();
     let renew_key = pair.client_key.clone();
@@ -1600,16 +1500,12 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
         else {
             panic!("expected CircuitRenewAck");
         };
-        assert!(
-            resolve_opens
-                .resolve(
-                    resolve_link.instance(),
-                    circuit_id,
-                    &client_public,
-                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
-                )
-                .await
-        );
+        assert!(resolve_opens.resolve(
+            resolve_link.instance(),
+            circuit_id,
+            &client_public,
+            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
+        ));
     });
 
     let supervisor = DaemonSupervisor::default();
@@ -1655,17 +1551,13 @@ async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([12; 16]),
-            chacha20poly1305::Key::from([12; 32]),
-            999,
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([12; 16]),
+        chacha20poly1305::Key::from([12; 32]),
+        999,
+        (vec![node("a"), node("exit")], 1200),
+    );
     open_configured_circuits(&context).await.unwrap();
     // The unprovable active path is hard-revoked, and the resulting
     // hard-revoked desired resolution blocks any new OPEN worker.
@@ -1674,11 +1566,10 @@ async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     assert!(
-        runtime.circuits.opens.desired_is_hard_revoked("exit").await,
+        runtime.circuits.opens.desired_is_hard_revoked("exit"),
         "revoked destination must publish a hard-revoked desired state"
     );
     assert_eq!(supervisor.task_count(), 0);
@@ -1704,17 +1595,13 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([13; 16]),
-            chacha20poly1305::Key::from([13; 32]),
-            pair.server_link.instance(),
-            (vec![local, exit], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([13; 16]),
+        chacha20poly1305::Key::from([13; 32]),
+        pair.server_link.instance(),
+        (vec![local, exit], 1200),
+    );
     let stale_target = identity("exit", 77);
     assert!(
         runtime
@@ -1726,7 +1613,6 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
                 true,
                 std::time::Duration::from_secs(60)
             )
-            .await
             .is_some()
     );
     // Hold the worker claim so the reconciler cannot spawn a competing
@@ -1747,17 +1633,9 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_some()
     );
-    assert!(
-        runtime
-            .circuits
-            .opens
-            .migration_snapshot("exit")
-            .await
-            .is_none()
-    );
+    assert!(runtime.circuits.opens.migration_snapshot("exit").is_none());
     assert_eq!(supervisor.task_count(), 0);
     drop(_claim);
     supervisor
@@ -1794,17 +1672,13 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
         links.insert("active".into(), active_pair.server_link.clone());
         links.insert("candidate".into(), candidate_pair.server_link.clone());
     }
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([14; 16]),
-            chacha20poly1305::Key::from([14; 32]),
-            active_pair.server_link.instance(),
-            (vec![local, exit], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([14; 16]),
+        chacha20poly1305::Key::from([14; 32]),
+        active_pair.server_link.instance(),
+        (vec![local, exit], 1200),
+    );
     let _claim = runtime
         .circuits
         .opens
@@ -1821,7 +1695,6 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_some()
     );
     drop(_claim);
@@ -1901,22 +1774,17 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         )
         .unwrap();
     let local_identity = directory(&runtime.config).local();
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([15; 16]),
-            chacha20poly1305::Key::from([15; 32]),
-            active_pair.server_link.instance(),
-            (vec![local_identity, exit_identity], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([15; 16]),
+        chacha20poly1305::Key::from([15; 32]),
+        active_pair.server_link.instance(),
+        (vec![local_identity, exit_identity], 1200),
+    );
     let active = runtime
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .unwrap();
     let resolution = resolve_destination(
         runtime.config.as_ref(),
@@ -1941,7 +1809,6 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
                 true,
                 std::time::Duration::ZERO,
             )
-            .await
             .is_some()
     );
 
@@ -1968,16 +1835,12 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         else {
             panic!("expected migration OPEN acknowledgement");
         };
-        assert!(
-            resolve_opens
-                .resolve(
-                    resolve_link.instance(),
-                    circuit_id,
-                    &resolve_public,
-                    crate::circuit::lease::OpenResult::Acknowledged,
-                )
-                .await
-        );
+        assert!(resolve_opens.resolve(
+            resolve_link.instance(),
+            circuit_id,
+            &resolve_public,
+            crate::circuit::lease::OpenResult::Acknowledged,
+        ));
     });
 
     let supervisor = DaemonSupervisor::default();
@@ -1989,7 +1852,6 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
                 .circuits
                 .opens
                 .active_for_destination("exit")
-                .await
                 .expect("migration keeps an active lease");
             if current.link_instance == candidate_pair.server_link.instance() {
                 break;
@@ -2100,7 +1962,7 @@ async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
     // falls back into the bounded retry loop without a lease.
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
-    assert!(opens.active_for_destination("exit").await.is_none());
+    assert!(opens.active_for_destination("exit").is_none());
     assert!(!worker.is_finished());
     worker.abort();
     let _ = worker.await;
@@ -2146,7 +2008,7 @@ async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
     ));
     pair.server_link.close("OPEN waiter cancellation");
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while opens.active_for_destination("exit").await.is_some() {
+        while opens.active_for_destination("exit").is_some() {
             tokio::task::yield_now().await;
         }
     })
@@ -2196,7 +2058,7 @@ async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
     // attempt, quarantine this candidate, and enter bounded retry.
     tokio::time::advance(std::time::Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
-    assert!(opens.active_for_destination("exit").await.is_none());
+    assert!(opens.active_for_destination("exit").is_none());
     assert!(!worker.is_finished());
     worker.abort();
     let _ = worker.await;
@@ -2263,28 +2125,24 @@ fn spawn_server_resolve_driver(
         loop {
             match server_link.recv_control().await {
                 Ok(ControlMessage::OpenAck { circuit_id, .. }) => {
-                    let _ = opens
-                        .resolve(
-                            server_instance,
-                            circuit_id,
-                            &destination_public,
-                            crate::circuit::lease::OpenResult::Acknowledged,
-                        )
-                        .await;
+                    let _ = opens.resolve(
+                        server_instance,
+                        circuit_id,
+                        &destination_public,
+                        crate::circuit::lease::OpenResult::Acknowledged,
+                    );
                 }
                 Ok(ControlMessage::CircuitRenewAck {
                     circuit_id,
                     counter,
                     ..
                 }) => {
-                    let _ = opens
-                        .resolve(
-                            server_instance,
-                            circuit_id,
-                            &destination_public,
-                            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
-                        )
-                        .await;
+                    let _ = opens.resolve(
+                        server_instance,
+                        circuit_id,
+                        &destination_public,
+                        crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
+                    );
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -2320,7 +2178,7 @@ async fn wait_for_active_paused(
 ) -> crate::circuit::lease::ActiveCircuit {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if let Some(active) = opens.active_for_destination(destination).await {
+        if let Some(active) = opens.active_for_destination(destination) {
             return active;
         }
         assert!(
@@ -2340,7 +2198,7 @@ async fn wait_for_circuit_matching(
 ) -> crate::circuit::lease::ActiveCircuit {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if let Some(active) = opens.active_for_destination(destination).await
+        if let Some(active) = opens.active_for_destination(destination)
             && predicate(&active)
         {
             return active;
@@ -2362,7 +2220,7 @@ async fn wait_for_swap_paused(
 ) -> crate::circuit::lease::ActiveCircuit {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        if let Some(active) = opens.active_for_destination(destination).await
+        if let Some(active) = opens.active_for_destination(destination)
             && active.circuit_id != retired
         {
             return active;
@@ -2461,28 +2319,22 @@ async fn advertise_relay(harness: &MigrationHarness, sequence: u64) {
         .unwrap();
 }
 
-async fn activate_direct_circuit(
+fn activate_direct_circuit(
     harness: &MigrationHarness,
     marker: u8,
 ) -> crate::circuit::lease::ActiveCircuit {
-    harness
-        .runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([marker; 16]),
-            chacha20poly1305::Key::from([marker; 32]),
-            harness.active_pair.server_link.instance(),
-            (vec![harness.local_identity, harness.exit_identity], 1200),
-        )
-        .await;
+    harness.runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([marker; 16]),
+        chacha20poly1305::Key::from([marker; 32]),
+        harness.active_pair.server_link.instance(),
+        (vec![harness.local_identity, harness.exit_identity], 1200),
+    );
     harness
         .runtime
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .expect("direct circuit")
 }
 
@@ -2493,7 +2345,7 @@ async fn begin_relay_migration(
     harness: &MigrationHarness,
     marker: u8,
 ) -> crate::circuit::lease::ActiveCircuit {
-    let active = activate_direct_circuit(harness, marker).await;
+    let active = activate_direct_circuit(harness, marker);
     let resolution = resolve_destination(
         harness.runtime.config.as_ref(),
         &directory(harness.runtime.config.as_ref()),
@@ -2521,7 +2373,6 @@ async fn begin_relay_migration(
                 true,
                 std::time::Duration::ZERO,
             )
-            .await
             .is_some()
     );
     assert!(
@@ -2530,7 +2381,6 @@ async fn begin_relay_migration(
             .circuits
             .opens
             .begin_migration("exit")
-            .await
             .is_some()
     );
     active
@@ -2554,22 +2404,17 @@ async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
         .lock()
         .insert("client".into(), pair.server_link.clone());
     let circuit_id = crate::circuit::CircuitId([51; 16]);
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            chacha20poly1305::Key::from([51; 32]),
-            pair.server_link.instance(),
-            (vec![node("a"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        circuit_id,
+        chacha20poly1305::Key::from([51; 32]),
+        pair.server_link.instance(),
+        (vec![node("a"), node("exit")], 1200),
+    );
     let active = runtime
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .expect("active circuit");
     // The best-effort CLOSE cannot be delivered on a closed Link; the
     // failure must be logged without delaying the local revocation.
@@ -2594,7 +2439,6 @@ async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     // Shutdown joins the background CLOSE task and exercises its error
@@ -2622,15 +2466,13 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
         pair.server_link.clone(),
     )])));
     let opens = crate::circuit::lease::CircuitOpenManager::default();
-    opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([52; 16]),
-            chacha20poly1305::Key::from([52; 32]),
-            pair.server_link.instance(),
-            (active_path, 1200),
-        )
-        .await;
+    opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([52; 16]),
+        chacha20poly1305::Key::from([52; 32]),
+        pair.server_link.instance(),
+        (active_path, 1200),
+    );
     let resolver_link = pair.client_link.clone();
     let resolver_opens = opens.clone();
     let resolver_instance = pair.server_link.instance();
@@ -2655,11 +2497,12 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
                     reason_code: crate::control::OpenRejectReason::LocalControlAdmission.into(),
                 }
             };
-            assert!(
-                resolver_opens
-                    .resolve(resolver_instance, circuit_id, &resolver_public, result)
-                    .await
-            );
+            assert!(resolver_opens.resolve(
+                resolver_instance,
+                circuit_id,
+                &resolver_public,
+                result
+            ));
         }
     });
 
@@ -2687,7 +2530,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
         )
         .await
     );
-    assert!(opens.active_for_destination("exit").await.is_some());
+    assert!(opens.active_for_destination("exit").is_some());
     responder.await.unwrap();
     close_pair(&pair);
 }
@@ -2710,17 +2553,13 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         .insert("client".into(), pair.server_link.clone());
     let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let server_instance = pair.server_link.instance();
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([53; 16]),
-            chacha20poly1305::Key::from([53; 32]),
-            server_instance,
-            (active_path.clone(), 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([53; 16]),
+        chacha20poly1305::Key::from([53; 32]),
+        server_instance,
+        (active_path.clone(), 1200),
+    );
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
 
@@ -2740,26 +2579,20 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         else {
             panic!("expected CircuitRenew");
         };
-        responder_opens.deactivate("exit", circuit_id).await;
-        responder_opens
-            .activate(
-                "exit".into(),
-                crate::circuit::CircuitId([54; 16]),
-                chacha20poly1305::Key::from([54; 32]),
-                server_instance,
-                (responder_path, 1200),
-            )
-            .await;
-        assert!(
-            responder_opens
-                .resolve(
-                    server_instance,
-                    circuit_id,
-                    &responder_public,
-                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
-                )
-                .await
+        responder_opens.deactivate("exit", circuit_id);
+        responder_opens.activate(
+            "exit".into(),
+            crate::circuit::CircuitId([54; 16]),
+            chacha20poly1305::Key::from([54; 32]),
+            server_instance,
+            (responder_path, 1200),
         );
+        assert!(responder_opens.resolve(
+            server_instance,
+            circuit_id,
+            &responder_public,
+            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
+        ));
     });
     let mut grace = None;
     assert_eq!(
@@ -2783,17 +2616,13 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         else {
             panic!("expected CircuitRenew");
         };
-        responder_opens.deactivate("exit", circuit_id).await;
-        assert!(
-            responder_opens
-                .resolve(
-                    server_instance,
-                    circuit_id,
-                    &responder_public,
-                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
-                )
-                .await
-        );
+        responder_opens.deactivate("exit", circuit_id);
+        assert!(responder_opens.resolve(
+            server_instance,
+            circuit_id,
+            &responder_public,
+            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
+        ));
     });
     assert_eq!(
         renew_active_circuit_with_grace(&context, "exit", &mut grace).await,
@@ -2804,7 +2633,6 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     responder.await.unwrap();
@@ -2833,24 +2661,19 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         .insert("client".into(), pair.server_link.clone());
     let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let server_instance = pair.server_link.instance();
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([55; 16]),
-            chacha20poly1305::Key::from([55; 32]),
-            server_instance,
-            (active_path.clone(), 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([55; 16]),
+        chacha20poly1305::Key::from([55; 32]),
+        server_instance,
+        (active_path.clone(), 1200),
+    );
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let active = runtime
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .expect("active circuit");
     let mut grace = Some(RenewalFailureGrace::for_active(&active, Instant::now()));
 
@@ -2864,29 +2687,23 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         else {
             panic!("expected CircuitRenew");
         };
-        responder_opens.deactivate("exit", circuit_id).await;
-        responder_opens
-            .activate(
-                "exit".into(),
-                crate::circuit::CircuitId([56; 16]),
-                chacha20poly1305::Key::from([56; 32]),
-                server_instance,
-                (active_path, 1200),
-            )
-            .await;
-        assert!(
-            responder_opens
-                .resolve(
-                    server_instance,
-                    circuit_id,
-                    &exit_public,
-                    crate::circuit::lease::OpenResult::Rejected {
-                        retryable: false,
-                        reason_code: crate::control::OpenRejectReason::Generic.into(),
-                    },
-                )
-                .await
+        responder_opens.deactivate("exit", circuit_id);
+        responder_opens.activate(
+            "exit".into(),
+            crate::circuit::CircuitId([56; 16]),
+            chacha20poly1305::Key::from([56; 32]),
+            server_instance,
+            (active_path, 1200),
         );
+        assert!(responder_opens.resolve(
+            server_instance,
+            circuit_id,
+            &exit_public,
+            crate::circuit::lease::OpenResult::Rejected {
+                retryable: false,
+                reason_code: crate::control::OpenRejectReason::Generic.into(),
+            },
+        ));
     });
     assert_eq!(
         renew_active_circuit_with_grace(&context, "exit", &mut grace).await,
@@ -2899,7 +2716,6 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .expect("replacement lease")
             .circuit_id,
         crate::circuit::CircuitId([56; 16])
@@ -2946,15 +2762,15 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
     }
-    assert!(opens.is_active("exit", initial.circuit_id).await);
+    assert!(opens.is_active("exit", initial.circuit_id));
 
     // A sequence-exhaustion rebuild request retires the worker snapshot
     // and re-opens a fresh lease on the same path.
-    opens.request_rebuild("exit").await;
+    opens.request_rebuild("exit");
     let rebuilt = wait_for_swap_paused(&opens, "exit", initial.circuit_id).await;
 
     // Withdrawing the lease wakes the worker, which re-opens it.
-    opens.deactivate("exit", rebuilt.circuit_id).await;
+    opens.deactivate("exit", rebuilt.circuit_id);
     let reopened = wait_for_swap_paused(&opens, "exit", rebuilt.circuit_id).await;
 
     // A newer authorization generation retires the worker's stale context
@@ -3009,28 +2825,24 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
                     if !bumped_driver.swap(true, Ordering::AcqRel) {
                         stale_opens.bump_config_generation();
                     }
-                    let _ = stale_opens
-                        .resolve(
-                            stale_instance,
-                            circuit_id,
-                            &stale_public,
-                            crate::circuit::lease::OpenResult::Acknowledged,
-                        )
-                        .await;
+                    let _ = stale_opens.resolve(
+                        stale_instance,
+                        circuit_id,
+                        &stale_public,
+                        crate::circuit::lease::OpenResult::Acknowledged,
+                    );
                 }
                 Ok(ControlMessage::CircuitRenewAck {
                     circuit_id,
                     counter,
                     ..
                 }) => {
-                    let _ = stale_opens
-                        .resolve(
-                            stale_instance,
-                            circuit_id,
-                            &stale_public,
-                            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
-                        )
-                        .await;
+                    let _ = stale_opens.resolve(
+                        stale_instance,
+                        circuit_id,
+                        &stale_public,
+                        crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
+                    );
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -3043,7 +2855,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
 
     let active = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            if let Some(active) = opens.active_for_destination("exit").await {
+            if let Some(active) = opens.active_for_destination("exit") {
                 break active;
             }
             tokio::task::yield_now().await;
@@ -3085,12 +2897,11 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
     let blocking = opens
         .begin_attempt(
             "exit",
-            opens.next_circuit_id().await,
+            opens.next_circuit_id(),
             identity("exit", pair.server_link.instance()),
             opens.config_generation(),
             pair.server_link.instance(),
         )
-        .await
         .expect("blocking attempt");
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -3105,7 +2916,7 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
         .await
         .is_err()
     );
-    opens.cancel_attempt(&blocking).await;
+    opens.cancel_attempt(&blocking);
 
     let message = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -3134,16 +2945,12 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
     let ControlMessage::OpenAck { circuit_id, .. } = ack else {
         panic!("expected OpenAck");
     };
-    assert!(
-        opens
-            .resolve(
-                pair.server_link.instance(),
-                circuit_id,
-                &exit_public,
-                crate::circuit::lease::OpenResult::Acknowledged,
-            )
-            .await
-    );
+    assert!(opens.resolve(
+        pair.server_link.instance(),
+        circuit_id,
+        &exit_public,
+        crate::circuit::lease::OpenResult::Acknowledged,
+    ));
     wait_for_circuit_matching(&opens, "exit", |_| true).await;
 
     worker.abort();
@@ -3177,7 +2984,7 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
     // Initially only the direct path has a proof.
     let direct = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Some(active) = opens.active_for_destination("exit").await {
+            if let Some(active) = opens.active_for_destination("exit") {
                 break active;
             }
             tokio::task::yield_now().await;
@@ -3196,7 +3003,7 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
     advertise_relay(&harness, 1).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if opens.migration_snapshot("exit").await.is_some() {
+            if opens.migration_snapshot("exit").is_some() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3210,7 +3017,7 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Some(active) = opens.active_for_destination("exit").await
+            if let Some(active) = opens.active_for_destination("exit")
                 && active.link_instance == harness.candidate_pair.server_link.instance()
             {
                 break;
@@ -3222,7 +3029,6 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
     .expect("migration committed on the relay path");
     let migrated = opens
         .active_for_destination("exit")
-        .await
         .expect("migrated circuit");
     assert_eq!(
         migrated.path,
@@ -3234,7 +3040,7 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if opens.migration_snapshot("exit").await.is_none() {
+            if opens.migration_snapshot("exit").is_none() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3312,28 +3118,24 @@ async fn migration_open_ack_timeout_marks_overdue_and_retains_old_lease() {
         observed_overdue,
         "migration marked overdue after OPEN timeout"
     );
-    assert!(opens.is_active("exit", direct.circuit_id).await);
+    assert!(opens.is_active("exit", direct.circuit_id));
 
     // Replacing the lease while a failure grace is pending must not carry
     // the old lease's failure budget over.
-    opens.deactivate("exit", direct.circuit_id).await;
-    opens
-        .activate(
-            "exit".into(),
-            crate::circuit::CircuitId([59; 16]),
-            chacha20poly1305::Key::from([59; 32]),
-            harness.active_pair.server_link.instance(),
-            (vec![harness.local_identity, harness.exit_identity], 1200),
-        )
-        .await;
+    opens.deactivate("exit", direct.circuit_id);
+    opens.activate(
+        "exit".into(),
+        crate::circuit::CircuitId([59; 16]),
+        chacha20poly1305::Key::from([59; 32]),
+        harness.active_pair.server_link.instance(),
+        (vec![harness.local_identity, harness.exit_identity], 1200),
+    );
     for _ in 0..10 {
         tokio::time::advance(std::time::Duration::from_secs(6)).await;
         tokio::task::yield_now().await;
     }
     assert!(
-        opens
-            .is_active("exit", crate::circuit::CircuitId([59; 16]))
-            .await,
+        opens.is_active("exit", crate::circuit::CircuitId([59; 16])),
         "replacement lease survives the retired lease's failure budget"
     );
     assert!(!worker.is_finished());
@@ -3391,7 +3193,7 @@ async fn migration_open_send_failure_marks_pending_and_retains_old_lease() {
     })
     .await
     .expect("migration marked pending with the send failure");
-    assert!(opens.is_active("exit", direct.circuit_id).await);
+    assert!(opens.is_active("exit", direct.circuit_id));
     assert!(!worker.is_finished());
 
     worker.abort();
@@ -3479,17 +3281,15 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
                             unix_now(),
                         )
                         .unwrap();
-                    let _ = resolve_opens
-                        .resolve(
-                            resolve_instance,
-                            circuit_id,
-                            &resolve_public,
-                            crate::circuit::lease::OpenResult::Rejected {
-                                retryable,
-                                reason_code,
-                            },
-                        )
-                        .await;
+                    let _ = resolve_opens.resolve(
+                        resolve_instance,
+                        circuit_id,
+                        &resolve_public,
+                        crate::circuit::lease::OpenResult::Rejected {
+                            retryable,
+                            reason_code,
+                        },
+                    );
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -3535,7 +3335,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
         )
     );
     drop(state);
-    assert!(opens.is_active("exit", direct.circuit_id).await);
+    assert!(opens.is_active("exit", direct.circuit_id));
     assert!(!worker.is_finished());
 
     worker.abort();
@@ -3577,7 +3377,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
     opens.request_reconcile();
     let mut revoked = false;
     for _ in 0..60 {
-        if opens.active_for_destination("exit").await.is_none() {
+        if opens.active_for_destination("exit").is_none() {
             revoked = true;
             break;
         }
@@ -3585,7 +3385,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
         tokio::task::yield_now().await;
     }
     assert!(revoked, "lease withdrawn once its first hop is gone");
-    assert!(!opens.is_active("exit", committed.circuit_id).await);
+    assert!(!opens.is_active("exit", committed.circuit_id));
     assert!(!worker.is_finished());
 
     worker.abort();
@@ -3659,29 +3459,23 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
                 }
                 Ok(ControlMessage::CircuitRenew { circuit_id, .. }) => {
                     replaced = true;
-                    client_opens.deactivate("exit", circuit_id).await;
-                    client_opens
-                        .activate(
-                            "exit".into(),
-                            crate::circuit::CircuitId([64; 16]),
-                            chacha20poly1305::Key::from([64; 32]),
-                            server_instance,
-                            (replacement_path.clone(), 1200),
-                        )
-                        .await;
-                    assert!(
-                        client_opens
-                            .resolve(
-                                server_instance,
-                                circuit_id,
-                                &exit_public,
-                                crate::circuit::lease::OpenResult::Rejected {
-                                    retryable: false,
-                                    reason_code: crate::control::OpenRejectReason::Generic.into(),
-                                },
-                            )
-                            .await
+                    client_opens.deactivate("exit", circuit_id);
+                    client_opens.activate(
+                        "exit".into(),
+                        crate::circuit::CircuitId([64; 16]),
+                        chacha20poly1305::Key::from([64; 32]),
+                        server_instance,
+                        (replacement_path.clone(), 1200),
                     );
+                    assert!(client_opens.resolve(
+                        server_instance,
+                        circuit_id,
+                        &exit_public,
+                        crate::circuit::lease::OpenResult::Rejected {
+                            retryable: false,
+                            reason_code: crate::control::OpenRejectReason::Generic.into(),
+                        },
+                    ));
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -3699,7 +3493,7 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
     // the real control IO.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let reopened = loop {
-        if let Some(active) = opens.active_for_destination("exit").await
+        if let Some(active) = opens.active_for_destination("exit")
             && active.circuit_id != committed.circuit_id
             && active.circuit_id != crate::circuit::CircuitId([64; 16])
         {
@@ -3751,7 +3545,7 @@ async fn unbounded_readiness_stability_keeps_migration_pending() {
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
     let direct = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Some(active) = opens.active_for_destination("exit").await {
+            if let Some(active) = opens.active_for_destination("exit") {
                 break active;
             }
             tokio::task::yield_now().await;
@@ -3765,7 +3559,7 @@ async fn unbounded_readiness_stability_keeps_migration_pending() {
     // pending: the migration is tracked but never started.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if opens.migration_snapshot("exit").await.is_some() {
+            if opens.migration_snapshot("exit").is_some() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3774,12 +3568,12 @@ async fn unbounded_readiness_stability_keeps_migration_pending() {
     .await
     .expect("migration readiness recorded");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let (_, started, _) = opens.migration_snapshot("exit").await.expect("migration");
+    let (_, started, _) = opens.migration_snapshot("exit").expect("migration");
     assert!(
         started.is_none(),
         "migration never starts without a deadline"
     );
-    assert!(opens.is_active("exit", direct.circuit_id).await);
+    assert!(opens.is_active("exit", direct.circuit_id));
     assert!(!worker.is_finished());
 
     worker.abort();
@@ -3908,17 +3702,13 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
     let runtime = Runtime::new(config.clone()).unwrap();
     let circuit_id = crate::circuit::CircuitId([61; 16]);
     let circuit_key = chacha20poly1305::Key::from([61; 32]);
-    runtime
-        .circuits
-        .opens
-        .activate(
-            "exit".into(),
-            circuit_id,
-            circuit_key,
-            61,
-            (vec![node("source"), node("exit")], 1200),
-        )
-        .await;
+    runtime.circuits.opens.activate(
+        "exit".into(),
+        circuit_id,
+        circuit_key,
+        61,
+        (vec![node("source"), node("exit")], 1200),
+    );
     runtime
         .circuits
         .return_flows
@@ -3927,18 +3717,10 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
     runtime
         .circuits
         .sessions
-        .install_open(61, circuit_id, source.verifying_key(), circuit_key)
-        .await;
+        .install_open(61, circuit_id, source.verifying_key(), circuit_key);
     let mut sender = crate::crypto::SenderSession::from_key(circuit_id, circuit_key);
     let frame = sender.encrypt(b"payload").expect("session frame").to_vec();
-    assert!(
-        runtime
-            .circuits
-            .sessions
-            .open_data(61, &frame)
-            .await
-            .is_ok()
-    );
+    assert!(runtime.circuits.sessions.open_data(61, &frame).is_ok());
     assert!(
         runtime
             .circuits
@@ -3950,7 +3732,6 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
         .circuits
         .opens
         .active_for_destination("exit")
-        .await
         .unwrap();
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let supervisor = DaemonSupervisor::default();
@@ -3972,7 +3753,6 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
             .circuits
             .opens
             .active_for_destination("exit")
-            .await
             .is_none()
     );
     assert!(
@@ -3983,7 +3763,7 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
             .is_none()
     );
     assert_eq!(
-        runtime.circuits.sessions.open_data(61, &frame).await,
+        runtime.circuits.sessions.open_data(61, &frame),
         Err(crate::crypto::CryptoError::UnknownSession)
     );
     supervisor
@@ -4042,12 +3822,10 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
         first_hop_link_instance: 62,
     };
     assert!(matches!(
-        opens
-            .migration_readiness("exit", &identity, true, std::time::Duration::ZERO)
-            .await,
+        opens.migration_readiness("exit", &identity, true, std::time::Duration::ZERO),
         Some(crate::circuit::lease::MigrationReadiness::Ready)
     ));
-    opens.begin_migration("exit").await;
+    opens.begin_migration("exit");
     log_migration_failure(&directory(&config), "exit", &opens, "test failure").await;
 }
 

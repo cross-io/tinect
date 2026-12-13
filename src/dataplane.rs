@@ -76,68 +76,62 @@ mod rfc8_tests {
     async fn withdrawing_active_snapshot_wakes_worker_and_prevents_stale_route_use() {
         let opens = CircuitOpenManager::default();
         let id = CircuitId([6; 16]);
-        opens
-            .activate(
-                "exit".into(),
-                id,
-                chacha20poly1305::Key::from([1; 32]),
-                9,
-                (vec![node("source"), node("relay"), node("exit")], 1200),
-            )
-            .await;
-        assert!(opens.is_active("exit", id).await);
+        opens.activate(
+            "exit".into(),
+            id,
+            chacha20poly1305::Key::from([1; 32]),
+            9,
+            (vec![node("source"), node("relay"), node("exit")], 1200),
+        );
+        assert!(opens.is_active("exit", id));
         let generation = opens.active_generation();
         let opens_for_wait = opens.clone();
         let changed =
             tokio::spawn(async move { opens_for_wait.wait_active_change(generation).await });
         tokio::task::yield_now().await;
-        opens.deactivate("exit", id).await;
+        opens.deactivate("exit", id);
         tokio::time::timeout(std::time::Duration::from_millis(10), changed)
             .await
             .expect("withdrawal wakes an idle renewal worker")
             .expect("renewal wait task completes");
-        assert!(!opens.is_active("exit", id).await);
-        assert!(opens.active_for("exit", 9).await.is_none());
+        assert!(!opens.is_active("exit", id));
+        assert!(opens.active_for("exit", 9).is_none());
     }
 
     #[tokio::test]
     async fn circuit_broken_invalidates_only_the_matching_active_lease() {
         let opens = CircuitOpenManager::default();
         let id = CircuitId([7; 16]);
-        opens
-            .activate(
-                "exit".into(),
-                id,
-                chacha20poly1305::Key::from([2; 32]),
-                17,
-                (vec![node("source"), node("relay"), node("exit")], 1200),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            id,
+            chacha20poly1305::Key::from([2; 32]),
+            17,
+            (vec![node("source"), node("relay"), node("exit")], 1200),
+        );
 
         // The feedback no longer carries the local-only nonce.  The exact
         // first-hop Link instance plus CircuitId is the source-side token.
-        assert!(opens.invalidate_circuit(17, id).await);
-        assert!(!opens.is_active("exit", id).await);
+        assert!(opens.invalidate_circuit(17, id));
+        assert!(!opens.is_active("exit", id));
     }
 
     #[tokio::test]
     async fn circuit_invalidation_feedback_matches_link_and_circuit_id() {
         let opens = CircuitOpenManager::default();
         let id = CircuitId([18; 16]);
-        opens
-            .activate(
-                "exit".into(),
-                id,
-                chacha20poly1305::Key::from([3; 32]),
-                23,
-                (vec![node("source"), node("relay"), node("exit")], 1200),
-            )
-            .await;
-        assert!(!opens.invalidate_circuit(24, id).await);
-        assert!(opens.is_active("exit", id).await);
-        assert!(opens.invalidate_circuit(23, id).await);
-        assert!(!opens.is_active("exit", id).await);
-        assert!(!opens.invalidate_circuit(23, id).await);
+        opens.activate(
+            "exit".into(),
+            id,
+            chacha20poly1305::Key::from([3; 32]),
+            23,
+            (vec![node("source"), node("relay"), node("exit")], 1200),
+        );
+        assert!(!opens.invalidate_circuit(24, id));
+        assert!(opens.is_active("exit", id));
+        assert!(opens.invalidate_circuit(23, id));
+        assert!(!opens.is_active("exit", id));
+        assert!(!opens.invalidate_circuit(23, id));
     }
 
     #[test]
@@ -180,30 +174,23 @@ mod rfc8_tests {
     #[tokio::test]
     async fn active_circuit_retains_path_inner_mtu_bound() {
         let opens = CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                CircuitId([9; 16]),
-                chacha20poly1305::Key::from([4; 32]),
-                12,
-                (vec![node("source"), node("relay"), node("exit")], 1196),
-            )
-            .await;
-        assert_eq!(opens.active_path_inner_mtu("exit", 12).await, Some(1196));
-        assert_eq!(opens.active_path_inner_mtu("exit", 13).await, None);
-        opens
-            .activate(
-                "direct-exit".into(),
-                CircuitId([10; 16]),
-                chacha20poly1305::Key::from([5; 32]),
-                12,
-                (vec![node("source"), node("exit")], 1460),
-            )
-            .await;
-        assert_eq!(
-            opens.active_path_inner_mtu("direct-exit", 12).await,
-            Some(1460)
+        opens.activate(
+            "exit".into(),
+            CircuitId([9; 16]),
+            chacha20poly1305::Key::from([4; 32]),
+            12,
+            (vec![node("source"), node("relay"), node("exit")], 1196),
         );
+        assert_eq!(opens.active_path_inner_mtu("exit", 12), Some(1196));
+        assert_eq!(opens.active_path_inner_mtu("exit", 13), None);
+        opens.activate(
+            "direct-exit".into(),
+            CircuitId([10; 16]),
+            chacha20poly1305::Key::from([5; 32]),
+            12,
+            (vec![node("source"), node("exit")], 1460),
+        );
+        assert_eq!(opens.active_path_inner_mtu("direct-exit", 12), Some(1460));
     }
 
     #[tokio::test]
@@ -214,59 +201,46 @@ mod rfc8_tests {
             ordered_path: vec![node("source"), node("relay"), node("exit")],
             first_hop_link_instance: 7,
         };
-        opens
-            .set_desired_guard("exit", Some(identity.clone()), 0, false)
-            .await;
+        opens.set_desired_guard("exit", Some(identity.clone()), 0, false);
         let circuit_id = CircuitId([19; 16]);
         let attempt = opens
             .begin_attempt("exit", circuit_id, identity, 0, 7)
-            .await
             .expect("one OPEN attempt is admitted");
-        let waiter = opens
-            .register(
-                7,
-                circuit_id,
-                verifying_key("destination-key"),
-                vec![verifying_key("destination-key")],
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            opens
-                .resolve(
-                    7,
-                    circuit_id,
-                    &verifying_key("destination-key"),
-                    OpenResult::Acknowledged,
-                )
-                .await
+        let waiter = opens.register(
+            7,
+            circuit_id,
+            verifying_key("destination-key"),
+            vec![verifying_key("destination-key")],
+            None,
+            crate::link::LinkToken::default(),
         );
+        assert!(opens.resolve(
+            7,
+            circuit_id,
+            &verifying_key("destination-key"),
+            OpenResult::Acknowledged,
+        ));
         assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
-        opens
-            .set_desired_guard(
-                "exit",
-                Some(crate::reconcile::CircuitIdentity {
-                    destination: "exit".into(),
-                    ordered_path: vec![node("source"), node("exit")],
-                    first_hop_link_instance: 7,
-                }),
-                0,
-                false,
-            )
-            .await;
+        opens.set_desired_guard(
+            "exit",
+            Some(crate::reconcile::CircuitIdentity {
+                destination: "exit".into(),
+                ordered_path: vec![node("source"), node("exit")],
+                first_hop_link_instance: 7,
+            }),
+            0,
+            false,
+        );
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &attempt,
-                    chacha20poly1305::Key::from([8; 32]),
-                    attempt.identity.ordered_path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &attempt,
+                chacha20poly1305::Key::from([8; 32]),
+                attempt.identity.ordered_path.clone(),
+                1200,
+            ),
             Err(CommitError::StaleAttempt)
         ));
-        assert!(!opens.is_active("exit", circuit_id).await);
+        assert!(!opens.is_active("exit", circuit_id));
         assert!(
             opens
                 .begin_attempt(
@@ -280,11 +254,10 @@ mod rfc8_tests {
                     0,
                     7,
                 )
-                .await
                 .is_some()
         );
-        assert!(!opens.is_authorized(7, circuit_id).await);
-        opens.deactivate("exit", circuit_id).await;
+        assert!(!opens.is_authorized(7, circuit_id));
+        opens.deactivate("exit", circuit_id);
     }
 
     #[tokio::test]
@@ -314,18 +287,16 @@ mod rfc8_tests {
             },
             proof_valid_until: 100,
         };
-        opens
-            .set_desired_resolution(
-                "exit",
-                crate::reconcile::DesiredResolution {
-                    generation: 8,
-                    config_generation: 0,
-                    path: Some(current.clone()),
-                    availability: crate::reconcile::Availability::Ready,
-                    resolved_at: std::time::SystemTime::now(),
-                },
-            )
-            .await;
+        opens.set_desired_resolution(
+            "exit",
+            crate::reconcile::DesiredResolution {
+                generation: 8,
+                config_generation: 0,
+                path: Some(current.clone()),
+                availability: crate::reconcile::Availability::Ready,
+                resolved_at: std::time::SystemTime::now(),
+            },
+        );
         let stale = crate::reconcile::DesiredResolution {
             generation: 7,
             config_generation: 0,
@@ -336,31 +307,24 @@ mod rfc8_tests {
             availability: crate::reconcile::Availability::Ready,
             resolved_at: std::time::SystemTime::now(),
         };
-        opens.set_desired_resolution("exit", stale).await;
+        opens.set_desired_resolution("exit", stale);
         let attempt = opens
             .begin_attempt("exit", CircuitId([23; 16]), current.identity(), 0, 31)
-            .await
             .expect("current desired resolution remains usable");
-        let waiter = opens
-            .register(
-                31,
-                attempt.circuit_id,
-                verifying_key("destination-key"),
-                vec![],
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            opens
-                .resolve(
-                    31,
-                    attempt.circuit_id,
-                    &verifying_key("destination-key"),
-                    OpenResult::Acknowledged,
-                )
-                .await
+        let waiter = opens.register(
+            31,
+            attempt.circuit_id,
+            verifying_key("destination-key"),
+            vec![],
+            None,
+            crate::link::LinkToken::default(),
         );
+        assert!(opens.resolve(
+            31,
+            attempt.circuit_id,
+            &verifying_key("destination-key"),
+            OpenResult::Acknowledged,
+        ));
         assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
         let active = opens
             .commit_if_current(
@@ -369,7 +333,6 @@ mod rfc8_tests {
                 current.ordered_path.clone(),
                 1300,
             )
-            .await
             .unwrap();
         assert_eq!(active.path, current.ordered_path);
     }
@@ -377,64 +340,53 @@ mod rfc8_tests {
     #[tokio::test]
     async fn active_budget_can_shrink_without_closing_lease() {
         let opens = CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                CircuitId([20; 16]),
-                chacha20poly1305::Key::from([9; 32]),
-                7,
-                (vec![node("source"), node("exit")], 1400),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            CircuitId([20; 16]),
+            chacha20poly1305::Key::from([9; 32]),
+            7,
+            (vec![node("source"), node("exit")], 1400),
+        );
         let (epoch, gate, budget) = opens
             .active_send_context("exit", 7)
-            .await
             .expect("active snapshot");
         assert!(gate.load(Ordering::Acquire));
         assert_eq!(epoch, 1);
         assert_eq!(budget.load(Ordering::Acquire), 1400);
-        assert!(
-            opens
-                .update_active_budget_with_vector(
-                    "exit",
-                    7,
-                    1500,
-                    1100,
-                    CapacityVector {
-                        edges: vec![CapacityEdge {
-                            from: node("source"),
-                            to: node("exit"),
-                            capacity: 1100,
-                            generation: 1,
-                        }],
-                    },
-                )
-                .await
-        );
-        assert!(opens.is_active("exit", CircuitId([20; 16])).await);
+        assert!(opens.update_active_budget_with_vector(
+            "exit",
+            7,
+            1500,
+            1100,
+            CapacityVector {
+                edges: vec![CapacityEdge {
+                    from: node("source"),
+                    to: node("exit"),
+                    capacity: 1100,
+                    generation: 1,
+                }],
+            },
+        ));
+        assert!(opens.is_active("exit", CircuitId([20; 16])));
         assert_eq!(budget.load(Ordering::Acquire), 1100);
-        assert!(opens.update_active_budget("exit", 7, 1500, 1500).await);
+        assert!(opens.update_active_budget("exit", 7, 1500, 1500));
         assert_eq!(budget.load(Ordering::Acquire), 1100);
-        assert!(
-            opens
-                .update_active_budget_with_vector(
-                    "exit",
-                    7,
-                    1500,
-                    1500,
-                    CapacityVector {
-                        edges: vec![CapacityEdge {
-                            from: node("source"),
-                            to: node("exit"),
-                            capacity: 1500,
-                            generation: 2,
-                        }],
-                    },
-                )
-                .await
-        );
+        assert!(opens.update_active_budget_with_vector(
+            "exit",
+            7,
+            1500,
+            1500,
+            CapacityVector {
+                edges: vec![CapacityEdge {
+                    from: node("source"),
+                    to: node("exit"),
+                    capacity: 1500,
+                    generation: 2,
+                }],
+            },
+        ));
         assert_eq!(budget.load(Ordering::Acquire), 1400);
-        opens.deactivate("exit", CircuitId([20; 16])).await;
+        opens.deactivate("exit", CircuitId([20; 16]));
         assert!(!gate.load(Ordering::Acquire));
     }
 
@@ -446,23 +398,18 @@ mod rfc8_tests {
             ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 21,
         };
-        opens
-            .set_desired_guard("exit", Some(identity.clone()), 0, false)
-            .await;
+        opens.set_desired_guard("exit", Some(identity.clone()), 0, false);
         let attempt = opens
             .begin_attempt("exit", CircuitId([21; 16]), identity, 0, 21)
-            .await
             .unwrap();
         opens.bump_config_generation();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &attempt,
-                    chacha20poly1305::Key::from([1; 32]),
-                    attempt.identity.ordered_path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &attempt,
+                chacha20poly1305::Key::from([1; 32]),
+                attempt.identity.ordered_path.clone(),
+                1200,
+            ),
             Err(CommitError::StaleAttempt)
         ));
     }
@@ -470,17 +417,15 @@ mod rfc8_tests {
     #[tokio::test]
     async fn stale_capacity_event_cannot_raise_or_rewrite_active_budget() {
         let opens = CircuitOpenManager::default();
-        opens
-            .activate(
-                "exit".into(),
-                CircuitId([22; 16]),
-                chacha20poly1305::Key::from([2; 32]),
-                22,
-                (vec![node("source"), node("exit")], 1400),
-            )
-            .await;
+        opens.activate(
+            "exit".into(),
+            CircuitId([22; 16]),
+            chacha20poly1305::Key::from([2; 32]),
+            22,
+            (vec![node("source"), node("exit")], 1400),
+        );
         let before_capacity_event = opens.active_generation();
-        let first = opens.update_active_link_capacity(22, 1100, 4).await;
+        let first = opens.update_active_link_capacity(22, 1100, 4);
         assert_eq!(first, 1);
         tokio::time::timeout(
             std::time::Duration::from_millis(10),
@@ -488,11 +433,11 @@ mod rfc8_tests {
         )
         .await
         .expect("a changed local capacity must wake route refresh");
-        assert_eq!(opens.active_path_inner_mtu("exit", 22).await, Some(1100));
+        assert_eq!(opens.active_path_inner_mtu("exit", 22), Some(1100));
         let after_capacity_event = opens.active_generation();
-        assert_eq!(opens.update_active_link_capacity(22, 1500, 3).await, 0);
+        assert_eq!(opens.update_active_link_capacity(22, 1500, 3), 0);
         assert_eq!(opens.active_generation(), after_capacity_event);
-        assert_eq!(opens.active_path_inner_mtu("exit", 22).await, Some(1100));
+        assert_eq!(opens.active_path_inner_mtu("exit", 22), Some(1100));
     }
 
     #[tokio::test]
@@ -535,96 +480,76 @@ mod rfc8_tests {
             first_hop_link_instance: 7,
         };
         assert!(matches!(
-            opens
-                .migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2))
-                .await,
+            opens.migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2)),
             Some(MigrationReadiness::PendingUntil(_))
         ));
         tokio::time::sleep(std::time::Duration::from_millis(3)).await;
         assert_eq!(
-            opens
-                .migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2))
-                .await,
+            opens.migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2)),
             Some(MigrationReadiness::Ready)
         );
-        opens.begin_migration("exit").await;
-        assert!(
-            opens
-                .migration_overdue("exit", std::time::Duration::ZERO)
-                .await
-        );
+        opens.begin_migration("exit");
+        assert!(opens.migration_overdue("exit", std::time::Duration::ZERO));
         let replacement_identity = crate::reconcile::CircuitIdentity {
             first_hop_link_instance: 8,
             ..identity.clone()
         };
-        opens.reset_migration_readiness("exit").await;
+        opens.reset_migration_readiness("exit");
         assert!(matches!(
-            opens
-                .migration_readiness(
-                    "exit",
-                    &replacement_identity,
-                    true,
-                    std::time::Duration::from_millis(2),
-                )
-                .await,
+            opens.migration_readiness(
+                "exit",
+                &replacement_identity,
+                true,
+                std::time::Duration::from_millis(2),
+            ),
             Some(MigrationReadiness::PendingUntil(_))
         ));
-        opens.reset_migration_readiness("exit").await;
+        opens.reset_migration_readiness("exit");
         assert!(matches!(
-            opens
-                .migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2))
-                .await,
+            opens.migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2)),
             Some(MigrationReadiness::PendingUntil(_))
         ));
         assert_eq!(
-            opens
-                .migration_readiness(
-                    "exit",
-                    &identity,
-                    false,
-                    std::time::Duration::from_millis(2),
-                )
-                .await,
+            opens.migration_readiness(
+                "exit",
+                &identity,
+                false,
+                std::time::Duration::from_millis(2),
+            ),
             None
         );
         assert_eq!(
-            opens
-                .migration_readiness("exit", &identity, true, std::time::Duration::MAX)
-                .await,
+            opens.migration_readiness("exit", &identity, true, std::time::Duration::MAX),
             Some(MigrationReadiness::Pending)
         );
         let claim = opens.claim_worker("exit").expect("first claim");
         assert!(opens.claim_worker("exit").is_none());
         drop(claim);
         assert!(opens.claim_worker("exit").is_some());
-        opens.reset_migration_readiness("exit").await;
-        assert!(opens.migration_snapshot("exit").await.is_none());
+        opens.reset_migration_readiness("exit");
+        assert!(opens.migration_snapshot("exit").is_none());
     }
 
     #[tokio::test]
     async fn link_removal_wakes_worker_even_if_notification_precedes_wait() {
         let opens = CircuitOpenManager::default();
         let id = CircuitId([7; 16]);
-        opens
-            .activate(
-                "relay".into(),
-                id,
-                chacha20poly1305::Key::from([2; 32]),
-                10,
-                (vec![node("source"), node("relay")], 1200),
-            )
-            .await;
+        opens.activate(
+            "relay".into(),
+            id,
+            chacha20poly1305::Key::from([2; 32]),
+            10,
+            (vec![node("source"), node("relay")], 1200),
+        );
         let generation = opens.active_generation();
-        opens
-            .remove_link(10, crate::link::LinkToken::default())
-            .await;
+        opens.remove_link(10, crate::link::LinkToken::default());
         tokio::time::timeout(
             std::time::Duration::from_millis(10),
             opens.wait_active_change(generation),
         )
         .await
         .expect("link removal must not leave an idle worker asleep");
-        assert!(!opens.is_active("relay", id).await);
+        assert!(!opens.is_active("relay", id));
     }
 
     #[tokio::test]
@@ -644,9 +569,9 @@ mod rfc8_tests {
     async fn sequence_rebuild_request_is_deduplicated_and_wakes_worker() {
         let opens = CircuitOpenManager::default();
         let generation = opens.active_generation();
-        opens.request_rebuild("exit").await;
-        assert!(opens.take_rebuild_request("exit").await);
-        assert!(!opens.take_rebuild_request("exit").await);
+        opens.request_rebuild("exit");
+        assert!(opens.take_rebuild_request("exit"));
+        assert!(!opens.take_rebuild_request("exit"));
         tokio::time::timeout(
             std::time::Duration::from_millis(10),
             opens.wait_active_change(generation),
@@ -658,16 +583,16 @@ mod rfc8_tests {
     #[tokio::test]
     async fn ensure_requests_are_deduplicated_without_a_growing_queue() {
         let opens = CircuitOpenManager::default();
-        opens.request_ensure("exit").await;
-        opens.request_ensure("exit").await;
-        opens.request_ensure("relay").await;
+        opens.request_ensure("exit");
+        opens.request_ensure("exit");
+        opens.request_ensure("relay");
         let mut requests = opens.wait_for_ensure_requests().await;
         requests.sort();
         assert_eq!(requests, vec!["exit", "relay"]);
 
         let pending = opens.clone();
         let waiter = tokio::spawn(async move { pending.wait_for_ensure_requests().await });
-        opens.request_ensure("exit").await;
+        opens.request_ensure("exit");
         assert_eq!(waiter.await.unwrap(), vec!["exit"]);
     }
 
@@ -676,19 +601,17 @@ mod rfc8_tests {
         let source = crate::identity::generate();
         let sessions = SessionManager::default();
         let id = CircuitId([8; 16]);
-        sessions
-            .install_open(
-                11,
-                id,
-                source.verifying_key(),
-                chacha20poly1305::Key::from([3; 32]),
-            )
-            .await;
-        sessions.remove_circuit(11, id).await;
+        sessions.install_open(
+            11,
+            id,
+            source.verifying_key(),
+            chacha20poly1305::Key::from([3; 32]),
+        );
+        sessions.remove_circuit(11, id);
         let mut frame = vec![0_u8; crypto::FRAME_OVERHEAD];
         frame[..16].copy_from_slice(&id.0);
         assert!(matches!(
-            sessions.open_data(11, &frame).await,
+            sessions.open_data(11, &frame),
             Err(crypto::CryptoError::UnknownSession)
         ));
     }
@@ -701,62 +624,44 @@ mod rfc8_tests {
             ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 41,
         };
-        opens
-            .set_desired_guard("exit", Some(identity.clone()), 0, true)
-            .await;
-        assert!(opens.desired_is_hard_revoked("exit").await);
-        opens
-            .set_desired_guard("ready", Some(identity.clone()), 0, false)
-            .await;
-        assert!(!opens.desired_is_hard_revoked("ready").await);
+        opens.set_desired_guard("exit", Some(identity.clone()), 0, true);
+        assert!(opens.desired_is_hard_revoked("exit"));
+        opens.set_desired_guard("ready", Some(identity.clone()), 0, false);
+        assert!(!opens.desired_is_hard_revoked("ready"));
 
         let circuit_id = CircuitId([41; 16]);
-        let waiter = opens
-            .register(
-                41,
-                circuit_id,
-                verifying_key("expected"),
-                vec![verifying_key("reject")],
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            !opens
-                .resolve(
-                    41,
-                    circuit_id,
-                    &verifying_key("wrong"),
-                    OpenResult::Acknowledged,
-                )
-                .await
+        let waiter = opens.register(
+            41,
+            circuit_id,
+            verifying_key("expected"),
+            vec![verifying_key("reject")],
+            None,
+            crate::link::LinkToken::default(),
         );
-        assert!(
-            !opens
-                .resolve(
-                    41,
-                    circuit_id,
-                    &verifying_key("wrong"),
-                    OpenResult::Rejected {
-                        retryable: false,
-                        reason_code: crate::control::OpenRejectReason::Generic.into(),
-                    },
-                )
-                .await
-        );
-        assert!(
-            opens
-                .resolve(
-                    41,
-                    circuit_id,
-                    &verifying_key("reject"),
-                    OpenResult::Rejected {
-                        retryable: true,
-                        reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
-                    },
-                )
-                .await
-        );
+        assert!(!opens.resolve(
+            41,
+            circuit_id,
+            &verifying_key("wrong"),
+            OpenResult::Acknowledged,
+        ));
+        assert!(!opens.resolve(
+            41,
+            circuit_id,
+            &verifying_key("wrong"),
+            OpenResult::Rejected {
+                retryable: false,
+                reason_code: crate::control::OpenRejectReason::Generic.into(),
+            },
+        ));
+        assert!(opens.resolve(
+            41,
+            circuit_id,
+            &verifying_key("reject"),
+            OpenResult::Rejected {
+                retryable: true,
+                reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
+            },
+        ));
         assert_eq!(
             waiter.await.unwrap(),
             OpenResult::Rejected {
@@ -764,60 +669,49 @@ mod rfc8_tests {
                 reason_code: crate::control::OpenRejectReason::MissingNextHop.into()
             }
         );
-        assert!(!opens.is_authorized(41, circuit_id).await);
+        assert!(!opens.is_authorized(41, circuit_id));
 
         let attempt = opens
             .begin_attempt("ready", circuit_id, identity.clone(), 0, 41)
-            .await
             .unwrap();
         assert!(
             opens
                 .begin_attempt("ready", CircuitId([42; 16]), identity.clone(), 0, 41,)
-                .await
                 .is_none()
         );
-        opens.cancel_attempt(&attempt).await;
+        opens.cancel_attempt(&attempt);
         assert!(
             opens
                 .begin_attempt("ready", circuit_id, identity, 0, 41)
-                .await
                 .is_some()
         );
 
-        opens
-            .activate(
-                "ready".into(),
-                circuit_id,
-                chacha20poly1305::Key::from([41; 32]),
-                41,
-                (vec![node("source"), node("exit")], 1300),
-            )
-            .await;
-        let active = opens.active_for_destination("ready").await.unwrap();
-        assert_eq!(active.circuit_id, circuit_id);
-        assert_eq!(opens.active_circuits().await.len(), 1);
-        assert!(opens.is_active("ready", circuit_id).await);
-        assert!(opens.active_for("ready", 41).await.is_some());
-        assert!(opens.active_for("ready", 99).await.is_none());
-        assert!(opens.active_send_context("ready", 99).await.is_none());
-        assert!(!opens.update_active_budget("ready", 99, 1400, 1400).await);
-        assert!(
-            !opens
-                .update_active_budget_for_lease(
-                    ("ready", circuit_id, &[node("source"), node("other")], 41),
-                    1400,
-                    1400,
-                    CapacityVector::default(),
-                )
-                .await
+        opens.activate(
+            "ready".into(),
+            circuit_id,
+            chacha20poly1305::Key::from([41; 32]),
+            41,
+            (vec![node("source"), node("exit")], 1300),
         );
+        let active = opens.active_for_destination("ready").unwrap();
+        assert_eq!(active.circuit_id, circuit_id);
+        assert_eq!(opens.active_circuits().len(), 1);
+        assert!(opens.is_active("ready", circuit_id));
+        assert!(opens.active_for("ready", 41).is_some());
+        assert!(opens.active_for("ready", 99).is_none());
+        assert!(opens.active_send_context("ready", 99).is_none());
+        assert!(!opens.update_active_budget("ready", 99, 1400, 1400));
+        assert!(!opens.update_active_budget_for_lease(
+            ("ready", circuit_id, &[node("source"), node("other")], 41),
+            1400,
+            1400,
+            CapacityVector::default(),
+        ));
 
-        opens
-            .remove_link(41, crate::link::LinkToken::default())
-            .await;
-        assert!(!opens.is_active("ready", circuit_id).await);
-        assert!(!opens.is_authorized(41, circuit_id).await);
-        assert!(opens.active_for_destination("ready").await.is_none());
+        opens.remove_link(41, crate::link::LinkToken::default());
+        assert!(!opens.is_active("ready", circuit_id));
+        assert!(!opens.is_authorized(41, circuit_id));
+        assert!(opens.active_for_destination("ready").is_none());
     }
 
     #[tokio::test]
@@ -828,22 +722,17 @@ mod rfc8_tests {
             ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 51,
         };
-        opens
-            .set_desired_guard("exit", Some(identity.clone()), 0, true)
-            .await;
+        opens.set_desired_guard("exit", Some(identity.clone()), 0, true);
         let attempt = opens
             .begin_attempt("exit", CircuitId([51; 16]), identity, 0, 51)
-            .await
             .unwrap();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &attempt,
-                    chacha20poly1305::Key::from([51; 32]),
-                    attempt.identity.ordered_path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &attempt,
+                chacha20poly1305::Key::from([51; 32]),
+                attempt.identity.ordered_path.clone(),
+                1200,
+            ),
             Err(CommitError::HardRevoked)
         ));
 
@@ -852,22 +741,17 @@ mod rfc8_tests {
             ordered_path: vec![node("source"), node("other")],
             first_hop_link_instance: 52,
         };
-        opens
-            .set_desired_guard("other", Some(identity.clone()), 0, false)
-            .await;
+        opens.set_desired_guard("other", Some(identity.clone()), 0, false);
         let attempt = opens
             .begin_attempt("other", CircuitId([52; 16]), identity, 0, 52)
-            .await
             .unwrap();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &attempt,
-                    chacha20poly1305::Key::from([52; 32]),
-                    attempt.identity.ordered_path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &attempt,
+                chacha20poly1305::Key::from([52; 32]),
+                attempt.identity.ordered_path.clone(),
+                1200,
+            ),
             Err(CommitError::Unauthorized)
         ));
     }
@@ -949,9 +833,9 @@ impl TunRouter {
     /// to the daemon lifetime. This is safe to call more than once. Tests only:
     /// the daemon stops these workers through its supervisor token.
     #[cfg(test)]
-    pub async fn shutdown(&self) {
+    pub fn shutdown(&self) {
         self.cancellation.cancel();
-        self.sessions.clear().await;
+        self.sessions.clear();
     }
 }
 
@@ -1245,7 +1129,7 @@ async fn run_secure_sender_worker(
             Err(error) => {
                 metrics.reject("session:sequence_exhausted");
                 tracing::warn!(%exit, error = %error, "circuit data sequence exhausted");
-                circuit_opens.request_rebuild(&exit).await;
+                circuit_opens.request_rebuild(&exit);
                 None
             }
         };
@@ -1347,7 +1231,7 @@ async fn resolve_overlay_dns(
         for destination in
             snapshot.ensure_candidates(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Some(&hint))
         {
-            opens.request_ensure(destination).await;
+            opens.request_ensure(destination);
         }
     }
     let mut errors = Vec::new();
@@ -1699,7 +1583,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
             if selection.is_none() {
                 tx_metrics.reject("route:no_healthy_candidate");
                 for candidate in snapshot.ensure_candidates(destination, route_hint.as_ref()) {
-                    tx_circuit_opens.request_ensure(candidate).await;
+                    tx_circuit_opens.request_ensure(candidate);
                 }
             }
             let direct_selected = matches!(selection, Some(RouteSelection::Direct));
@@ -2147,10 +2031,7 @@ async fn receive_secure_link<F: FakeIpMode>(
             }
             continue;
         }
-        let opened = context
-            .sessions
-            .open_data(link.instance(), frame.as_ref())
-            .await;
+        let opened = context.sessions.open_data(link.instance(), frame.as_ref());
         let (circuit_id, direction, source, mut packet) = match opened {
             Ok(opened) => opened,
             Err(error @ crypto::CryptoError::UnknownSession) => {
@@ -2231,7 +2112,6 @@ async fn receive_secure_link<F: FakeIpMode>(
             if !context
                 .circuit_opens
                 .is_authorized(link.instance(), circuit_id)
-                .await
             {
                 context.metrics.reject("return_path:unauthorized_circuit");
                 continue;
@@ -3141,9 +3021,9 @@ mod tests {
     #[tokio::test]
     async fn circuit_ids_share_a_random_prefix_and_monotonic_counter() {
         let opens = CircuitOpenManager::default();
-        let first = opens.next_circuit_id().await;
-        let second = opens.next_circuit_id().await;
-        let third = opens.clone().next_circuit_id().await;
+        let first = opens.next_circuit_id();
+        let second = opens.next_circuit_id();
+        let third = opens.clone().next_circuit_id();
 
         assert_eq!(&first.0[..8], &second.0[..8]);
         assert_eq!(&second.0[..8], &third.0[..8]);
@@ -3214,11 +3094,8 @@ mod tests {
         let frame = sender.encrypt(b"inner-packet").unwrap().to_vec();
         let sessions = SessionManager::default();
         let source = crate::identity::generate();
-        sessions
-            .install_open(1, circuit_id, source.verifying_key(), key)
-            .await;
-        let (opened_id, direction, opened_source, packet) =
-            sessions.open_data(1, &frame).await.unwrap();
+        sessions.install_open(1, circuit_id, source.verifying_key(), key);
+        let (opened_id, direction, opened_source, packet) = sessions.open_data(1, &frame).unwrap();
         assert_eq!(opened_id, circuit_id);
         assert_eq!(direction, crypto::DataDirection::Forward);
         assert_eq!(opened_source, source.verifying_key());
@@ -3311,10 +3188,8 @@ mod tests {
         let mut sender = crate::crypto::SenderSession::from_key(circuit_id, key);
         let mut relayed = sender.encrypt(b"ip-packet").unwrap().to_vec();
         let sessions = SessionManager::default();
-        sessions
-            .install_open(2, circuit_id, source.verifying_key(), key)
-            .await;
-        let (_, _, opened_source, plaintext) = sessions.open_data(2, &relayed).await.unwrap();
+        sessions.install_open(2, circuit_id, source.verifying_key(), key);
+        let (_, _, opened_source, plaintext) = sessions.open_data(2, &relayed).unwrap();
         assert_eq!(opened_source, source.verifying_key());
         assert_eq!(plaintext, b"ip-packet");
         let last = relayed.len() - 1;
@@ -3323,14 +3198,14 @@ mod tests {
         // check fires before the AEAD can report the tamper. Either way the
         // frame is dropped; tamper on a fresh sequence still authenticates.
         assert_eq!(
-            sessions.open_data(2, &relayed).await,
+            sessions.open_data(2, &relayed),
             Err(crypto::CryptoError::Replay)
         );
         let mut fresh = sender.encrypt(b"ip-packet-2").unwrap().to_vec();
         let fresh_last = fresh.len() - 1;
         fresh[fresh_last] ^= 1;
         assert_eq!(
-            sessions.open_data(2, &fresh).await,
+            sessions.open_data(2, &fresh),
             Err(crypto::CryptoError::Authentication)
         );
     }
@@ -3422,11 +3297,8 @@ mod tests {
         let mut sender = crypto::SenderSession::from_key(circuit_id, key);
         let data = sender.encrypt(b"packet").unwrap().to_vec();
         let sessions = SessionManager::default();
-        sessions
-            .install_open(9, circuit_id, source.verifying_key(), key)
-            .await;
-        let (opened_id, direction, opened_source, packet) =
-            sessions.open_data(9, &data).await.unwrap();
+        sessions.install_open(9, circuit_id, source.verifying_key(), key);
+        let (opened_id, direction, opened_source, packet) = sessions.open_data(9, &data).unwrap();
         assert_eq!(opened_id, circuit_id);
         assert_eq!(direction, crypto::DataDirection::Forward);
         assert_eq!(opened_source, source.verifying_key());
@@ -3440,22 +3312,18 @@ mod tests {
         let first = CircuitId([3; 16]);
         let second = CircuitId([4; 16]);
         let key = chacha20poly1305::Key::from([12; 32]);
-        sessions
-            .install_open(3, first, source.verifying_key(), key)
-            .await;
-        sessions
-            .install_open(3, second, source.verifying_key(), key)
-            .await;
-        sessions.remove_circuit(3, first).await;
+        sessions.install_open(3, first, source.verifying_key(), key);
+        sessions.install_open(3, second, source.verifying_key(), key);
+        sessions.remove_circuit(3, first);
         let mut sender = crypto::SenderSession::from_key(first, key);
         let stale = sender.encrypt(b"stale").unwrap().to_vec();
         assert_eq!(
-            sessions.open_data(3, &stale).await,
+            sessions.open_data(3, &stale),
             Err(crypto::CryptoError::UnknownSession)
         );
         let mut current_sender = crypto::SenderSession::from_key(second, key);
         let current = current_sender.encrypt(b"current").unwrap().to_vec();
-        assert_eq!(sessions.open_data(3, &current).await.unwrap().3, b"current");
+        assert_eq!(sessions.open_data(3, &current).unwrap().3, b"current");
     }
 
     #[tokio::test]
@@ -3464,16 +3332,14 @@ mod tests {
         let source = crate::identity::generate();
         let circuit_id = CircuitId([9; 16]);
         let key = chacha20poly1305::Key::from([13; 32]);
-        sessions
-            .install_open(5, circuit_id, source.verifying_key(), key)
-            .await;
+        sessions.install_open(5, circuit_id, source.verifying_key(), key);
         let mut sender = crypto::SenderSession::from_key(circuit_id, key);
         let first = sender.encrypt(b"first").unwrap().to_vec();
-        assert_eq!(sessions.open_data(5, &first).await.unwrap().3, b"first");
-        sessions.remove_link(5).await;
+        assert_eq!(sessions.open_data(5, &first).unwrap().3, b"first");
+        sessions.remove_link(5);
         let second = sender.encrypt(b"second").unwrap().to_vec();
         assert_eq!(
-            sessions.open_data(5, &second).await,
+            sessions.open_data(5, &second),
             Err(crypto::CryptoError::UnknownSession)
         );
     }
@@ -3484,17 +3350,13 @@ mod tests {
         let circuit_id = CircuitId([42; 16]);
         let key = chacha20poly1305::Key::from([14; 32]);
         let sessions = SessionManager::default();
-        sessions
-            .install_open(1, circuit_id, source.verifying_key(), key)
-            .await;
-        sessions
-            .install_open(1, circuit_id, source.verifying_key(), key)
-            .await;
+        sessions.install_open(1, circuit_id, source.verifying_key(), key);
+        sessions.install_open(1, circuit_id, source.verifying_key(), key);
         let mut sender = crypto::SenderSession::from_key(circuit_id, key);
         let first = sender.encrypt(b"first").unwrap().to_vec();
         let second = sender.encrypt(b"second").unwrap().to_vec();
-        assert_eq!(sessions.open_data(1, &first).await.unwrap().3, b"first");
-        assert_eq!(sessions.open_data(1, &second).await.unwrap().3, b"second");
+        assert_eq!(sessions.open_data(1, &first).unwrap().3, b"first");
+        assert_eq!(sessions.open_data(1, &second).unwrap().3, b"second");
     }
 
     #[tokio::test]
@@ -3502,47 +3364,35 @@ mod tests {
         let opens = CircuitOpenManager::default();
         let stale_id = CircuitId([11; 16]);
         let current_id = CircuitId([12; 16]);
-        let stale = opens
-            .register(
-                7,
-                stale_id,
-                verifying_key("exit-key"),
-                Vec::new(),
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        opens.clear(7, stale_id).await;
-        let current = opens
-            .register(
-                7,
-                current_id,
-                verifying_key("exit-key"),
-                Vec::new(),
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            !opens
-                .resolve(
-                    7,
-                    stale_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let stale = opens.register(
+            7,
+            stale_id,
+            verifying_key("exit-key"),
+            Vec::new(),
+            None,
+            crate::link::LinkToken::default(),
         );
-        assert!(
-            opens
-                .resolve(
-                    7,
-                    current_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        opens.clear(7, stale_id);
+        let current = opens.register(
+            7,
+            current_id,
+            verifying_key("exit-key"),
+            Vec::new(),
+            None,
+            crate::link::LinkToken::default(),
         );
+        assert!(!opens.resolve(
+            7,
+            stale_id,
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
+        assert!(opens.resolve(
+            7,
+            current_id,
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
         assert_eq!(current.await.unwrap(), OpenResult::Acknowledged);
         drop(stale);
     }
@@ -3552,93 +3402,71 @@ mod tests {
         let opens = CircuitOpenManager::default();
         let circuit_id = CircuitId([16; 16]);
         let link_token = crate::link::LinkToken::default();
-        let waiter = opens
-            .register(
-                17,
-                circuit_id,
-                verifying_key("exit-key"),
-                Vec::new(),
-                None,
-                link_token.clone(),
-            )
-            .await;
-
-        opens.remove_link(17, link_token.clone()).await;
-        assert!(waiter.await.is_err());
-        assert!(
-            !opens
-                .resolve(
-                    17,
-                    circuit_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let waiter = opens.register(
+            17,
+            circuit_id,
+            verifying_key("exit-key"),
+            Vec::new(),
+            None,
+            link_token.clone(),
         );
-        assert!(!opens.is_authorized(17, circuit_id).await);
+
+        opens.remove_link(17, link_token.clone());
+        assert!(waiter.await.is_err());
+        assert!(!opens.resolve(
+            17,
+            circuit_id,
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
+        assert!(!opens.is_authorized(17, circuit_id));
 
         // A later Link receives a fresh token and remains independent of the
         // revoked predecessor; no process-lifetime revoked-link set is needed.
         let replacement_token = crate::link::LinkToken::default();
-        let replacement = opens
-            .register(
-                18,
-                circuit_id,
-                verifying_key("exit-key"),
-                Vec::new(),
-                None,
-                replacement_token,
-            )
-            .await;
-        assert!(
-            opens
-                .resolve(
-                    18,
-                    circuit_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let replacement = opens.register(
+            18,
+            circuit_id,
+            verifying_key("exit-key"),
+            Vec::new(),
+            None,
+            replacement_token,
         );
+        assert!(opens.resolve(
+            18,
+            circuit_id,
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
         assert_eq!(replacement.await.unwrap(), OpenResult::Acknowledged);
-        assert!(opens.is_authorized(18, circuit_id).await);
+        assert!(opens.is_authorized(18, circuit_id));
     }
 
     #[tokio::test]
     async fn renew_ack_waiter_requires_the_expected_counter() {
         let opens = CircuitOpenManager::default();
         let circuit_id = CircuitId([15; 16]);
-        let waiter = opens
-            .register(
-                7,
-                circuit_id,
-                verifying_key("exit-key"),
-                Vec::new(),
-                Some(2),
-                crate::link::LinkToken::default(),
-            )
-            .await;
+        let waiter = opens.register(
+            7,
+            circuit_id,
+            verifying_key("exit-key"),
+            Vec::new(),
+            Some(2),
+            crate::link::LinkToken::default(),
+        );
 
-        assert!(
-            !opens
-                .resolve(
-                    7,
-                    circuit_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::RenewAcknowledged { counter: 1 },
-                )
-                .await
-        );
-        assert!(
-            opens
-                .resolve(
-                    7,
-                    circuit_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::RenewAcknowledged { counter: 2 },
-                )
-                .await
-        );
+        assert!(!opens.resolve(
+            7,
+            circuit_id,
+            &verifying_key("exit-key"),
+            OpenResult::RenewAcknowledged { counter: 1 },
+        ));
+        assert!(opens.resolve(
+            7,
+            circuit_id,
+            &verifying_key("exit-key"),
+            OpenResult::RenewAcknowledged { counter: 2 },
+        ));
         assert_eq!(
             waiter.await.unwrap(),
             OpenResult::RenewAcknowledged { counter: 2 }
@@ -3650,39 +3478,31 @@ mod tests {
         let opens = CircuitOpenManager::default();
         let first_id = CircuitId([12; 16]);
         let second_id = CircuitId([13; 16]);
-        let first = opens
-            .register(
-                7,
-                first_id,
-                verifying_key("exit-key"),
-                vec![verifying_key("relay-key")],
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        let second = opens
-            .register(
-                7,
-                second_id,
-                verifying_key("exit-key"),
-                Vec::new(),
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            opens
-                .resolve(
-                    7,
-                    first_id,
-                    &verifying_key("relay-key"),
-                    OpenResult::Rejected {
-                        retryable: true,
-                        reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
-                    },
-                )
-                .await
+        let first = opens.register(
+            7,
+            first_id,
+            verifying_key("exit-key"),
+            vec![verifying_key("relay-key")],
+            None,
+            crate::link::LinkToken::default(),
         );
+        let second = opens.register(
+            7,
+            second_id,
+            verifying_key("exit-key"),
+            Vec::new(),
+            None,
+            crate::link::LinkToken::default(),
+        );
+        assert!(opens.resolve(
+            7,
+            first_id,
+            &verifying_key("relay-key"),
+            OpenResult::Rejected {
+                retryable: true,
+                reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
+            },
+        ));
         assert_eq!(
             first.await.unwrap(),
             OpenResult::Rejected {
@@ -3690,16 +3510,12 @@ mod tests {
                 reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
             }
         );
-        assert!(
-            opens
-                .resolve(
-                    7,
-                    second_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
-        );
+        assert!(opens.resolve(
+            7,
+            second_id,
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
         assert_eq!(second.await.unwrap(), OpenResult::Acknowledged);
     }
 
@@ -3712,26 +3528,24 @@ mod tests {
             ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 7,
         };
-        opens
-            .set_desired_resolution(
-                "exit",
-                crate::reconcile::DesiredResolution {
-                    generation: 2,
-                    config_generation: 0,
-                    path: Some(crate::reconcile::ResolvedPath {
-                        destination: "exit".into(),
-                        ordered_path: identity.ordered_path.clone(),
-                        first_hop_link_instance: identity.first_hop_link_instance,
-                        candidate_rank: 1,
-                        verified_inner_mtu: 1200,
-                        capacity_vector: CapacityVector::default(),
-                        proof_valid_until: u64::MAX,
-                    }),
-                    availability: crate::reconcile::Availability::Ready,
-                    resolved_at: std::time::SystemTime::now(),
-                },
-            )
-            .await;
+        opens.set_desired_resolution(
+            "exit",
+            crate::reconcile::DesiredResolution {
+                generation: 2,
+                config_generation: 0,
+                path: Some(crate::reconcile::ResolvedPath {
+                    destination: "exit".into(),
+                    ordered_path: identity.ordered_path.clone(),
+                    first_hop_link_instance: identity.first_hop_link_instance,
+                    candidate_rank: 1,
+                    verified_inner_mtu: 1200,
+                    capacity_vector: CapacityVector::default(),
+                    proof_valid_until: u64::MAX,
+                }),
+                availability: crate::reconcile::Availability::Ready,
+                resolved_at: std::time::SystemTime::now(),
+            },
+        );
         let attempt = opens
             .begin_attempt_with_capacity(OpenAttemptInput {
                 destination: "exit".into(),
@@ -3742,28 +3556,21 @@ mod tests {
                 capacity_vector: CapacityVector::default(),
                 route_overrides: Vec::new(),
             })
-            .await
             .expect("fallback attempt is not blocked by the old preferred attempt");
-        let waiter = opens
-            .register(
-                7,
-                circuit_id,
-                verifying_key("exit-key"),
-                Vec::new(),
-                None,
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            opens
-                .resolve(
-                    7,
-                    circuit_id,
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let waiter = opens.register(
+            7,
+            circuit_id,
+            verifying_key("exit-key"),
+            Vec::new(),
+            None,
+            crate::link::LinkToken::default(),
         );
+        assert!(opens.resolve(
+            7,
+            circuit_id,
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
         assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
         let lease = opens
             .commit_if_current(
@@ -3772,7 +3579,6 @@ mod tests {
                 vec![node("source"), node("exit")],
                 1200,
             )
-            .await
             .expect("current fallback candidate must commit");
         assert_eq!(lease.path, vec![node("source"), node("exit")]);
         assert_eq!(lease.link_instance, 7);
@@ -3785,11 +3591,11 @@ mod tests {
         assert_eq!(opens.bump_config_generation(), 1);
         assert_eq!(opens.bump_config_generation(), 2);
 
-        opens.request_rebuild("exit").await;
-        assert!(opens.take_rebuild_request("exit").await);
-        assert!(!opens.take_rebuild_request("exit").await);
-        assert!(!opens.take_rebuild_request("unknown").await);
-        opens.request_ensure("exit").await;
+        opens.request_rebuild("exit");
+        assert!(opens.take_rebuild_request("exit"));
+        assert!(!opens.take_rebuild_request("exit"));
+        assert!(!opens.take_rebuild_request("unknown"));
+        opens.request_ensure("exit");
         assert_eq!(opens.wait_for_ensure_requests().await, vec!["exit"]);
 
         let identity = crate::reconcile::CircuitIdentity {
@@ -3797,7 +3603,7 @@ mod tests {
             ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 31,
         };
-        assert_eq!(opens.migration_snapshot("exit").await, None);
+        assert_eq!(opens.migration_snapshot("exit"), None);
         assert_eq!(
             opens
                 .migration_readiness(
@@ -3806,25 +3612,18 @@ mod tests {
                     true,
                     std::time::Duration::from_secs(3600)
                 )
-                .await
                 .map(|readiness| matches!(readiness, MigrationReadiness::PendingUntil(_))),
             Some(true)
         );
-        assert!(opens.begin_migration("exit").await.is_some());
-        opens.migration_error("exit", "replacement timed out").await;
-        let (preferred, started, error) = opens.migration_snapshot("exit").await.unwrap();
+        assert!(opens.begin_migration("exit").is_some());
+        opens.migration_error("exit", "replacement timed out");
+        let (preferred, started, error) = opens.migration_snapshot("exit").unwrap();
         assert_eq!(preferred, identity);
         assert!(started.is_some());
         assert_eq!(error.as_deref(), Some("replacement timed out"));
-        assert!(
-            opens
-                .migration_overdue("exit", std::time::Duration::ZERO)
-                .await
-        );
+        assert!(opens.migration_overdue("exit", std::time::Duration::ZERO));
         assert!(matches!(
-            opens
-                .migration_readiness("exit", &identity, true, std::time::Duration::ZERO)
-                .await,
+            opens.migration_readiness("exit", &identity, true, std::time::Duration::ZERO),
             Some(MigrationReadiness::Ready)
         ));
         let replacement = crate::reconcile::CircuitIdentity {
@@ -3832,34 +3631,28 @@ mod tests {
             ..identity.clone()
         };
         assert!(matches!(
-            opens
-                .migration_readiness(
-                    "exit",
-                    &replacement,
-                    true,
-                    std::time::Duration::from_secs(3600),
-                )
-                .await,
+            opens.migration_readiness(
+                "exit",
+                &replacement,
+                true,
+                std::time::Duration::from_secs(3600),
+            ),
             Some(MigrationReadiness::PendingUntil(_))
         ));
         assert_eq!(
-            opens
-                .migration_readiness("exit", &replacement, false, std::time::Duration::ZERO)
-                .await,
+            opens.migration_readiness("exit", &replacement, false, std::time::Duration::ZERO),
             None
         );
-        assert!(opens.begin_migration("exit").await.is_none());
-        opens.clear_migration("exit").await;
-        opens.reset_migration_readiness("exit").await;
+        assert!(opens.begin_migration("exit").is_none());
+        opens.clear_migration("exit");
+        opens.reset_migration_readiness("exit");
 
         let revoked_identity = crate::reconcile::CircuitIdentity {
             destination: "revoked".into(),
             ..identity.clone()
         };
-        opens
-            .set_desired_guard("revoked", Some(revoked_identity.clone()), 2, true)
-            .await;
-        assert!(opens.desired_is_hard_revoked("revoked").await);
+        opens.set_desired_guard("revoked", Some(revoked_identity.clone()), 2, true);
+        assert!(opens.desired_is_hard_revoked("revoked"));
         let revoked = opens
             .begin_attempt(
                 "revoked",
@@ -3868,17 +3661,14 @@ mod tests {
                 2,
                 31,
             )
-            .await
             .unwrap();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &revoked,
-                    chacha20poly1305::Key::from([61; 32]),
-                    revoked_identity.ordered_path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &revoked,
+                chacha20poly1305::Key::from([61; 32]),
+                revoked_identity.ordered_path.clone(),
+                1200,
+            ),
             Err(CommitError::HardRevoked)
         ));
 
@@ -3895,17 +3685,14 @@ mod tests {
                 2,
                 33,
             )
-            .await
             .unwrap();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &missing,
-                    chacha20poly1305::Key::from([62; 32]),
-                    missing_identity.ordered_path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &missing,
+                chacha20poly1305::Key::from([62; 32]),
+                missing_identity.ordered_path.clone(),
+                1200,
+            ),
             Err(CommitError::StaleAttempt)
         ));
 
@@ -3913,14 +3700,12 @@ mod tests {
             destination: "unauthorized".into(),
             ..identity.clone()
         };
-        opens
-            .set_desired_guard(
-                "unauthorized",
-                Some(unauthorized_identity.clone()),
-                2,
-                false,
-            )
-            .await;
+        opens.set_desired_guard(
+            "unauthorized",
+            Some(unauthorized_identity.clone()),
+            2,
+            false,
+        );
         let unauthorized = opens
             .begin_attempt(
                 "unauthorized",
@@ -3929,102 +3714,84 @@ mod tests {
                 2,
                 31,
             )
-            .await
             .unwrap();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &unauthorized,
-                    chacha20poly1305::Key::from([63; 32]),
-                    unauthorized_identity.ordered_path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &unauthorized,
+                chacha20poly1305::Key::from([63; 32]),
+                unauthorized_identity.ordered_path.clone(),
+                1200,
+            ),
             Err(CommitError::Unauthorized)
         ));
 
         let cancelled = opens
             .begin_attempt("cancelled", CircuitId([64; 16]), identity.clone(), 2, 31)
-            .await
             .unwrap();
-        opens.cancel_attempt(&cancelled).await;
-        opens.cancel_attempt(&cancelled).await;
-        assert!(opens.active_for_destination("cancelled").await.is_none());
+        opens.cancel_attempt(&cancelled);
+        opens.cancel_attempt(&cancelled);
+        assert!(opens.active_for_destination("cancelled").is_none());
 
         let active_id = CircuitId([65; 16]);
-        opens
-            .activate(
-                "budget".into(),
-                active_id,
-                chacha20poly1305::Key::from([65; 32]),
-                65,
-                (vec![node("source"), node("exit")], 1500),
-            )
-            .await;
-        assert!(opens.active_for_destination("budget").await.is_some());
-        assert!(opens.active_for("budget", 65).await.is_some());
-        assert_eq!(opens.active_path_inner_mtu("budget", 65).await, Some(1500));
-        assert_eq!(opens.active_circuits().await.len(), 1);
-        assert!(!opens.update_active_budget("budget", 66, 1400, 1400).await);
-        assert!(
-            !opens
-                .update_active_budget_for_lease(
-                    (
-                        "budget",
-                        CircuitId([66; 16]),
-                        &[node("source"), node("exit")],
-                        65
-                    ),
-                    1400,
-                    1400,
-                    CapacityVector::default(),
-                )
-                .await
+        opens.activate(
+            "budget".into(),
+            active_id,
+            chacha20poly1305::Key::from([65; 32]),
+            65,
+            (vec![node("source"), node("exit")], 1500),
         );
-        assert!(
-            opens
-                .update_active_budget_for_lease(
-                    ("budget", active_id, &[node("source"), node("exit")], 65),
-                    1400,
-                    1400,
-                    CapacityVector {
-                        edges: vec![CapacityEdge {
-                            from: node("source"),
-                            to: node("exit"),
-                            capacity: 1300,
-                            generation: 1,
-                        }],
-                    },
-                )
-                .await
-        );
-        assert_eq!(opens.active_path_inner_mtu("budget", 65).await, Some(1300));
-        assert!(
-            !opens
-                .update_active_budget_with_vector(
-                    "budget",
-                    65,
-                    1400,
-                    1400,
-                    CapacityVector {
-                        edges: vec![CapacityEdge {
-                            from: node("source"),
-                            to: node("other"),
-                            capacity: 1200,
-                            generation: 2,
-                        }],
-                    },
-                )
-                .await
-        );
-        assert_eq!(opens.update_active_link_capacity(66, 1200, 1).await, 0);
-        assert_eq!(opens.update_active_link_capacity(65, 1200, 1).await, 0);
-        assert_eq!(opens.update_active_link_capacity(65, 1400, 2).await, 1);
-        assert_eq!(opens.update_active_link_capacity(65, 1400, 2).await, 0);
-        assert_eq!(opens.update_active_link_capacity(65, 1300, 1).await, 0);
-        assert_eq!(opens.active_path_inner_mtu("budget", 65).await, Some(1400));
-        opens.deactivate("budget", active_id).await;
-        assert!(opens.active_for_destination("budget").await.is_none());
+        assert!(opens.active_for_destination("budget").is_some());
+        assert!(opens.active_for("budget", 65).is_some());
+        assert_eq!(opens.active_path_inner_mtu("budget", 65), Some(1500));
+        assert_eq!(opens.active_circuits().len(), 1);
+        assert!(!opens.update_active_budget("budget", 66, 1400, 1400));
+        assert!(!opens.update_active_budget_for_lease(
+            (
+                "budget",
+                CircuitId([66; 16]),
+                &[node("source"), node("exit")],
+                65
+            ),
+            1400,
+            1400,
+            CapacityVector::default(),
+        ));
+        assert!(opens.update_active_budget_for_lease(
+            ("budget", active_id, &[node("source"), node("exit")], 65),
+            1400,
+            1400,
+            CapacityVector {
+                edges: vec![CapacityEdge {
+                    from: node("source"),
+                    to: node("exit"),
+                    capacity: 1300,
+                    generation: 1,
+                }],
+            },
+        ));
+        assert_eq!(opens.active_path_inner_mtu("budget", 65), Some(1300));
+        assert!(!opens.update_active_budget_with_vector(
+            "budget",
+            65,
+            1400,
+            1400,
+            CapacityVector {
+                edges: vec![CapacityEdge {
+                    from: node("source"),
+                    to: node("other"),
+                    capacity: 1200,
+                    generation: 2,
+                }],
+            },
+        ));
+        assert_eq!(opens.update_active_link_capacity(66, 1200, 1), 0);
+        assert_eq!(opens.update_active_link_capacity(65, 1200, 1), 0);
+        assert_eq!(opens.update_active_link_capacity(65, 1400, 2), 1);
+        assert_eq!(opens.update_active_link_capacity(65, 1400, 2), 0);
+        assert_eq!(opens.update_active_link_capacity(65, 1300, 1), 0);
+        assert_eq!(opens.active_path_inner_mtu("budget", 65), Some(1400));
+        opens.deactivate("budget", active_id);
+        assert!(opens.active_for_destination("budget").is_none());
     }
 
     #[tokio::test]
@@ -4073,33 +3840,26 @@ mod tests {
             route_overrides: Vec::new(),
         };
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &nonexistent,
-                    chacha20poly1305::Key::from([70; 32]),
-                    path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &nonexistent,
+                chacha20poly1305::Key::from([70; 32]),
+                path.clone(),
+                1200,
+            ),
             Err(CommitError::StaleAttempt)
         ));
-        opens
-            .set_desired_resolution("exit", resolution(CapacityVector::default(), 1200))
-            .await;
+        opens.set_desired_resolution("exit", resolution(CapacityVector::default(), 1200));
         let cancelled = opens
             .begin_attempt("exit", CircuitId([71; 16]), identity.clone(), 0, 70)
-            .await
             .unwrap();
-        opens.cancel_attempt(&cancelled).await;
+        opens.cancel_attempt(&cancelled);
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &cancelled,
-                    chacha20poly1305::Key::from([71; 32]),
-                    path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &cancelled,
+                chacha20poly1305::Key::from([71; 32]),
+                path.clone(),
+                1200,
+            ),
             Err(CommitError::StaleAttempt)
         ));
 
@@ -4120,17 +3880,14 @@ mod tests {
                 },
                 route_overrides: Vec::new(),
             })
-            .await
             .unwrap();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &malformed,
-                    chacha20poly1305::Key::from([72; 32]),
-                    path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &malformed,
+                chacha20poly1305::Key::from([72; 32]),
+                path.clone(),
+                1200,
+            ),
             Err(CommitError::StaleAttempt)
         ));
 
@@ -4144,24 +3901,19 @@ mod tests {
                 capacity_vector: edge(1100, 1),
                 route_overrides: Vec::new(),
             })
-            .await
             .unwrap();
         assert!(matches!(
-            opens
-                .commit_if_current(
-                    &attempt_only,
-                    chacha20poly1305::Key::from([73; 32]),
-                    path.clone(),
-                    1200,
-                )
-                .await,
+            opens.commit_if_current(
+                &attempt_only,
+                chacha20poly1305::Key::from([73; 32]),
+                path.clone(),
+                1200,
+            ),
             Err(CommitError::Unauthorized)
         ));
 
         let guard_wins = CircuitOpenManager::default();
-        guard_wins
-            .set_desired_resolution("exit", resolution(edge(1200, 2), 1400))
-            .await;
+        guard_wins.set_desired_resolution("exit", resolution(edge(1200, 2), 1400));
         let attempt = guard_wins
             .begin_attempt_with_capacity(OpenAttemptInput {
                 destination: "exit".into(),
@@ -4172,26 +3924,19 @@ mod tests {
                 capacity_vector: edge(1000, 1),
                 route_overrides: Vec::new(),
             })
-            .await
             .unwrap();
-        let waiter = guard_wins
-            .register_for_attempt(
-                &attempt,
-                verifying_key("exit-key"),
-                Vec::new(),
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            guard_wins
-                .resolve(
-                    70,
-                    CircuitId([74; 16]),
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let waiter = guard_wins.register_for_attempt(
+            &attempt,
+            verifying_key("exit-key"),
+            Vec::new(),
+            crate::link::LinkToken::default(),
         );
+        assert!(guard_wins.resolve(
+            70,
+            CircuitId([74; 16]),
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
         waiter.await.unwrap();
         let lease = guard_wins
             .commit_if_current(
@@ -4200,19 +3945,18 @@ mod tests {
                 path.clone(),
                 1500,
             )
-            .await
             .unwrap();
         assert_eq!(lease.capacity_vector, edge(1200, 2));
-        assert!(
-            !guard_wins
-                .update_active_budget_with_vector("exit", 70, 1400, 1400, edge(1300, 2))
-                .await
-        );
+        assert!(!guard_wins.update_active_budget_with_vector(
+            "exit",
+            70,
+            1400,
+            1400,
+            edge(1300, 2)
+        ));
 
         let attempt_wins = CircuitOpenManager::default();
-        attempt_wins
-            .set_desired_resolution("exit", resolution(edge(1000, 1), 1400))
-            .await;
+        attempt_wins.set_desired_resolution("exit", resolution(edge(1000, 1), 1400));
         let attempt = attempt_wins
             .begin_attempt_with_capacity(OpenAttemptInput {
                 destination: "exit".into(),
@@ -4223,26 +3967,19 @@ mod tests {
                 capacity_vector: edge(1300, 2),
                 route_overrides: Vec::new(),
             })
-            .await
             .unwrap();
-        let waiter = attempt_wins
-            .register_for_attempt(
-                &attempt,
-                verifying_key("exit-key"),
-                Vec::new(),
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            attempt_wins
-                .resolve(
-                    70,
-                    CircuitId([75; 16]),
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let waiter = attempt_wins.register_for_attempt(
+            &attempt,
+            verifying_key("exit-key"),
+            Vec::new(),
+            crate::link::LinkToken::default(),
         );
+        assert!(attempt_wins.resolve(
+            70,
+            CircuitId([75; 16]),
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
         waiter.await.unwrap();
         assert_eq!(
             attempt_wins
@@ -4252,16 +3989,13 @@ mod tests {
                     path.clone(),
                     1500,
                 )
-                .await
                 .unwrap()
                 .capacity_vector,
             edge(1300, 2)
         );
 
         let conflict = CircuitOpenManager::default();
-        conflict
-            .set_desired_resolution("exit", resolution(edge(1200, 1), 1400))
-            .await;
+        conflict.set_desired_resolution("exit", resolution(edge(1200, 1), 1400));
         let attempt = conflict
             .begin_attempt_with_capacity(OpenAttemptInput {
                 destination: "exit".into(),
@@ -4272,26 +4006,21 @@ mod tests {
                 capacity_vector: edge(1300, 1),
                 route_overrides: Vec::new(),
             })
-            .await
             .unwrap();
         assert!(matches!(
-            conflict
-                .commit_if_current(
-                    &attempt,
-                    chacha20poly1305::Key::from([76; 32]),
-                    path.clone(),
-                    1200,
-                )
-                .await,
+            conflict.commit_if_current(
+                &attempt,
+                chacha20poly1305::Key::from([76; 32]),
+                path.clone(),
+                1200,
+            ),
             Err(CommitError::StaleAttempt)
         ));
 
         let zero = CircuitOpenManager::default();
-        zero.set_desired_resolution("exit", resolution(CapacityVector::default(), 0))
-            .await;
+        zero.set_desired_resolution("exit", resolution(CapacityVector::default(), 0));
         let attempt = zero
             .begin_attempt("exit", CircuitId([77; 16]), identity.clone(), 0, 70)
-            .await
             .unwrap();
         assert!(matches!(
             zero.commit_if_current(
@@ -4299,48 +4028,36 @@ mod tests {
                 chacha20poly1305::Key::from([77; 32]),
                 path.clone(),
                 1200,
-            )
-            .await,
+            ),
             Err(CommitError::StaleAttempt)
         ));
 
         let replacement = CircuitOpenManager::default();
-        replacement
-            .set_desired_resolution("exit", resolution(CapacityVector::default(), 1200))
-            .await;
+        replacement.set_desired_resolution("exit", resolution(CapacityVector::default(), 1200));
         let old_id = CircuitId([78; 16]);
-        replacement
-            .activate(
-                "exit".into(),
-                old_id,
-                chacha20poly1305::Key::from([78; 32]),
-                70,
-                (vec![node("source"), node("exit")], 1200),
-            )
-            .await;
+        replacement.activate(
+            "exit".into(),
+            old_id,
+            chacha20poly1305::Key::from([78; 32]),
+            70,
+            (vec![node("source"), node("exit")], 1200),
+        );
         let attempt = replacement
             .begin_attempt("exit", CircuitId([79; 16]), identity.clone(), 0, 70)
-            .await
             .unwrap();
-        let old_gate = replacement.active_send_context("exit", 70).await.unwrap().1;
-        let waiter = replacement
-            .register_for_attempt(
-                &attempt,
-                verifying_key("exit-key"),
-                Vec::new(),
-                crate::link::LinkToken::default(),
-            )
-            .await;
-        assert!(
-            replacement
-                .resolve(
-                    70,
-                    CircuitId([79; 16]),
-                    &verifying_key("exit-key"),
-                    OpenResult::Acknowledged
-                )
-                .await
+        let old_gate = replacement.active_send_context("exit", 70).unwrap().1;
+        let waiter = replacement.register_for_attempt(
+            &attempt,
+            verifying_key("exit-key"),
+            Vec::new(),
+            crate::link::LinkToken::default(),
         );
+        assert!(replacement.resolve(
+            70,
+            CircuitId([79; 16]),
+            &verifying_key("exit-key"),
+            OpenResult::Acknowledged
+        ));
         waiter.await.unwrap();
         replacement
             .commit_if_current(
@@ -4349,21 +4066,18 @@ mod tests {
                 vec![node("source"), node("exit")],
                 1200,
             )
-            .await
             .unwrap();
         assert!(!old_gate.load(Ordering::Acquire));
 
         let single = CircuitOpenManager::default();
-        single
-            .activate(
-                "single".into(),
-                CircuitId([80; 16]),
-                chacha20poly1305::Key::from([80; 32]),
-                80,
-                (vec![node("source")], 1200),
-            )
-            .await;
-        assert_eq!(single.update_active_link_capacity(80, 1000, 1).await, 0);
+        single.activate(
+            "single".into(),
+            CircuitId([80; 16]),
+            chacha20poly1305::Key::from([80; 32]),
+            80,
+            (vec![node("source")], 1200),
+        );
+        assert_eq!(single.update_active_link_capacity(80, 1000, 1), 0);
     }
 
     #[tokio::test]
@@ -5150,52 +4864,40 @@ mod path_mtu_tests {
             .await
             .unwrap();
         let sessions = super::SessionManager::default();
-        sessions
-            .install_open(
-                server_link.instance(),
-                circuit_id,
-                source_key.verifying_key(),
-                circuit_key,
-            )
-            .await;
-        sessions
-            .install_return(
-                server_link.instance(),
-                circuit_id,
-                source_key.verifying_key(),
-                circuit_key,
-            )
-            .await;
-        let circuit_opens = super::CircuitOpenManager::default();
-        circuit_opens
-            .activate(
-                "exit".into(),
-                circuit_id,
-                circuit_key,
-                server_link.instance(),
-                (vec![node("source"), node("exit")], 1200),
-            )
-            .await;
-        let authorization_waiter = circuit_opens
-            .register(
-                server_link.instance(),
-                circuit_id,
-                verifying_key("peer"),
-                Vec::new(),
-                None,
-                server_link.lifecycle_token(),
-            )
-            .await;
-        assert!(
-            circuit_opens
-                .resolve(
-                    server_link.instance(),
-                    circuit_id,
-                    &verifying_key("peer"),
-                    super::OpenResult::Acknowledged,
-                )
-                .await
+        sessions.install_open(
+            server_link.instance(),
+            circuit_id,
+            source_key.verifying_key(),
+            circuit_key,
         );
+        sessions.install_return(
+            server_link.instance(),
+            circuit_id,
+            source_key.verifying_key(),
+            circuit_key,
+        );
+        let circuit_opens = super::CircuitOpenManager::default();
+        circuit_opens.activate(
+            "exit".into(),
+            circuit_id,
+            circuit_key,
+            server_link.instance(),
+            (vec![node("source"), node("exit")], 1200),
+        );
+        let authorization_waiter = circuit_opens.register(
+            server_link.instance(),
+            circuit_id,
+            verifying_key("peer"),
+            Vec::new(),
+            None,
+            server_link.lifecycle_token(),
+        );
+        assert!(circuit_opens.resolve(
+            server_link.instance(),
+            circuit_id,
+            &verifying_key("peer"),
+            super::OpenResult::Acknowledged,
+        ));
         assert!(matches!(
             authorization_waiter.await.unwrap(),
             super::OpenResult::Acknowledged
@@ -5287,14 +4989,12 @@ mod path_mtu_tests {
         // circuit authorization.  Keep a session without that authorization
         // to exercise the unopened-circuit admission boundary.
         let orphan_id = CircuitId([105; 16]);
-        sessions
-            .install_open(
-                server_link.instance(),
-                orphan_id,
-                source_key.verifying_key(),
-                circuit_key,
-            )
-            .await;
+        sessions.install_open(
+            server_link.instance(),
+            orphan_id,
+            source_key.verifying_key(),
+            circuit_key,
+        );
         let mut orphan_sender = crypto::SenderSession::from_key(orphan_id, circuit_key);
         server_link.publish_forward(orphan_sender.encrypt(&packet).unwrap().to_vec());
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -5570,8 +5270,8 @@ mod path_mtu_tests {
                 .select_route("192.0.2.7".parse().unwrap(), None),
             Some(super::RouteSelection::Direct)
         ));
-        router.shutdown().await;
-        router.shutdown().await;
+        router.shutdown();
+        router.shutdown();
     }
 
     #[cfg(target_os = "linux")]
@@ -5936,8 +5636,8 @@ mod router_lifecycle_tests {
             .await;
         assert!(receiver_rx.try_recv().is_err());
 
-        router.shutdown().await;
-        router.shutdown().await;
+        router.shutdown();
+        router.shutdown();
         assert!(router.cancellation.is_cancelled());
     }
 }

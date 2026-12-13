@@ -115,13 +115,8 @@ pub struct ExitNetwork {
     anchor: String,
 }
 
-pub fn apply_exit_network(
-    tun: &TunConfig,
-    forwarded_exit: bool,
-) -> Result<ExitNetwork, PlatformError> {
-    if forwarded_exit {
-        forwarding::require_ip_forwarding(&["net.inet.ip.forwarding", "net.inet6.ip6.forwarding"])?;
-    }
+pub fn apply_exit_network(tun: &TunConfig) -> Result<ExitNetwork, PlatformError> {
+    forwarding::require_ip_forwarding(&["net.inet.ip.forwarding", "net.inet6.ip6.forwarding"])?;
     let exit = ExitNetwork {
         anchor: pf_anchor(&tun.name),
     };
@@ -330,8 +325,7 @@ mod tests {
             // firewall state; only the unprivileged failure path is tested.
             return;
         }
-        assert!(platform::apply_exit_network(&tun(), false).is_err());
-        assert!(platform::apply_exit_network(&tun(), true).is_err());
+        assert!(platform::apply_exit_network(&tun()).is_err());
     }
 
     #[test]

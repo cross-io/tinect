@@ -241,11 +241,10 @@ pub fn cleanup_direct_nat(state: &DirectNatState) -> Result<(), PlatformError> {
     imp::cleanup_direct_nat(&state.0)
 }
 
-pub fn apply_exit_network(
-    tun: &TunConfig,
-    forwarded_exit: bool,
-) -> Result<ExitNetworkState, PlatformError> {
-    imp::apply_exit_network(tun, forwarded_exit).map(ExitNetworkState)
+/// Forwards and masquerades the traffic an Internet exit receives on `tun`;
+/// requires IP forwarding to be enabled.
+pub fn apply_exit_network(tun: &TunConfig) -> Result<ExitNetworkState, PlatformError> {
+    imp::apply_exit_network(tun).map(ExitNetworkState)
 }
 
 pub fn cleanup_exit_network(state: &ExitNetworkState) -> Result<(), PlatformError> {

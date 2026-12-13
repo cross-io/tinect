@@ -93,15 +93,10 @@ pub fn cleanup_direct_nat(state: &DirectNat) -> Result<(), PlatformError> {
     state.as_ref().map_or(Ok(()), OwnedTables::delete)
 }
 
-pub fn apply_exit_network(
-    tun: &TunConfig,
-    forwarded_exit: bool,
-) -> Result<ExitNetwork, PlatformError> {
-    if forwarded_exit {
-        require_ip_forwarding(&["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"])?;
-    }
+pub fn apply_exit_network(tun: &TunConfig) -> Result<ExitNetwork, PlatformError> {
+    require_ip_forwarding(&["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"])?;
     let tables = OwnedTables::new(owned_table_name(EXIT_TABLE, &tun.name), &IP_FAMILIES);
-    let batch = build_exit_firewall(tables.name(), tun, forwarded_exit);
+    let batch = build_exit_firewall(tables.name(), tun);
     tables.install(batch)
 }
 
@@ -139,11 +134,7 @@ fn build_tun_input_firewall(table: &str, tun_name: &str) -> Result<Batch, Platfo
     })
 }
 
-fn build_exit_firewall(
-    table: &str,
-    tun: &TunConfig,
-    forwarded_exit: bool,
-) -> Result<Batch, PlatformError> {
+fn build_exit_firewall(table: &str, tun: &TunConfig) -> Result<Batch, PlatformError> {
     let tun_name = c_string(&tun.name, "TUN name")?;
     let tun_name = tun_name.as_c_str();
     replace_owned_tables(table, IP_FAMILIES, |batch, tables| {
@@ -167,14 +158,12 @@ fn build_exit_firewall(
                 ChainType::Nat,
             )
         });
-        if forwarded_exit {
-            for chain in &forward {
-                let rule = Rule::new(chain)
-                    .meta(Meta::IifName, CmpOp::Eq, tun_name)
-                    .meta(Meta::OifName, CmpOp::Neq, tun_name)
-                    .with(&nft_expr!(verdict accept));
-                batch.add(&rule, MsgType::Add);
-            }
+        for chain in &forward {
+            let rule = Rule::new(chain)
+                .meta(Meta::IifName, CmpOp::Eq, tun_name)
+                .meta(Meta::OifName, CmpOp::Neq, tun_name)
+                .with(&nft_expr!(verdict accept));
+            batch.add(&rule, MsgType::Add);
         }
         // Keep the ingress-interface rule for encrypted exit traffic.  Local
         // fallback packets are reinjected after route selection, so they no
@@ -458,13 +447,7 @@ mod tests {
             &table(TUN_INPUT_TABLE),
             &tun.name,
         ))];
-        for forwarded_exit in [true, false] {
-            actual.push(digest(build_exit_firewall(
-                &table(EXIT_TABLE),
-                &tun,
-                forwarded_exit,
-            )));
-        }
+        actual.push(digest(build_exit_firewall(&table(EXIT_TABLE), &tun)));
         for (dscp, fwmark) in [(46, 0x100), (46, 0), (0, 7), (63, u32::MAX)] {
             actual.push(digest(build_direct_firewall(
                 &table(DIRECT_TABLE),
@@ -493,7 +476,6 @@ mod tests {
             [
                 "c4309c976a6d94bed79452eafc055621856a644b783c968de0b709e626135125",
                 "5e57874d4d1824103e3ceec0a9d51d2c9af4ec08fcf5acfaa41ec19a4ebdfabb",
-                "87abfff9c5d1633eacd1728f1b2775e7012e52eaa1e5ec7b23ae33aba4dce25b",
                 "0cb71fb947bfe75935e6c521b97ab66a18a519b9fa86b463672c87d9fa59cb7e",
                 "d0b5bf7bace2d6851440af45082df7d523798edd765e168918f5d9fa37362f48",
                 "ff9509c243a17590c39725a149d7e860732394e1e73ea2ffaf78357ccf0bae58",
@@ -510,10 +492,7 @@ mod tests {
     #[test]
     fn owned_nft_tables_are_replaced_atomically_inside_their_install_batch() {
         let tun = tun();
-        assert_replaces_owned_tables(
-            build_exit_firewall("exit", &tun, true).unwrap(),
-            &IP_FAMILIES,
-        );
+        assert_replaces_owned_tables(build_exit_firewall("exit", &tun).unwrap(), &IP_FAMILIES);
         assert_replaces_owned_tables(
             build_tun_input_firewall("input", &tun.name).unwrap(),
             &IP_FAMILIES,
@@ -534,15 +513,15 @@ mod tests {
         let bad_tun = test_tun("bad\0tun", &["100.64.0.1/32"]);
         assert!(build_tun_input_firewall("table", &bad_tun.name).is_err());
         assert!(build_tun_input_firewall("bad\0table", &tun.name).is_err());
-        assert!(build_exit_firewall("table", &bad_tun, true).is_err());
-        assert!(build_exit_firewall("bad\0table", &tun, true).is_err());
+        assert!(build_exit_firewall("table", &bad_tun).is_err());
+        assert!(build_exit_firewall("bad\0table", &tun).is_err());
         assert!(build_direct_firewall("table", &bad_tun.name, 1, 1).is_err());
         assert!(build_direct_firewall("bad\0table", &tun.name, 1, 1).is_err());
         assert!(build_direct_nat("table", &bad_tun, 1, None, 1, true).is_err());
         assert!(build_direct_nat("bad\0table", &tun, 1, None, 1, true).is_err());
 
         assert!(apply_tun_input_firewall(&bad_tun).is_err());
-        assert!(apply_exit_network(&bad_tun, false).is_err());
+        assert!(apply_exit_network(&bad_tun).is_err());
         let bad_table = OwnedTables::new("bad\0table".into(), &IP_FAMILIES);
         assert!(cleanup_tun_input_firewall(&bad_table).is_err());
         assert!(delete_nft_tables("bad\0table", &INET).is_err());
@@ -600,15 +579,12 @@ mod tests {
             return;
         };
         let tun = test_tun("tinectcovexit", &["100.64.0.10/32", "fd74::10/128"]);
-        let state = apply_exit_network(&tun, false).unwrap();
-        cleanup_exit_network(&state).unwrap();
-
-        // The forwarded-exit preflight reads per-namespace sysctls; enable them
-        // only inside the isolated namespace so the host is untouched.
+        // The exit preflight reads per-namespace sysctls; enable them only
+        // inside the isolated namespace so the host is untouched.
         std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
         std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1").unwrap();
-        let forwarding_state = apply_exit_network(&tun, true).unwrap();
-        cleanup_exit_network(&forwarding_state).unwrap();
+        let state = apply_exit_network(&tun).unwrap();
+        cleanup_exit_network(&state).unwrap();
     }
 
     /// Opt-in because it needs CAP_NET_ADMIN. Run inside an isolated network
@@ -620,7 +596,7 @@ mod tests {
             return;
         };
         let tables = OwnedTables::new(owned_table_name(EXIT_TABLE, "lo"), &IP_FAMILIES);
-        let batch = build_exit_firewall(tables.name(), &test_tun("lo", &["127.0.0.1/8"]), true);
+        let batch = build_exit_firewall(tables.name(), &test_tun("lo", &["127.0.0.1/8"]));
         cleanup_exit_network(&tables.install(batch).unwrap()).unwrap();
         let state = apply_tun_input_firewall(&test_tun("lo", &["127.0.0.1/8"])).unwrap();
         cleanup_tun_input_firewall(&state).unwrap();

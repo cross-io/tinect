@@ -242,6 +242,19 @@ impl QuicpSocket {
             .try_send(&outbound.bytes, outbound.packet.destination)
     }
     pub(crate) fn send_bare(&self, remote: SocketAddr, frame: &[u8]) -> io::Result<usize> {
+        self.send_payload(remote, frame, false)?;
+        Ok(frame.len())
+    }
+    /// Send `payload` over the fake TCP session to `remote`, opening one on
+    /// first use and queueing behind its unfinished handshake. Quinn's own
+    /// datagrams tolerate a local EMSGSIZE so its DPLPMTUD can converge;
+    /// bare Physical frames report it to the Link's PMTU budget.
+    fn send_payload(
+        &self,
+        remote: SocketAddr,
+        payload: &[u8],
+        tolerate_oversize: bool,
+    ) -> io::Result<()> {
         let mut sessions = self.sessions.lock();
         if !sessions.contains_key(&remote) {
             if !make_session_room(&mut sessions, Instant::now()) {
@@ -271,8 +284,25 @@ impl QuicpSocket {
             .get_mut(&remote)
             .expect("session was just inserted");
         if session.state.state() == tinect_fake_tcp::State::Established {
-            self.send_raw(&session.state.encapsulate(frame).map_err(io::Error::other)?)?;
-            session.last_activity = Instant::now();
+            match self.send_raw(
+                &session
+                    .state
+                    .encapsulate(payload)
+                    .map_err(io::Error::other)?,
+            ) {
+                Ok(()) => {
+                    session.last_activity = Instant::now();
+                    Ok(())
+                }
+                Err(ref e) if tolerate_oversize && e.raw_os_error() == Some(libc::EMSGSIZE) => {
+                    tracing::debug!(
+                        packet_len = payload.len(),
+                        "ignoring EMSGSIZE error for packet to allow PMTUD to converge"
+                    );
+                    Ok(())
+                }
+                other => other,
+            }
         } else {
             if let Some(reply) = &session.handshake_reply {
                 self.send_raw(reply)?;
@@ -280,9 +310,9 @@ impl QuicpSocket {
             if !pending_has_capacity(&session.pending) {
                 return Err(io::Error::from(io::ErrorKind::WouldBlock));
             }
-            session.pending.push_back(frame.to_vec());
+            session.pending.push_back(payload.to_vec());
+            Ok(())
         }
-        Ok(frame.len())
     }
     fn drain_pending(&self, session: &mut QuicpSession) -> io::Result<()> {
         while let Some(payload) = session.pending.pop_front() {
@@ -431,65 +461,7 @@ impl AsyncUdpSocket for QuicpSocket {
         Box::pin(QuicpPoller(self.raw.clone()))
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        let remote = transmit.destination;
-        let mut sessions = self.sessions.lock();
-        if !sessions.contains_key(&remote) {
-            if !make_session_room(&mut sessions, Instant::now()) {
-                return Err(io::Error::from(io::ErrorKind::WouldBlock));
-            }
-            let local = self.outbound_local(remote)?;
-            let mut state = tinect_fake_tcp::FakeTcpSession::client_with_reset_key(
-                local,
-                remote,
-                random_initial_sequence(),
-                self.reset_key.as_deref(),
-            )
-            .map_err(io::Error::other)?;
-            let syn = state.start().expect("fresh fake TCP session");
-            self.send_raw(&syn)?;
-            sessions.insert(
-                remote,
-                QuicpSession {
-                    state,
-                    pending: VecDeque::new(),
-                    handshake_reply: Some(syn),
-                    last_activity: Instant::now(),
-                },
-            );
-        }
-        let session = sessions
-            .get_mut(&remote)
-            .expect("session was just inserted");
-        if session.state.state() == tinect_fake_tcp::State::Established {
-            match self.send_raw(
-                &session
-                    .state
-                    .encapsulate(transmit.contents)
-                    .map_err(io::Error::other)?,
-            ) {
-                Ok(()) => {
-                    session.last_activity = Instant::now();
-                    Ok(())
-                }
-                Err(ref e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
-                    tracing::debug!(
-                        packet_len = transmit.contents.len(),
-                        "ignoring EMSGSIZE error for packet to allow PMTUD to converge"
-                    );
-                    Ok(())
-                }
-                other => other,
-            }
-        } else {
-            if let Some(handshake_reply) = &session.handshake_reply {
-                self.send_raw(handshake_reply)?;
-            }
-            if !pending_has_capacity(&session.pending) {
-                return Err(io::Error::from(io::ErrorKind::WouldBlock));
-            }
-            session.pending.push_back(transmit.contents.to_vec());
-            Ok(())
-        }
+        self.send_payload(transmit.destination, transmit.contents, true)
     }
     fn poll_recv(
         &self,

@@ -132,7 +132,9 @@ impl LinkEndpoint {
                 ) as u16,
             )?
         } else {
-            LinkCarrier::Quic
+            LinkCarrier::Quic {
+                capacity: Default::default(),
+            }
         };
         Ok(Link::new(peer, connection, carrier, handshake))
     }

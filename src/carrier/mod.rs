@@ -21,27 +21,23 @@ pub use fec_link::FecReportHealth;
 pub use underlay::{BareEndpoint, UnderlayOptions};
 
 use self::{
+    counters::LinkCounters,
     fec_link::{
         FEC_FEEDBACK_RETRY_INITIAL, FEC_FEEDBACK_RETRY_MAX, FEC_RECOVERY_PROBE_BATCH_SIZE,
         FEC_RECOVERY_PROBE_INTERVAL, FEC_TAIL_IDLE_DELAY, FEC_TAIL_RETRY_INITIAL,
         FEC_TAIL_RETRY_MAX, FecLink, RepairReceive, enqueue_bounded_fec_frames,
     },
     handshake::{Handshake, ReceiveId},
-    pmtu::{
-        PmtuFailureReason, PmtuState, ProbeInFlight, apply_pmtu_success, classify_pmtu_failure,
-        pmtu_should_retry_candidate, tighten_pmtu_after_failure,
-    },
+    pmtu::{BarePmtu, QuicCapacity},
     underlay::BareDatagram,
 };
 use crate::{
     identity::NodeId,
-    mtu::user_ip_capacity_from_physical_with_fec,
     physical::{PhysicalPayload, PhysicalSession},
     priority::{self, PriorityClass},
     topology::LinkStateAdvertisement,
 };
 use ed25519_dalek::VerifyingKey;
-use parking_lot::Mutex;
 use quinn::Connection;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -54,7 +50,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_PENDING_TOPOLOGY_DELTAS: usize = 4096;
@@ -164,44 +160,12 @@ pub struct Link {
     connection: Connection,
     carrier: LinkCarrier,
     receive_id: ReceiveId,
-    bare_mtu: AtomicU64,
-    bare_target_upper: u16,
-    pmtu: Mutex<PmtuState>,
-    pmtu_notify: Arc<Notify>,
-    pmtu_cancel: CancellationToken,
-    pmtu_started: AtomicBool,
-    capacity_monitor_started: AtomicBool,
-    quic_observed_capacity: AtomicU64,
-    quic_capacity_generation: AtomicU64,
+    /// Stops the capacity workers when the Link is dropped.
+    worker_cancel: CancellationToken,
     capacity_events: broadcast::Sender<LinkCapacityChanged>,
-    tx_datagrams: AtomicU64,
-    tx_bytes: AtomicU64,
-    tx_queue_drops: AtomicU64,
-    datagram_wire_oversize: AtomicU64,
-    stream_admission_rejections: AtomicU64,
-    datagram_admission_rejections: AtomicU64,
-    forward_queue_drops: AtomicU64,
-    tx_errors: AtomicU64,
-    pmtu_local_oversize: AtomicU64,
-    pmtu_queue_pressure: AtomicU64,
-    pmtu_ack_timeouts: AtomicU64,
-    pmtu_peer_teardowns: AtomicU64,
-    pmtu_protocol_errors: AtomicU64,
-    rx_datagrams: AtomicU64,
-    rx_bytes: AtomicU64,
+    counters: LinkCounters,
     fec: FecLink,
     fec_ready: AsyncMutex<VecDeque<Vec<u8>>>,
-    fec_tx_repairs: AtomicU64,
-    fec_rx_sources: AtomicU64,
-    fec_rx_repairs: AtomicU64,
-    fec_recovered: AtomicU64,
-    fec_lost: AtomicU64,
-    fec_discarded: AtomicU64,
-    fec_rate_limited: AtomicU64,
-    fec_reordered: AtomicU64,
-    fec_invalid: AtomicU64,
-    fec_feedback_sent: AtomicU64,
-    fec_feedback_retries: AtomicU64,
     physical: PhysicalSession,
     priority: priority::Gate,
     s0_stream_writers: Semaphore,
@@ -226,7 +190,7 @@ pub struct Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.lifecycle_token.revoke();
-        self.pmtu_cancel.cancel();
+        self.worker_cancel.cancel();
         // Unroute the receive id before the field drop releases it for reuse.
         if let LinkCarrier::BareUdp { socket, .. } = &self.carrier {
             socket.unregister_receive_id(self.receive_id.get());
@@ -234,15 +198,16 @@ impl Drop for Link {
     }
 }
 
-pub(super) enum LinkCarrier {
-    Quic,
+enum LinkCarrier {
+    Quic {
+        capacity: QuicCapacity,
+    },
     BareUdp {
         socket: Arc<BareEndpoint>,
         remote: SocketAddr,
         destination_receive_id: u32,
         receiver: AsyncMutex<mpsc::Receiver<BareDatagram>>,
-        /// Largest bare wire datagram a PMTU probe may target.
-        target_upper: u16,
+        pmtu: BarePmtu,
     },
 }
 
@@ -260,7 +225,7 @@ impl LinkCarrier {
             remote,
             destination_receive_id: handshake.remote_receive_id,
             receiver: AsyncMutex::new(receiver),
-            target_upper,
+            pmtu: BarePmtu::new(target_upper),
         })
     }
 }
@@ -320,15 +285,6 @@ impl Link {
         carrier: LinkCarrier,
         handshake: Handshake,
     ) -> Self {
-        let bare_target_upper = match &carrier {
-            LinkCarrier::Quic => 0,
-            LinkCarrier::BareUdp { target_upper, .. } => *target_upper,
-        };
-        let bare_initial = if bare_target_upper == 0 {
-            0
-        } else {
-            crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
-        };
         let (forward_payloads, forward_receiver) = mpsc::channel(FORWARD_QUEUE_CAPACITY);
         let (capacity_events, _) = broadcast::channel(128);
         Self {
@@ -342,57 +298,11 @@ impl Link {
             connection,
             carrier,
             receive_id: handshake.local_receive_id,
-            bare_mtu: AtomicU64::new(u64::from(bare_initial)),
-            bare_target_upper,
-            pmtu: Mutex::new(PmtuState {
-                confirmed_capacity: bare_initial,
-                safe_capacity: bare_initial,
-                lower_bound: bare_initial,
-                upper_bound: bare_target_upper
-                    .saturating_sub(crate::mtu::BARE_RECEIVE_ID_LEN as u16),
-                active: None,
-                consecutive_successes: 0,
-                consecutive_failures: 0,
-                last_confirmed_at: None,
-                next_upward_reprobe_at: None,
-                capacity_generation: 1,
-                next_attempt_id: 0,
-            }),
-            pmtu_notify: Arc::new(Notify::new()),
-            pmtu_cancel: CancellationToken::new(),
-            pmtu_started: AtomicBool::new(false),
-            capacity_monitor_started: AtomicBool::new(false),
-            quic_observed_capacity: AtomicU64::new(0),
-            quic_capacity_generation: AtomicU64::new(1),
+            worker_cancel: CancellationToken::new(),
             capacity_events,
-            tx_datagrams: AtomicU64::new(0),
-            tx_bytes: AtomicU64::new(0),
-            tx_queue_drops: AtomicU64::new(0),
-            datagram_wire_oversize: AtomicU64::new(0),
-            stream_admission_rejections: AtomicU64::new(0),
-            datagram_admission_rejections: AtomicU64::new(0),
-            forward_queue_drops: AtomicU64::new(0),
-            tx_errors: AtomicU64::new(0),
-            pmtu_local_oversize: AtomicU64::new(0),
-            pmtu_queue_pressure: AtomicU64::new(0),
-            pmtu_ack_timeouts: AtomicU64::new(0),
-            pmtu_peer_teardowns: AtomicU64::new(0),
-            pmtu_protocol_errors: AtomicU64::new(0),
-            rx_datagrams: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
+            counters: LinkCounters::default(),
             fec: FecLink::new(handshake.repair_rate),
             fec_ready: AsyncMutex::new(VecDeque::new()),
-            fec_tx_repairs: AtomicU64::new(0),
-            fec_rx_sources: AtomicU64::new(0),
-            fec_rx_repairs: AtomicU64::new(0),
-            fec_recovered: AtomicU64::new(0),
-            fec_lost: AtomicU64::new(0),
-            fec_discarded: AtomicU64::new(0),
-            fec_rate_limited: AtomicU64::new(0),
-            fec_reordered: AtomicU64::new(0),
-            fec_invalid: AtomicU64::new(0),
-            fec_feedback_sent: AtomicU64::new(0),
-            fec_feedback_retries: AtomicU64::new(0),
             physical: handshake.physical,
             priority: handshake.priority,
             s0_stream_writers: Semaphore::new(8),
@@ -463,11 +373,11 @@ impl Link {
                     )
                     .await;
                     if matches!(result, Ok(Ok(()))) {
-                        link.fec_feedback_sent.fetch_add(1, Ordering::Relaxed);
+                        link.counters.fec_feedback_sent.inc();
                         retry_delay = FEC_FEEDBACK_RETRY_INITIAL;
                         continue;
                     }
-                    link.fec_feedback_retries.fetch_add(1, Ordering::Relaxed);
+                    link.counters.fec_feedback_retries.inc();
                     link.requeue_fec_report(report);
                     let delay = retry_delay;
                     retry_delay = retry_delay
@@ -694,7 +604,7 @@ impl Link {
         if let Some(limit) = limit
             && size > limit
         {
-            self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+            self.counters.datagram_wire_oversize.inc();
             return Err(CarrierError::DatagramTooLarge { size, limit });
         }
         let result = self
@@ -704,14 +614,14 @@ impl Link {
                 classify_quic_datagram_error(error, size, self.max_datagram_size().or(limit))
             });
         if matches!(result, Err(CarrierError::DatagramTooLarge { .. })) {
-            self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+            self.counters.datagram_wire_oversize.inc();
         }
         if let Err(error) = result {
-            self.tx_errors.fetch_add(1, Ordering::Relaxed);
+            self.counters.tx_errors.inc();
             return Err(error);
         }
-        self.tx_datagrams.fetch_add(1, Ordering::Relaxed);
-        self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.counters.tx_datagrams.inc();
+        self.counters.tx_bytes.add(bytes);
         Ok(())
     }
 
@@ -722,327 +632,20 @@ impl Link {
     /// receive-id when checking bare wire length.
     pub fn max_datagram_size(&self) -> Option<usize> {
         match &self.carrier {
-            LinkCarrier::Quic => self.connection.max_datagram_size(),
-            LinkCarrier::BareUdp { .. } => Some(self.bare_mtu.load(Ordering::Relaxed) as usize),
-        }
-    }
-
-    pub fn subscribe_capacity_changed(&self) -> broadcast::Receiver<LinkCapacityChanged> {
-        self.capacity_events.subscribe()
-    }
-
-    fn publish_capacity_changed(
-        &self,
-        physical_capacity: u16,
-        capacity_generation: u64,
-        reason: CapacityChangeReason,
-    ) {
-        let _ = self.capacity_events.send(LinkCapacityChanged {
-            link_instance: self.instance,
-            user_ip_capacity: u16::try_from(user_ip_capacity_from_physical_with_fec(
-                usize::from(physical_capacity),
-                self.fec.enabled,
-            ))
-            .expect("user IP capacity fits in u16"),
-            capacity_generation,
-            reason,
-        });
-    }
-
-    fn record_pmtu_failure(&self, reason: PmtuFailureReason) {
-        let counter = match reason {
-            PmtuFailureReason::LocalOversize => &self.pmtu_local_oversize,
-            PmtuFailureReason::QueuePressure => &self.pmtu_queue_pressure,
-            PmtuFailureReason::AckTimeout => &self.pmtu_ack_timeouts,
-            PmtuFailureReason::PeerTeardown => &self.pmtu_peer_teardowns,
-            PmtuFailureReason::Protocol => &self.pmtu_protocol_errors,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Returns the locally confirmed user IP capacity and semantic version.
-    /// Full QUIC carriers delegate path discovery to Quinn and treat its
-    /// application DATAGRAM limit as the Physical-frame capacity. Bare
-    /// carriers publish the confirmed Physical-frame probe after removing the
-    /// receive-id header. Both paths normalize to complete user IP bytes here.
-    pub fn confirmed_user_ip_capacity(&self) -> Option<(u16, u64)> {
-        match &self.carrier {
-            LinkCarrier::Quic => {
-                let physical_capacity = self
-                    .max_datagram_size()
-                    .and_then(|capacity| u16::try_from(capacity).ok())?;
-                let previous = self
-                    .quic_observed_capacity
-                    .swap(u64::from(physical_capacity), Ordering::AcqRel);
-                let generation = if previous != 0 && previous != u64::from(physical_capacity) {
-                    self.quic_capacity_generation
-                        .fetch_add(1, Ordering::AcqRel)
-                        .saturating_add(1)
-                } else {
-                    self.quic_capacity_generation.load(Ordering::Acquire)
-                };
-                if previous != 0 && previous != u64::from(physical_capacity) {
-                    self.publish_capacity_changed(
-                        physical_capacity,
-                        generation,
-                        CapacityChangeReason::QuicDplpmtud,
-                    );
-                }
-                Some((
-                    u16::try_from(user_ip_capacity_from_physical_with_fec(
-                        usize::from(physical_capacity),
-                        self.fec.enabled,
-                    ))
-                    .expect("user IP capacity fits in u16"),
-                    generation,
-                ))
-            }
-            LinkCarrier::BareUdp { .. } => {
-                let state = self.pmtu.lock();
-                Some((
-                    u16::try_from(user_ip_capacity_from_physical_with_fec(
-                        usize::from(state.confirmed_capacity),
-                        self.fec.enabled,
-                    ))
-                    .expect("user IP capacity fits in u16"),
-                    state.capacity_generation,
-                ))
+            LinkCarrier::Quic { .. } => self.connection.max_datagram_size(),
+            LinkCarrier::BareUdp { pmtu, .. } => {
+                Some(pmtu.capacity.load(Ordering::Relaxed) as usize)
             }
         }
     }
 
-    /// Quinn exposes DPLPMTUD changes through a polled DATAGRAM limit.  Keep
-    /// the local capacity event path independent from topology/route refresh
-    /// cadence by polling that limit with a weak Link reference.
-    pub fn take_capacity_monitor(self: &Arc<Self>) -> Option<LinkWorker> {
-        if !matches!(self.carrier, LinkCarrier::Quic)
-            || self.capacity_monitor_started.swap(true, Ordering::AcqRel)
-        {
-            return None;
-        }
-        let weak = Arc::downgrade(self);
-        let cancellation = self.pmtu_cancel.clone();
-        Some(Box::pin(async move {
-            loop {
-                let Some(link) = weak.upgrade() else { return };
-                let _ = link.confirmed_user_ip_capacity();
-                drop(link);
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                }
-            }
-        }))
-    }
-
-    /// Start the RFC-0014 authenticated binary-search probe loop. The PMTU
-    /// state remains in Physical-frame units internally; Link capacity
-    /// publication converts it to complete user IP bytes, while the four-byte
-    /// bare receive-id header is only added on the wire.
-    pub fn take_bare_pmtu_worker(self: &Arc<Self>) -> Option<LinkWorker> {
-        if !matches!(self.carrier, LinkCarrier::BareUdp { .. }) {
-            return None;
-        }
-        if self.pmtu_started.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        let weak = Arc::downgrade(self);
-        let cancellation = self.pmtu_cancel.clone();
-        Some(Box::pin(async move {
-            loop {
-                let Some(link) = weak.upgrade() else { return };
-                let target = {
-                    let state = link.pmtu.lock();
-                    Some(if state.confirmed_capacity < state.upper_bound {
-                        // A downward failure keeps the historical lower
-                        // bound for future recovery, but that bound may now
-                        // be below the current confirmed capacity.  Never
-                        // probe below confirmed: doing so would make the
-                        // binary search repeat a smaller, already-known
-                        // value forever instead of testing recovery above it.
-                        let lower_bound = state.lower_bound.max(state.confirmed_capacity);
-                        lower_bound.saturating_add(
-                            state
-                                .upper_bound
-                                .saturating_sub(lower_bound)
-                                .saturating_add(1)
-                                / 2,
-                        )
-                    } else if state.confirmed_capacity >= state.safe_capacity {
-                        // Downward checks have a short cadence.  They are
-                        // intentionally separate from the long upward
-                        // hysteresis so a carrier failure tightens the
-                        // software budget promptly.  Keep probing at the
-                        // safe floor too: once a path recovers, the success
-                        // branch below reopens the upward search window.
-                        state.confirmed_capacity
-                    } else {
-                        0
-                    })
-                };
-                let Some(target) = target.filter(|target| *target > 0) else {
-                    tokio::select! {
-                        _ = cancellation.cancelled() => return,
-                        _ = link.connection.closed() => return,
-                        _ = tokio::time::sleep(Duration::from_secs(600)) => {}
-                    }
-                    continue;
-                };
-
-                let mut succeeded = false;
-                for _ in 0..3 {
-                    let mut id = [0; 8];
-                    getrandom::fill(&mut id).expect("OS random source unavailable");
-                    let probe_id = u64::from_be_bytes(id);
-                    let attempt_id = {
-                        let mut state = link.pmtu.lock();
-                        state.next_attempt_id = state.next_attempt_id.saturating_add(1).max(1);
-                        let attempt_id = state.next_attempt_id;
-                        state.active = Some(ProbeInFlight {
-                            attempt_id,
-                            probe_id,
-                            target,
-                            deadline: Instant::now() + Duration::from_secs(3),
-                            acknowledged: false,
-                        });
-                        attempt_id
-                    };
-                    let target_len = target.saturating_add(4);
-                    let padding = vec![0; usize::from(target_len).saturating_sub(39)];
-                    let send_result = link.send_physical(PhysicalPayload::Probe {
-                        probe_id,
-                        target_len,
-                        padding,
-                    });
-                    if let Err(error) = &send_result {
-                        link.record_pmtu_failure(classify_pmtu_failure(error));
-                    }
-                    if send_result.is_ok() {
-                        tokio::select! {
-                            _ = cancellation.cancelled() => return,
-                            _ = link.connection.closed() => return,
-                            _ = link.pmtu_notify.notified() => {}
-                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                        }
-                    }
-                    let mut state = link.pmtu.lock();
-                    succeeded = send_result.is_ok()
-                        && state.active.as_ref().is_some_and(|active| {
-                            active.attempt_id == attempt_id && active.acknowledged
-                        });
-                    let failure_reason = if succeeded {
-                        None
-                    } else if let Err(error) = &send_result {
-                        Some(classify_pmtu_failure(error))
-                    } else {
-                        Some(PmtuFailureReason::AckTimeout)
-                    };
-                    if let Some(reason) = failure_reason {
-                        if matches!(reason, PmtuFailureReason::AckTimeout) && send_result.is_ok() {
-                            link.record_pmtu_failure(reason);
-                        }
-                        if state
-                            .active
-                            .as_ref()
-                            .is_some_and(|active| active.attempt_id == attempt_id)
-                        {
-                            state.active = None;
-                        }
-                        if !pmtu_should_retry_candidate(failure_reason) {
-                            if let Some((capacity, generation)) =
-                                tighten_pmtu_after_failure(&mut state, target, Instant::now())
-                            {
-                                link.bare_mtu.store(u64::from(capacity), Ordering::Release);
-                                link.publish_capacity_changed(
-                                    capacity,
-                                    generation,
-                                    CapacityChangeReason::ProbeDecreased,
-                                );
-                            }
-                            break;
-                        }
-                        if !matches!(
-                            reason,
-                            PmtuFailureReason::LocalOversize | PmtuFailureReason::AckTimeout
-                        ) {
-                            state.consecutive_successes = 0;
-                            state.consecutive_failures = 0;
-                            if matches!(reason, PmtuFailureReason::PeerTeardown) {
-                                // Do not keep the Link alive while a closed
-                                // carrier is being retried. Returning drops
-                                // the task's temporary strong reference; the
-                                // Link destructor then cancels this worker.
-                                drop(state);
-                                drop(link);
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                    if state
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.attempt_id == attempt_id)
-                    {
-                        state.active = None;
-                    }
-                    if succeeded {
-                        if let Some((capacity, generation)) = apply_pmtu_success(
-                            &mut state,
-                            target,
-                            link.bare_target_upper,
-                            Instant::now(),
-                        ) {
-                            link.bare_mtu.store(u64::from(capacity), Ordering::Release);
-                            link.publish_capacity_changed(
-                                capacity,
-                                generation,
-                                CapacityChangeReason::ProbeConfirmed,
-                            );
-                        }
-                        break;
-                    }
-                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-                    state.consecutive_successes = 0;
-                    if let Some((capacity, generation)) =
-                        tighten_pmtu_after_failure(&mut state, target, Instant::now())
-                    {
-                        link.bare_mtu.store(u64::from(capacity), Ordering::Release);
-                        link.publish_capacity_changed(
-                            capacity,
-                            generation,
-                            CapacityChangeReason::ProbeDecreased,
-                        );
-                    }
-                }
-                if !succeeded {
-                    let mut state = link.pmtu.lock();
-                    state.upper_bound = state.upper_bound.max(state.confirmed_capacity);
-                }
-                let short_cooldown = {
-                    let state = link.pmtu.lock();
-                    target == state.confirmed_capacity
-                };
-                tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    _ = link.connection.closed() => return,
-                    _ = tokio::time::sleep(if short_cooldown {
-                        Duration::from_secs(5)
-                    } else {
-                        Duration::from_millis(50)
-                    }) => {}
-                }
-            }
-        }))
-    }
     pub async fn recv_datagram(&self) -> Result<impl AsRef<[u8]>, CarrierError> {
         // Quinn already returns an owned `Bytes`. Keep that ownership through
         // physical AEAD parsing instead of copying every DATAGRAM into a new
         // Vec before the frame is authenticated.
         let packet = self.connection.read_datagram().await?;
-        self.rx_datagrams.fetch_add(1, Ordering::Relaxed);
-        self.rx_bytes
-            .fetch_add(packet.len() as u64, Ordering::Relaxed);
+        self.counters.rx_datagrams.inc();
+        self.counters.rx_bytes.add(packet.len() as u64);
         Ok(packet)
     }
     /// Seal and transmit a versioned physical-link payload. All overlay
@@ -1067,7 +670,7 @@ impl Link {
         match self.preflight_wire_size(&payload) {
             Ok(()) => {}
             Err(error @ CarrierError::DatagramTooLarge { .. }) => {
-                self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+                self.counters.datagram_wire_oversize.inc();
                 return Err(error);
             }
             Err(error) => return Err(error),
@@ -1080,9 +683,8 @@ impl Link {
             | PhysicalPayload::Forward(_) => PriorityClass::D2,
         };
         if !self.priority.try_admit_datagram(class) {
-            self.tx_queue_drops.fetch_add(1, Ordering::Relaxed);
-            self.datagram_admission_rejections
-                .fetch_add(1, Ordering::Relaxed);
+            self.counters.tx_queue_drops.inc();
+            self.counters.datagram_admission_rejections.inc();
             return Err(CarrierError::AdmissionRejected);
         }
         let frame = self
@@ -1090,11 +692,12 @@ impl Link {
             .seal(&payload)
             .map_err(|e| CarrierError::Protocol(e.to_string()))?;
         match &self.carrier {
-            LinkCarrier::Quic => self.send_datagram(frame)?,
+            LinkCarrier::Quic { .. } => self.send_datagram(frame)?,
             LinkCarrier::BareUdp {
                 socket,
                 remote,
                 destination_receive_id,
+                pmtu,
                 ..
             } => {
                 let mut wire = Vec::with_capacity(frame.len() + 4);
@@ -1103,18 +706,8 @@ impl Link {
                 wire.extend_from_slice(&frame[1..]);
                 let wire_limit = match &payload {
                     PhysicalPayload::Probe { target_len, .. } => {
-                        let target_len = usize::from(*target_len);
-                        if target_len < 39 || target_len > usize::from(self.bare_target_upper) {
-                            return Err(CarrierError::Protocol(
-                                "PMTU probe target is outside the link bounds".into(),
-                            ));
-                        }
-                        if wire.len() != target_len {
-                            return Err(CarrierError::Protocol(
-                                "PMTU probe length does not match target".into(),
-                            ));
-                        }
-                        usize::from(self.bare_target_upper)
+                        pmtu.check_probe(*target_len, wire.len())?;
+                        usize::from(pmtu.target_upper)
                     }
                     _ => self
                         .max_datagram_size()
@@ -1122,7 +715,7 @@ impl Link {
                         .unwrap_or(usize::MAX),
                 };
                 if wire.len() > wire_limit {
-                    self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+                    self.counters.datagram_wire_oversize.inc();
                     return Err(CarrierError::DatagramTooLarge {
                         size: wire.len(),
                         limit: wire_limit,
@@ -1131,7 +724,7 @@ impl Link {
                 match socket.send(*remote, &wire) {
                     Ok(_) => {}
                     Err(CarrierError::LocalIo(errno)) if is_local_oversize_errno(errno) => {
-                        self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+                        self.counters.datagram_wire_oversize.inc();
                         return Err(CarrierError::DatagramTooLarge {
                             size: wire.len(),
                             limit: self
@@ -1141,7 +734,7 @@ impl Link {
                         });
                     }
                     Err(CarrierError::Protocol(message)) if is_local_oversize_message(&message) => {
-                        self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+                        self.counters.datagram_wire_oversize.inc();
                         return Err(CarrierError::DatagramTooLarge {
                             size: wire.len(),
                             limit: self
@@ -1156,15 +749,14 @@ impl Link {
                     Err(error) => return Err(error),
                 }
 
-                self.tx_datagrams.fetch_add(1, Ordering::Relaxed);
-                self.tx_bytes
-                    .fetch_add(wire.len() as u64, Ordering::Relaxed);
+                self.counters.tx_datagrams.inc();
+                self.counters.tx_bytes.add(wire.len() as u64);
             }
         }
         self.last_tx_millis
             .store(monotonic_millis(), Ordering::Relaxed);
         if matches!(&payload, PhysicalPayload::FecRepair { .. }) {
-            self.fec_tx_repairs.fetch_add(1, Ordering::Relaxed);
+            self.counters.fec_tx_repairs.inc();
         }
         Ok(())
     }
@@ -1174,21 +766,10 @@ impl Link {
             .wire_len()
             .map_err(|error| CarrierError::Protocol(error.to_string()))?;
         let wire_limit = match (&self.carrier, payload) {
-            (LinkCarrier::Quic, _) => self.max_datagram_size().unwrap_or(usize::MAX),
-            (LinkCarrier::BareUdp { .. }, PhysicalPayload::Probe { target_len, .. }) => {
-                let target_len = usize::from(*target_len);
-                if target_len < 39 || target_len > usize::from(self.bare_target_upper) {
-                    return Err(CarrierError::Protocol(
-                        "PMTU probe target is outside the link bounds".into(),
-                    ));
-                }
-                let wire_len = physical_len.saturating_add(4);
-                if wire_len != target_len {
-                    return Err(CarrierError::Protocol(
-                        "PMTU probe length does not match target".into(),
-                    ));
-                }
-                usize::from(self.bare_target_upper)
+            (LinkCarrier::Quic { .. }, _) => self.max_datagram_size().unwrap_or(usize::MAX),
+            (LinkCarrier::BareUdp { pmtu, .. }, PhysicalPayload::Probe { target_len, .. }) => {
+                pmtu.check_probe(*target_len, physical_len.saturating_add(4))?;
+                usize::from(pmtu.target_upper)
             }
             (LinkCarrier::BareUdp { .. }, _) => self
                 .max_datagram_size()
@@ -1227,8 +808,8 @@ impl Link {
             if let Some(frame) = self.fec_ready.lock().await.pop_front() {
                 return Ok(PhysicalPayload::Forward(frame));
             }
-            let (opened, bare_wire_len) = match &self.carrier {
-                LinkCarrier::Quic => {
+            let (opened, bare) = match &self.carrier {
+                LinkCarrier::Quic { .. } => {
                     // Quinn returns an owned Bytes buffer. Authenticate it
                     // directly instead of copying it into a Vec before
                     // PhysicalSession reconstructs the forward frame.
@@ -1236,7 +817,10 @@ impl Link {
                     (self.physical.open(frame.as_ref()), None)
                 }
                 LinkCarrier::BareUdp {
-                    remote, receiver, ..
+                    remote,
+                    receiver,
+                    pmtu,
+                    ..
                 } => {
                     let mut receiver = receiver.lock().await;
                     let datagram = tokio::select! {
@@ -1252,10 +836,9 @@ impl Link {
                     let mut frame = Vec::with_capacity(datagram.frame.len() - 4);
                     frame.push(datagram.frame[0]);
                     frame.extend_from_slice(&datagram.frame[5..]);
-                    self.rx_datagrams.fetch_add(1, Ordering::Relaxed);
-                    self.rx_bytes
-                        .fetch_add(datagram.frame.len() as u64, Ordering::Relaxed);
-                    (self.physical.open(&frame), Some(wire_len))
+                    self.counters.rx_datagrams.inc();
+                    self.counters.rx_bytes.add(datagram.frame.len() as u64);
+                    (self.physical.open(&frame), Some((pmtu, wire_len)))
                 }
             };
             match opened {
@@ -1274,11 +857,10 @@ impl Link {
                             probe_id,
                             target_len,
                             ..
-                        } if bare_wire_len.is_some() => {
-                            let valid = *target_len >= 39
-                                && *target_len <= self.bare_target_upper
-                                && bare_wire_len == Some(usize::from(*target_len));
-                            if valid {
+                        } => {
+                            if let Some((pmtu, wire_len)) = bare
+                                && pmtu.check_probe(*target_len, wire_len).is_ok()
+                            {
                                 match self.send_physical(PhysicalPayload::ProbeAck {
                                     probe_id: *probe_id,
                                     target_len: *target_len,
@@ -1296,19 +878,10 @@ impl Link {
                         PhysicalPayload::ProbeAck {
                             probe_id,
                             target_len,
-                        } if bare_wire_len.is_some() => {
-                            let mut state = self.pmtu.lock();
-                            if let Some(active) = &mut state.active
-                                && active.probe_id == *probe_id
-                                && active.target.saturating_add(4) == *target_len
-                                && Instant::now() <= active.deadline
-                            {
-                                active.acknowledged = true;
-                                self.pmtu_notify.notify_one();
+                        } => {
+                            if let Some((pmtu, _)) = bare {
+                                pmtu.acknowledge(*probe_id, *target_len);
                             }
-                            continue;
-                        }
-                        PhysicalPayload::Probe { .. } | PhysicalPayload::ProbeAck { .. } => {
                             continue;
                         }
                         PhysicalPayload::FecSource {
@@ -1317,21 +890,20 @@ impl Link {
                             frame,
                         } => {
                             if !self.fec.enabled {
-                                self.fec_invalid.fetch_add(1, Ordering::Relaxed);
+                                self.counters.fec_invalid.inc();
                                 continue;
                             }
                             match self.fec.receive_source(*transmission_sequence, *esi, frame) {
                                 Ok(delivery) => {
-                                    self.record_fec_delivery(&delivery);
-                                    self.fec_reordered
-                                        .store(self.fec.reordered(), Ordering::Relaxed);
+                                    self.counters.record_fec_delivery(&delivery);
+                                    self.counters.fec_reordered.set(self.fec.reordered());
                                     self.enqueue_fec_frames(
                                         delivery.frames.into_iter().map(|item| item.frame),
                                     )
                                     .await;
                                 }
                                 Err(_) => {
-                                    self.fec_invalid.fetch_add(1, Ordering::Relaxed);
+                                    self.counters.fec_invalid.inc();
                                 }
                             }
                             if let Some(frame) = self.fec_ready.lock().await.pop_front() {
@@ -1347,10 +919,10 @@ impl Link {
                             vector,
                         } => {
                             if !self.fec.enabled {
-                                self.fec_invalid.fetch_add(1, Ordering::Relaxed);
+                                self.counters.fec_invalid.inc();
                                 continue;
                             }
-                            self.fec_rx_repairs.fetch_add(1, Ordering::Relaxed);
+                            self.counters.fec_rx_repairs.inc();
                             match self.fec.receive_repair(
                                 *transmission_sequence,
                                 *rid,
@@ -1359,26 +931,23 @@ impl Link {
                                 vector,
                             ) {
                                 Ok(RepairReceive::Accepted(delivery)) => {
-                                    self.record_fec_delivery(&delivery);
-                                    self.fec_reordered
-                                        .store(self.fec.reordered(), Ordering::Relaxed);
+                                    self.counters.record_fec_delivery(&delivery);
+                                    self.counters.fec_reordered.set(self.fec.reordered());
                                     self.enqueue_fec_frames(
                                         delivery.frames.into_iter().map(|item| item.frame),
                                     )
                                     .await;
                                 }
                                 Ok(RepairReceive::Discarded) => {
-                                    self.fec_discarded.fetch_add(1, Ordering::Relaxed);
-                                    self.fec_reordered
-                                        .store(self.fec.reordered(), Ordering::Relaxed);
+                                    self.counters.fec_discarded.inc();
+                                    self.counters.fec_reordered.set(self.fec.reordered());
                                 }
                                 Ok(RepairReceive::RateLimited) => {
-                                    self.fec_rate_limited.fetch_add(1, Ordering::Relaxed);
-                                    self.fec_reordered
-                                        .store(self.fec.reordered(), Ordering::Relaxed);
+                                    self.counters.fec_rate_limited.inc();
+                                    self.counters.fec_reordered.set(self.fec.reordered());
                                 }
                                 Err(_) => {
-                                    self.fec_invalid.fetch_add(1, Ordering::Relaxed);
+                                    self.counters.fec_invalid.inc();
                                 }
                             }
                             if let Some(frame) = self.fec_ready.lock().await.pop_front() {
@@ -1399,24 +968,6 @@ impl Link {
                             "physical payload rejected (further rejections are rate-limited)"
                         );
                     }
-                }
-            }
-        }
-    }
-
-    fn record_fec_delivery(&self, delivery: &crate::fec::Delivery) {
-        if delivery.discarded {
-            self.fec_discarded.fetch_add(1, Ordering::Relaxed);
-        }
-        self.fec_lost
-            .fetch_add(delivery.lost.len() as u64, Ordering::Relaxed);
-        for frame in &delivery.frames {
-            match frame.origin {
-                crate::fec::DeliveryOrigin::Source => {
-                    self.fec_rx_sources.fetch_add(1, Ordering::Relaxed);
-                }
-                crate::fec::DeliveryOrigin::Recovered => {
-                    self.fec_recovered.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -1453,16 +1004,15 @@ impl Link {
             })
             .unwrap_or(usize::MAX);
         if wire_len > wire_limit {
-            self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+            self.counters.datagram_wire_oversize.inc();
             return Err(CarrierError::DatagramTooLarge {
                 size: wire_len,
                 limit: wire_limit,
             });
         }
         if !self.priority.try_admit_datagram(PriorityClass::D2) {
-            self.tx_queue_drops.fetch_add(1, Ordering::Relaxed);
-            self.datagram_admission_rejections
-                .fetch_add(1, Ordering::Relaxed);
+            self.counters.tx_queue_drops.inc();
+            self.counters.datagram_admission_rejections.inc();
             return Err(CarrierError::AdmissionRejected);
         }
         let frame = self
@@ -1470,7 +1020,7 @@ impl Link {
             .seal_forward(frame)
             .map_err(|e| CarrierError::Protocol(e.to_string()))?;
         let sent = match &self.carrier {
-            LinkCarrier::Quic => self.send_datagram(frame),
+            LinkCarrier::Quic { .. } => self.send_datagram(frame),
             LinkCarrier::BareUdp {
                 socket,
                 remote,
@@ -1483,20 +1033,19 @@ impl Link {
                 wire.extend_from_slice(&frame[1..]);
                 match socket.send(*remote, &wire) {
                     Ok(_) => {
-                        self.tx_datagrams.fetch_add(1, Ordering::Relaxed);
-                        self.tx_bytes
-                            .fetch_add(wire.len() as u64, Ordering::Relaxed);
+                        self.counters.tx_datagrams.inc();
+                        self.counters.tx_bytes.add(wire.len() as u64);
                         Ok(())
                     }
                     Err(CarrierError::LocalIo(errno)) if is_local_oversize_errno(errno) => {
-                        self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+                        self.counters.datagram_wire_oversize.inc();
                         Err(CarrierError::DatagramTooLarge {
                             size: wire.len(),
                             limit: wire_limit,
                         })
                     }
                     Err(CarrierError::Protocol(message)) if is_local_oversize_message(&message) => {
-                        self.datagram_wire_oversize.fetch_add(1, Ordering::Relaxed);
+                        self.counters.datagram_wire_oversize.inc();
                         Err(CarrierError::DatagramTooLarge {
                             size: wire.len(),
                             limit: wire_limit,
@@ -1528,8 +1077,7 @@ impl Link {
     }
     /// Record payloads skipped by a bounded forward subscriber queue.
     pub fn record_forward_queue_drop(&self, skipped: u64) {
-        self.forward_queue_drops
-            .fetch_add(skipped, Ordering::Relaxed);
+        self.counters.forward_queue_drops.add(skipped);
     }
     pub fn tx_idle_for(&self) -> Duration {
         Duration::from_millis(
@@ -1563,39 +1111,12 @@ impl Link {
     pub fn metrics(&self) -> LinkMetrics {
         let (fec_loss_ppm, fec_loss_samples) = self.fec.loss_metrics();
         LinkMetrics {
-            tx_datagrams: self.tx_datagrams.load(Ordering::Relaxed),
-            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
-            rx_datagrams: self.rx_datagrams.load(Ordering::Relaxed),
-            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             datagram_max_size: self.max_datagram_size().unwrap_or_default() as u64,
-            datagram_queue_drops: self.tx_queue_drops.load(Ordering::Relaxed),
-            datagram_wire_oversize: self.datagram_wire_oversize.load(Ordering::Relaxed),
-            stream_admission_rejections: self.stream_admission_rejections.load(Ordering::Relaxed),
-            datagram_admission_rejections: self
-                .datagram_admission_rejections
-                .load(Ordering::Relaxed),
-            forward_queue_drops: self.forward_queue_drops.load(Ordering::Relaxed),
-            datagram_send_errors: self.tx_errors.load(Ordering::Relaxed),
-            pmtu_local_oversize: self.pmtu_local_oversize.load(Ordering::Relaxed),
-            pmtu_queue_pressure: self.pmtu_queue_pressure.load(Ordering::Relaxed),
-            pmtu_ack_timeouts: self.pmtu_ack_timeouts.load(Ordering::Relaxed),
-            pmtu_peer_teardowns: self.pmtu_peer_teardowns.load(Ordering::Relaxed),
-            pmtu_protocol_errors: self.pmtu_protocol_errors.load(Ordering::Relaxed),
             fec_enabled: self.fec.enabled,
             fec_repair_rate_milli: self.fec_repair_rate_milli(),
             fec_loss_ppm,
             fec_loss_samples,
-            fec_tx_repairs: self.fec_tx_repairs.load(Ordering::Relaxed),
-            fec_rx_sources: self.fec_rx_sources.load(Ordering::Relaxed),
-            fec_rx_repairs: self.fec_rx_repairs.load(Ordering::Relaxed),
-            fec_recovered: self.fec_recovered.load(Ordering::Relaxed),
-            fec_lost: self.fec_lost.load(Ordering::Relaxed),
-            fec_discarded: self.fec_discarded.load(Ordering::Relaxed),
-            fec_rate_limited: self.fec_rate_limited.load(Ordering::Relaxed),
-            fec_reordered: self.fec_reordered.load(Ordering::Relaxed),
-            fec_invalid: self.fec_invalid.load(Ordering::Relaxed),
-            fec_feedback_sent: self.fec_feedback_sent.load(Ordering::Relaxed),
-            fec_feedback_retries: self.fec_feedback_retries.load(Ordering::Relaxed),
+            ..self.counters.snapshot()
         }
     }
     pub async fn send_control(
@@ -1616,8 +1137,7 @@ impl Link {
             _ = self.connection.closed() => return Err(CarrierError::EndpointClosed),
         };
         if !admitted {
-            self.stream_admission_rejections
-                .fetch_add(1, Ordering::Relaxed);
+            self.counters.stream_admission_rejections.inc();
             return Err(CarrierError::AdmissionRejected);
         }
         let recovery = matches!(
@@ -1912,7 +1432,10 @@ mod tests {
     };
     use fec_link::FEC_READY_CAPACITY;
 
-    async fn join_task<T>(mut task: tokio::task::JoinHandle<T>, label: &str) -> Result<(), String> {
+    pub(super) async fn join_task<T>(
+        mut task: tokio::task::JoinHandle<T>,
+        label: &str,
+    ) -> Result<(), String> {
         match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => Err(format!("{label} panicked: {error}")),
@@ -2341,6 +1864,13 @@ mod tests {
         assert!(forwarded.verify().is_ok());
     }
 
+    pub(super) fn bare_pmtu(link: &Link) -> &BarePmtu {
+        match &link.carrier {
+            LinkCarrier::BareUdp { pmtu, .. } => pmtu,
+            LinkCarrier::Quic { .. } => panic!("full QUIC Links have no bare PMTU state"),
+        }
+    }
+
     pub(super) fn accepting_peers(
         name: &str,
         key: &ed25519_dalek::SigningKey,
@@ -2438,13 +1968,13 @@ mod tests {
         let _subscription = link.subscribe_capacity_changed();
 
         for reason in [
-            PmtuFailureReason::LocalOversize,
-            PmtuFailureReason::QueuePressure,
-            PmtuFailureReason::AckTimeout,
-            PmtuFailureReason::PeerTeardown,
-            PmtuFailureReason::Protocol,
+            pmtu::PmtuFailureReason::LocalOversize,
+            pmtu::PmtuFailureReason::QueuePressure,
+            pmtu::PmtuFailureReason::AckTimeout,
+            pmtu::PmtuFailureReason::PeerTeardown,
+            pmtu::PmtuFailureReason::Protocol,
         ] {
-            link.record_pmtu_failure(reason);
+            link.counters.record_pmtu_failure(reason);
         }
         let metrics = link.metrics();
         assert_eq!(metrics.pmtu_local_oversize, 1);
@@ -2711,10 +2241,10 @@ mod tests {
             .connect(addr, "server", &server_public, &client_key, 0)
             .await
             .unwrap();
-        assert_eq!(link.bare_target_upper, 1_452);
-        assert_eq!(link.pmtu.lock().upper_bound, 1_448);
+        assert_eq!(bare_pmtu(&link).target_upper, 1_452);
+        assert_eq!(bare_pmtu(&link).state.lock().upper_bound, 1_448);
         let accepted = server_task.await.unwrap();
-        assert_eq!(accepted.bare_target_upper, 1_452);
+        assert_eq!(bare_pmtu(&accepted).target_upper, 1_452);
         link.close("test shutdown");
         accepted.close("test shutdown");
     }
@@ -2722,7 +2252,7 @@ mod tests {
     /// Authenticated bare-UDP link pair used by the PMTU and tail-worker
     /// tests. Returns the client link, the accepted server link, the client
     /// bare socket (for raw crafted frames), and the server address.
-    async fn bare_quic_link_pair(
+    pub(super) async fn bare_quic_link_pair(
         repair_rate: u16,
     ) -> (Arc<Link>, Arc<Link>, Arc<BareEndpoint>, SocketAddr) {
         let pair = crate::test_support::LinkPairSpec {
@@ -2741,7 +2271,7 @@ mod tests {
 
     /// Authenticated full-QUIC link pair (no bare carrier) used by the FEC
     /// worker and capacity-monitor tests.
-    async fn full_quic_link_pair(repair_rate: u16) -> (Arc<Link>, Arc<Link>) {
+    pub(super) async fn full_quic_link_pair(repair_rate: u16) -> (Arc<Link>, Arc<Link>) {
         let pair = crate::test_support::LinkPairSpec {
             protocol: CarrierProtocol::QuicFull,
             repair_rate,
@@ -2852,7 +2382,7 @@ mod tests {
         assert!(link.fec.is_data_degraded());
         // Shrink the confirmed budget so every recovery probe batch is
         // rejected locally with DatagramTooLarge before it reaches the socket.
-        link.bare_mtu.store(1, Ordering::Relaxed);
+        bare_pmtu(&link).capacity.store(1, Ordering::Relaxed);
         let rejected_before = link.metrics().datagram_wire_oversize;
         let worker = tokio::spawn(link.take_fec_recovery_worker().unwrap());
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2880,7 +2410,7 @@ mod tests {
         link.fec.force_tail_idle_for_test();
         // Every tail flush attempt is rejected locally as oversize, so the
         // repairs stay pending and the worker retries with bounded backoff.
-        link.bare_mtu.store(1, Ordering::Relaxed);
+        bare_pmtu(&link).capacity.store(1, Ordering::Relaxed);
         let rejected_before = link.metrics().datagram_wire_oversize;
         let worker = tokio::spawn(link.take_fec_tail_worker().unwrap());
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2920,146 +2450,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bare_pmtu_worker_tightens_capacity_after_unanswered_probes() {
-        let (link, accepted, ..) = bare_quic_link_pair(0).await;
-        // Nobody runs the server physical receiver, so probes go unanswered.
-        // Pin the probe target at the confirmed capacity so the timeout
-        // tightens the confirmed budget and publishes a decrease.
-        {
-            let mut state = link.pmtu.lock();
-            state.upper_bound = state.confirmed_capacity;
-        }
-        let mut capacity_events = link.subscribe_capacity_changed();
-        tokio::time::pause();
-        let worker = tokio::spawn(link.take_bare_pmtu_worker().unwrap());
-        for _ in 0..20 {
-            if link.metrics().pmtu_ack_timeouts >= 1 {
-                break;
-            }
-            tokio::time::advance(Duration::from_millis(200)).await;
-            tokio::task::yield_now().await;
-        }
-        assert!(link.metrics().pmtu_ack_timeouts >= 1);
-        let event = capacity_events
-            .try_recv()
-            .expect("an unanswered probe at the confirmed capacity publishes a decrease");
-        assert_eq!(event.reason, CapacityChangeReason::ProbeDecreased);
-        assert_eq!(event.capacity_generation, 2);
-        link.pmtu_cancel.cancel();
-        tokio::time::resume();
-        join_task(worker, "bare PMTU worker").await.unwrap();
-        link.close("test shutdown");
-        accepted.close("test shutdown");
-    }
-
-    #[tokio::test]
-    async fn bare_pmtu_worker_confirms_capacity_after_acknowledged_probes() {
-        let (link, accepted, ..) = bare_quic_link_pair(0).await;
-        let server_receiver = {
-            let accepted = accepted.clone();
-            tokio::spawn(async move { while accepted.recv_physical().await.is_ok() {} })
-        };
-        let client_receiver = {
-            let link = link.clone();
-            tokio::spawn(async move { while link.recv_physical().await.is_ok() {} })
-        };
-        let (_, initial_generation) = link.confirmed_user_ip_capacity().unwrap();
-        let worker = tokio::spawn(link.take_bare_pmtu_worker().unwrap());
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let (_, generation) = link.confirmed_user_ip_capacity().unwrap();
-        assert!(
-            generation > initial_generation,
-            "acknowledged probes raise the confirmed capacity"
-        );
-        link.pmtu_cancel.cancel();
-        join_task(worker, "bare PMTU worker").await.unwrap();
-        link.close("test shutdown");
-        accepted.close("test shutdown");
-        server_receiver.abort();
-        client_receiver.abort();
-        let _ = server_receiver.await;
-        let _ = client_receiver.await;
-    }
-
-    #[tokio::test]
-    async fn bare_pmtu_worker_idles_when_confirmed_capacity_is_below_the_safe_floor() {
-        let (link, accepted, ..) = bare_quic_link_pair(0).await;
-        // confirmed >= upper_bound selects the downward-check branch, but
-        // confirmed < safe_capacity leaves no useful target: the worker must
-        // idle instead of probing below the safe floor.
-        {
-            let mut state = link.pmtu.lock();
-            state.confirmed_capacity = 1_468;
-            state.upper_bound = 1_468;
-            state.safe_capacity = 1_472;
-        }
-        let sent_before = link.metrics().tx_datagrams;
-        let worker = tokio::spawn(link.take_bare_pmtu_worker().unwrap());
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert_eq!(link.metrics().tx_datagrams, sent_before);
-        assert!(!worker.is_finished());
-        link.pmtu_cancel.cancel();
-        join_task(worker, "bare PMTU worker").await.unwrap();
-        link.close("test shutdown");
-        accepted.close("test shutdown");
-    }
-
-    #[tokio::test]
-    async fn bare_pmtu_worker_retries_protocol_failures_without_stopping() {
-        let (link, accepted, ..) = bare_quic_link_pair(0).await;
-        // An upper bound beyond the link's probe ceiling makes every probe
-        // fail its bounds check: a local protocol failure that must be
-        // retried, never mistaken for a peer teardown.
-        link.pmtu.lock().upper_bound = 2_000;
-        let worker = tokio::spawn(link.take_bare_pmtu_worker().unwrap());
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let metrics = link.metrics();
-        assert!(metrics.pmtu_protocol_errors >= 3);
-        assert_eq!(metrics.pmtu_peer_teardowns, 0);
-        assert!(!worker.is_finished());
-        link.pmtu_cancel.cancel();
-        join_task(worker, "bare PMTU worker").await.unwrap();
-        link.close("test shutdown");
-        accepted.close("test shutdown");
-    }
-
-    #[tokio::test]
-    async fn quic_capacity_changes_publish_events_and_the_monitor_observes_the_limit() {
-        let (link, accepted) = full_quic_link_pair(0).await;
-        let mut events = link.subscribe_capacity_changed();
-        let (capacity, generation) = link.confirmed_user_ip_capacity().unwrap();
-        assert_eq!(generation, 1);
-        // Simulate Quinn's DPLPMTUD reporting a different DATAGRAM limit: the
-        // previously observed value no longer matches the current limit.
-        link.quic_observed_capacity.store(1, Ordering::Relaxed);
-        let (same_capacity, bumped) = link.confirmed_user_ip_capacity().unwrap();
-        assert_eq!(same_capacity, capacity);
-        assert_eq!(bumped, 2);
-        let event = events
-            .try_recv()
-            .expect("a capacity change is published to subscribers");
-        assert_eq!(event.link_instance, link.instance());
-        assert_eq!(event.user_ip_capacity, capacity);
-        assert_eq!(event.capacity_generation, 2);
-        assert_eq!(event.reason, CapacityChangeReason::QuicDplpmtud);
-
-        let monitor = tokio::spawn(link.take_capacity_monitor().unwrap());
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        // The monitor keeps polling the stable limit without republishing.
-        assert!(!monitor.is_finished());
-        assert!(events.try_recv().is_err());
-        link.pmtu_cancel.cancel();
-        join_task(monitor, "capacity monitor").await.unwrap();
-        link.close("test shutdown");
-        accepted.close("test shutdown");
-    }
-
-    #[tokio::test]
     async fn bare_send_forward_maps_local_oversize_errno_to_a_budget_error() {
         let (link, accepted, ..) = bare_quic_link_pair(0).await;
         // Inflate the confirmed budget so the frame passes the local size
         // checks and the kernel is the one to reject the oversize datagram.
-        link.bare_mtu.store(100_000, Ordering::Relaxed);
+        bare_pmtu(&link).capacity.store(100_000, Ordering::Relaxed);
         let rejected_before = link.metrics().datagram_wire_oversize;
         let frame = vec![0x55; 70_000];
         assert!(matches!(
@@ -3074,7 +2469,7 @@ mod tests {
     #[tokio::test]
     async fn bare_fec_source_send_maps_local_oversize_errno_to_a_budget_error() {
         let (link, accepted, ..) = bare_quic_link_pair(1_000).await;
-        link.bare_mtu.store(100_000, Ordering::Relaxed);
+        bare_pmtu(&link).capacity.store(100_000, Ordering::Relaxed);
         let rejected_before = link.metrics().datagram_wire_oversize;
         assert!(matches!(
             link.send_physical(PhysicalPayload::FecSource {

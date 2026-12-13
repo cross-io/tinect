@@ -573,43 +573,52 @@ mod tests {
         assert_eq!(allocate_id(&mut next, template, |_| true), None);
     }
 
+    /// Fills the table to capacity with flows expiring at `expires`.
+    fn fill(table: &ReturnFlowTable, link: &LinkRef, circuit_id: CircuitId, expires: Instant) {
+        let mut state = table.state.lock();
+        for index in 0..MAX_RETURN_FLOWS {
+            state.reverse.insert(
+                FlowTuple {
+                    remote: "192.0.2.1".parse().unwrap(),
+                    local: "198.18.0.1".parse().unwrap(),
+                    protocol: 17,
+                    remote_id: 1,
+                    local_id: index as u16,
+                },
+                Flow {
+                    forward: ForwardTuple {
+                        source: "10.0.0.1".parse().unwrap(),
+                        destination: "198.18.0.1".parse().unwrap(),
+                        protocol: 17,
+                        source_id: index as u16,
+                        destination_id: 1,
+                        link_instance: link.instance(),
+                        circuit_id,
+                    },
+                    original_local_id: index as u16,
+                    fake_destination: None,
+                    target: ReturnTarget {
+                        link: link.clone(),
+                        circuit_id,
+                    },
+                    expires,
+                },
+            );
+        }
+    }
+
     #[tokio::test]
     async fn return_flow_capacity_is_bounded() {
         let (link, _peer) = connected_full_quic_links().await;
+        let link: LinkRef = link;
         let table = ReturnFlowTable::default();
         let circuit_id = CircuitId([43; 16]);
-        {
-            let mut state = table.state.lock();
-            for index in 0..MAX_RETURN_FLOWS {
-                state.reverse.insert(
-                    FlowTuple {
-                        remote: "192.0.2.1".parse().unwrap(),
-                        local: "198.18.0.1".parse().unwrap(),
-                        protocol: 17,
-                        remote_id: 1,
-                        local_id: index as u16,
-                    },
-                    Flow {
-                        forward: ForwardTuple {
-                            source: "10.0.0.1".parse().unwrap(),
-                            destination: "198.18.0.1".parse().unwrap(),
-                            protocol: 17,
-                            source_id: index as u16,
-                            destination_id: 1,
-                            link_instance: link.instance(),
-                            circuit_id,
-                        },
-                        original_local_id: index as u16,
-                        fake_destination: None,
-                        target: ReturnTarget {
-                            link: link.clone(),
-                            circuit_id,
-                        },
-                        expires: Instant::now() + Duration::from_secs(60),
-                    },
-                );
-            }
-        }
+        fill(
+            &table,
+            &link,
+            circuit_id,
+            Instant::now() + Duration::from_secs(60),
+        );
         let mut packet = udp([10, 0, 0, 1], [198, 18, 0, 1], 40_001, 53);
         assert_eq!(
             table.track_forward(&mut packet, None, link, circuit_id),
@@ -685,5 +694,71 @@ mod tests {
         let table = ReturnFlowTable::default();
         let mut packet = udp([192, 0, 2, 1], [10, 0, 0, 1], 53, 40_000);
         assert!(table.translate_return(&mut packet).is_none());
+    }
+
+    /// Ages every tracked flow to its expiry without waiting a TTL.
+    fn expire_all(table: &ReturnFlowTable) {
+        let now = Instant::now();
+        for flow in table.state.lock().reverse.values_mut() {
+            flow.expires = now;
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_return_flows_are_no_longer_translated() {
+        let (link, _peer) = connected_full_quic_links().await;
+        let table = ReturnFlowTable::default();
+        let circuit_id = CircuitId([48; 16]);
+        let mut request = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
+        assert_eq!(
+            table.track_forward(&mut request, None, link, circuit_id),
+            Ok(true)
+        );
+        let mut reply = udp([192, 0, 2, 1], [10, 0, 0, 1], 53, 40_000);
+        assert!(table.translate_return(&mut reply.clone()).is_some());
+
+        expire_all(&table);
+        assert!(table.translate_return(&mut reply).is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_return_flows_release_their_identifiers_and_capacity() {
+        let (link, _peer) = connected_full_quic_links().await;
+        let table = ReturnFlowTable::default();
+        let first_circuit = CircuitId([49; 16]);
+        let second_circuit = CircuitId([50; 16]);
+        let request = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
+        assert_eq!(
+            table.track_forward(&mut request.clone(), None, link.clone(), first_circuit),
+            Ok(true)
+        );
+        let mut collision = request.clone();
+        assert_eq!(
+            table.track_forward(&mut collision, None, link.clone(), second_circuit),
+            Ok(true)
+        );
+        assert_ne!(read_u16(&collision, 20), Some(40_000));
+
+        // Once both flows expire, the second circuit's flow is tracked anew
+        // under its own identifier instead of refreshing its translation.
+        expire_all(&table);
+        let mut renewed = request.clone();
+        assert_eq!(
+            table.track_forward(&mut renewed, None, link.clone(), second_circuit),
+            Ok(true)
+        );
+        assert_eq!(renewed, request);
+        let mut reply = udp([192, 0, 2, 1], [10, 0, 0, 1], 53, 40_000);
+        let translation = table.translate_return(&mut reply).unwrap();
+        assert_eq!(translation.target.circuit_id, second_circuit);
+
+        // Expired flows do not count against the table capacity.
+        let link: LinkRef = link;
+        fill(&table, &link, first_circuit, Instant::now());
+        let mut packet = udp([10, 0, 0, 3], [192, 0, 2, 1], 1, 53);
+        assert_eq!(
+            table.track_forward(&mut packet, None, link, first_circuit),
+            Ok(true)
+        );
     }
 }

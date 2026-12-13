@@ -88,26 +88,15 @@ pub async fn install_overlay_routes(
     underlay: &[IpAddr],
     ownership: &mut RouteInstallOwnership,
 ) -> Result<(), PlatformError> {
-    install_overlay_routes_inner(
-        tun_name,
-        prefixes,
-        underlay,
-        ownership,
-        #[cfg(test)]
-        None,
-        #[cfg(test)]
-        None,
-    )
-    .await
+    install_with(tun_name, prefixes, underlay, ownership, &Faults::default()).await
 }
 
-async fn install_overlay_routes_inner(
+async fn install_with(
     tun_name: &str,
     prefixes: &[IpNet],
     underlay: &[IpAddr],
     ownership: &mut RouteInstallOwnership,
-    #[cfg(test)] rollback_route_failures: Option<&HashSet<IpNet>>,
-    #[cfg(test)] rollback_delete_failures: Option<&HashSet<IpNet>>,
+    faults: &Faults,
 ) -> Result<(), PlatformError> {
     let handle = rtnetlink_handle()?;
     let tun_index = tun_index(&handle, tun_name).await?;
@@ -144,14 +133,9 @@ async fn install_overlay_routes_inner(
     planned_underlay.dedup_by_key(|route| route.endpoint);
     for route in planned_underlay {
         if let Err(error) = handle.route().add(route.message()).execute().await {
-            return Err(rollback_route_install(
-                &handle,
-                rtnetlink_error(error),
-                ownership,
-                #[cfg(test)]
-                (rollback_route_failures.is_some() || rollback_delete_failures.is_some()),
-            )
-            .await);
+            return Err(
+                rollback_route_install(&handle, rtnetlink_error(error), ownership, faults).await,
+            );
         }
         ownership.underlay.routes.push(OwnedUnderlayRoute {
             endpoint: route.endpoint,
@@ -182,29 +166,13 @@ async fn install_overlay_routes_inner(
             .await;
         if let Err(error) = result {
             let error = rtnetlink_error(error);
-            let error = match cleanup_overlay_routes_inner(
-                tun_name,
-                &mut ownership.overlay,
-                #[cfg(test)]
-                rollback_route_failures,
-                #[cfg(test)]
-                rollback_delete_failures,
-            )
-            .await
-            {
+            let error = match cleanup_with(tun_name, &mut ownership.overlay, faults).await {
                 Ok(()) => error,
                 Err(cleanup) => {
                     PlatformError::Command(format!("{error}; overlay rollback failed: {cleanup}"))
                 }
             };
-            return Err(rollback_route_install(
-                &handle,
-                error,
-                ownership,
-                #[cfg(test)]
-                (rollback_route_failures.is_some() || rollback_delete_failures.is_some()),
-            )
-            .await);
+            return Err(rollback_route_install(&handle, error, ownership, faults).await);
         }
         ownership.overlay.extend(OverlayRouteOwnership {
             prefixes: vec![*prefix],
@@ -222,22 +190,20 @@ async fn rollback_route_install(
     handle: &Handle,
     error: PlatformError,
     ownership: &mut RouteInstallOwnership,
-    #[cfg(test)] fail_underlay: bool,
+    faults: &Faults,
 ) -> PlatformError {
     let rollback_failures = match owned_underlay_routes(&ownership.underlay.routes) {
-        Ok(underlay) => {
-            #[cfg(test)]
-            if fail_underlay {
-                return PlatformError::Command(format!(
-                    "{error}; delete underlay {}: injected rollback failure",
-                    underlay
-                        .first()
-                        .expect("injected failure requires a route")
-                        .endpoint
-                ));
-            }
-            delete_underlay_routes(handle, &underlay).await
-        }
+        Ok(underlay) if faults.underlay_rollback() => underlay
+            .iter()
+            .map(|route| {
+                format!(
+                    "delete underlay {}: injected rollback failure",
+                    route.endpoint
+                )
+            })
+            .take(1)
+            .collect(),
+        Ok(underlay) => delete_underlay_routes(handle, &underlay).await,
         Err(error) => vec![error.to_string()],
     };
     if rollback_failures.is_empty() {
@@ -296,22 +262,13 @@ pub async fn cleanup_owned_overlay_routes(
     tun_name: &str,
     ownership: &mut OverlayRouteOwnership,
 ) -> Result<(), PlatformError> {
-    cleanup_overlay_routes_inner(
-        tun_name,
-        ownership,
-        #[cfg(test)]
-        None,
-        #[cfg(test)]
-        None,
-    )
-    .await
+    cleanup_with(tun_name, ownership, &Faults::default()).await
 }
 
-async fn cleanup_overlay_routes_inner(
+async fn cleanup_with(
     tun_name: &str,
     ownership: &mut OverlayRouteOwnership,
-    #[cfg(test)] fail_predecessors: Option<&HashSet<IpNet>>,
-    #[cfg(test)] fail_deletions: Option<&HashSet<IpNet>>,
+    faults: &Faults,
 ) -> Result<(), PlatformError> {
     let handle = rtnetlink_handle()?;
     let tun_index = find_tun(&handle, tun_name).await?;
@@ -320,8 +277,7 @@ async fn cleanup_overlay_routes_inner(
         let deleted = if !ownership.delete_pending.contains(&prefix) {
             true
         } else if let Some(tun_index) = tun_index {
-            #[cfg(test)]
-            if fail_deletions.is_some_and(|prefixes| prefixes.contains(&prefix)) {
+            if faults.overlay_delete(&prefix) {
                 failures.push(format!(
                     "delete overlay {prefix}: injected rollback failure"
                 ));
@@ -350,27 +306,12 @@ async fn cleanup_overlay_routes_inner(
         }
         ownership.delete_pending.remove(&prefix);
         let predecessors = ownership.predecessors.remove(&prefix).unwrap_or_default();
-        #[cfg(test)]
-        let mut injected_failure =
-            fail_predecessors.is_some_and(|prefixes| prefixes.contains(&prefix));
         let mut remaining = Vec::new();
-        for route in predecessors.into_iter().rev() {
+        for (position, route) in predecessors.into_iter().rev().enumerate() {
             // Keep the persistent route flags from the kernel snapshot;
             // stripping ONLINK can make the original gateway invalid.
             let original = route.clone();
-            // Exercise a real netlink error only for the first restored route
-            // in the isolated test netns; production preserves every route.
-            #[cfg(test)]
-            let route = if std::mem::take(&mut injected_failure) {
-                let mut route = route;
-                route
-                    .attributes
-                    .retain(|attribute| !matches!(attribute, RouteAttribute::Oif(_)));
-                route.attributes.push(RouteAttribute::Oif(u32::MAX));
-                route
-            } else {
-                route
-            };
+            let route = faults.predecessor_restore(&prefix, position, route);
             if let Err(error) = handle.route().add(route).execute().await
                 && !netlink_route_exists(&error)
             {
@@ -391,6 +332,67 @@ async fn cleanup_overlay_routes_inner(
         Ok(())
     } else {
         Err(PlatformError::Command(failures.join("; ")))
+    }
+}
+
+/// Failures a test injects into route changes. Outside tests there are
+/// none: `Faults` is zero-sized and changes nothing.
+#[cfg(not(test))]
+#[derive(Default)]
+struct Faults {}
+
+#[cfg(not(test))]
+impl Faults {
+    fn overlay_delete(&self, _: &IpNet) -> bool {
+        false
+    }
+
+    fn predecessor_restore(&self, _: &IpNet, _: usize, route: RouteMessage) -> RouteMessage {
+        route
+    }
+
+    fn underlay_rollback(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct Faults {
+    /// Overlay prefixes whose route deletion fails.
+    overlay_deletes: HashSet<IpNet>,
+    /// Overlay prefixes whose first displaced route fails to restore.
+    predecessor_restores: HashSet<IpNet>,
+    /// Whether deleting the underlay routes of a failed install fails.
+    underlay_rollback: bool,
+}
+
+#[cfg(test)]
+impl Faults {
+    fn overlay_delete(&self, prefix: &IpNet) -> bool {
+        self.overlay_deletes.contains(prefix)
+    }
+
+    /// The route restored as the `position`th predecessor of `prefix`. An
+    /// injected failure points the first one at a missing interface, so
+    /// the kernel itself rejects it.
+    fn predecessor_restore(
+        &self,
+        prefix: &IpNet,
+        position: usize,
+        mut route: RouteMessage,
+    ) -> RouteMessage {
+        if position == 0 && self.predecessor_restores.contains(prefix) {
+            route
+                .attributes
+                .retain(|attribute| !matches!(attribute, RouteAttribute::Oif(_)));
+            route.attributes.push(RouteAttribute::Oif(u32::MAX));
+        }
+        route
+    }
+
+    fn underlay_rollback(&self) -> bool {
+        self.underlay_rollback
     }
 }
 
@@ -941,18 +943,14 @@ mod tests {
         }
         let underlay: Vec<IpAddr> = vec!["203.0.113.77".parse().unwrap()];
         let mut ownership = RouteInstallOwnership::default();
-        let delete_failures = HashSet::from([prefix]);
-        let restore_failures = HashSet::from([restore_only_prefix]);
-        let error = install_overlay_routes_inner(
-            "tincovrf0",
-            &prefixes,
-            &underlay,
-            &mut ownership,
-            Some(&restore_failures),
-            Some(&delete_failures),
-        )
-        .await
-        .unwrap_err();
+        let faults = Faults {
+            overlay_deletes: HashSet::from([prefix]),
+            predecessor_restores: HashSet::from([restore_only_prefix]),
+            underlay_rollback: true,
+        };
+        let error = install_with("tincovrf0", &prefixes, &underlay, &mut ownership, &faults)
+            .await
+            .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("overlay rollback failed"), "{message}");
         assert!(message.contains("restore predecessor"), "{message}");

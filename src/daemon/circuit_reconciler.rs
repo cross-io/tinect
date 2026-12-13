@@ -1,7 +1,7 @@
 //! Event-driven reconciliation of configured circuits.
 
 use super::circuit_resolution::{
-    DestinationResolution, ResolvedCandidate, active_path_has_valid_proof, resolve_destination,
+    DestinationResolution, ResolutionView, ResolvedCandidate, active_path_has_valid_proof,
 };
 use super::control_handler::{
     ADMISSION_RETRY, CONTROL_ADMISSION_RETRY_ATTEMPTS, admission_backoff,
@@ -127,17 +127,15 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
     let mut resolutions = HashMap::new();
     for destination in &destinations {
         let active = circuit_opens.active_for_destination(destination);
-        let resolution = resolve_destination(
-            c,
-            &context.directory,
-            destination,
-            links,
-            topology,
-            active.as_ref(),
-            config_generation,
-            topology_generation,
-        )
-        .await;
+        let resolution = context
+            .resolution_view()
+            .resolve_destination(
+                destination,
+                active.as_ref(),
+                config_generation,
+                topology_generation,
+            )
+            .await;
         circuit_opens.set_desired_resolution(destination.clone(), resolution.desired.clone());
         resolutions.insert(destination.clone(), resolution);
     }

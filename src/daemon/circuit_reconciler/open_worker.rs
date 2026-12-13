@@ -8,6 +8,7 @@ pub(crate) async fn open_configured_circuit(
     let directory = context.directory.as_ref();
     let links = &context.links;
     let topology = &context.topology;
+    let resolution_view = context.resolution_view();
     let state = &context.state;
     let circuit_opens = &context.circuits.opens;
     let sessions = &context.circuits.sessions;
@@ -56,17 +57,14 @@ pub(crate) async fn open_configured_circuit(
             last_topology_generation = Some(resolution_generation);
         }
         candidate_failures.retain(|_, failure| failure.retry_at > Instant::now());
-        let resolution = resolve_destination(
-            c,
-            directory,
-            destination,
-            links,
-            topology,
-            active.as_ref(),
-            circuit_opens.config_generation(),
-            resolution_generation,
-        )
-        .await;
+        let resolution = resolution_view
+            .resolve_destination(
+                destination,
+                active.as_ref(),
+                circuit_opens.config_generation(),
+                resolution_generation,
+            )
+            .await;
         // A ready topology proof does not guarantee that OPEN can traverse
         // the complete path. During initial establishment, try the next
         // candidate after a runtime failure. Once an active lease exists, the
@@ -432,17 +430,14 @@ pub(crate) async fn open_configured_circuit(
                         topology_notified.as_mut().enable();
                         let active = circuit_opens.active_for_destination(destination);
                         let resolution_generation = topology.read().await.generation();
-                        let resolution = resolve_destination(
-                            c,
-                            directory,
-                            destination,
-                            links,
-                            topology,
-                            active.as_ref(),
-                            circuit_opens.config_generation(),
-                            resolution_generation,
-                        )
-                        .await;
+                        let resolution = resolution_view
+                            .resolve_destination(
+                                destination,
+                                active.as_ref(),
+                                circuit_opens.config_generation(),
+                                resolution_generation,
+                            )
+                            .await;
                         if last_topology_generation != Some(resolution_generation) {
                             candidate_failures.clear();
                             last_topology_generation = Some(resolution_generation);

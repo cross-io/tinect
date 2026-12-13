@@ -30,4 +30,13 @@ impl CircuitReconcileContext {
             directory,
         }
     }
+
+    pub(crate) fn resolution_view(&self) -> ResolutionView<'_> {
+        ResolutionView {
+            config: &self.config,
+            directory: &self.directory,
+            links: &self.links,
+            topology: &self.topology,
+        }
+    }
 }

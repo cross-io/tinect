@@ -1714,12 +1714,14 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .opens
         .active_for_destination("exit")
         .unwrap();
-    let resolution = resolve_destination(
-        runtime.config.as_ref(),
-        &directory(runtime.config.as_ref()),
+    let resolution = ResolutionView {
+        config: runtime.config.as_ref(),
+        directory: &directory(runtime.config.as_ref()),
+        links: &runtime.links,
+        topology: &runtime.topology,
+    }
+    .resolve_destination(
         "exit",
-        &runtime.links,
-        &runtime.topology,
         Some(&active),
         runtime.circuits.opens.config_generation(),
         runtime.topology.read().await.generation(),
@@ -2272,12 +2274,14 @@ async fn begin_relay_migration(
     marker: u8,
 ) -> crate::circuit::lease::ActiveCircuit {
     let active = activate_direct_circuit(harness, marker);
-    let resolution = resolve_destination(
-        harness.runtime.config.as_ref(),
-        &directory(harness.runtime.config.as_ref()),
+    let resolution = ResolutionView {
+        config: harness.runtime.config.as_ref(),
+        directory: &directory(harness.runtime.config.as_ref()),
+        links: &harness.runtime.links,
+        topology: &harness.runtime.topology,
+    }
+    .resolve_destination(
         "exit",
-        &harness.runtime.links,
-        &harness.runtime.topology,
         Some(&active),
         harness.runtime.circuits.opens.config_generation(),
         harness.runtime.topology.read().await.generation(),
@@ -3738,16 +3742,13 @@ async fn candidate_resolution_without_a_candidate_preserves_unavailable_state() 
     let config = crate::test_support::minimal_config();
     let links = LinkRegistry::default();
     let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-    let resolution = resolve_destination(
-        &config,
-        &directory(&config),
-        "missing",
-        &links,
-        &topology,
-        None,
-        0,
-        0,
-    )
+    let resolution = ResolutionView {
+        config: &config,
+        directory: &directory(&config),
+        links: &links,
+        topology: &topology,
+    }
+    .resolve_destination("missing", None, 0, 0)
     .await;
     let desired = desired_resolution_for_candidate(&resolution, None);
     assert!(matches!(

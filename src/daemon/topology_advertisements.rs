@@ -11,7 +11,7 @@ use crate::{
 };
 use std::sync::Arc;
 
-pub(crate) async fn start_topology_advertisements(
+pub(crate) fn start_topology_advertisements(
     config: &Config,
     key: &Arc<ed25519_dalek::SigningKey>,
     links: LinkRegistry,
@@ -23,8 +23,7 @@ pub(crate) async fn start_topology_advertisements(
     let key = key.clone();
     let node = config.clone();
     let keepalive_supervisor = supervisor.clone();
-    supervisor
-        .spawn(async move {
+    supervisor.spawn_until_cancelled(async move {
             let mut sequence = 0_u64;
             let keepalive = std::time::Duration::from_secs(node.link_health.keepalive_secs);
             let mut interval = tokio::time::interval(keepalive);
@@ -88,8 +87,7 @@ pub(crate) async fn start_topology_advertisements(
                 status.status.topology_nodes = nodes;
                 status.status.topology_generation = generation;
             }
-        })
-        .await;
+        });
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -116,8 +114,7 @@ mod tests {
             topology,
             state.clone(),
             supervisor.clone(),
-        )
-        .await;
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         let state = state.read().await;
@@ -153,8 +150,7 @@ mod tests {
             topology,
             state.clone(),
             supervisor.clone(),
-        )
-        .await;
+        );
         tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
         assert_eq!(state.read().await.status.topology_nodes, 1);
         assert_eq!(sync.take_deltas().await.len(), 1);

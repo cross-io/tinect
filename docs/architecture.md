@@ -81,7 +81,9 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   configuration checks, and read-only management-socket queries, and hands `up` to the daemon.
   `main.rs` only calls `cli::run`.
 - `task`: Low-level task ownership shared by every layer. `DaemonSupervisor` cancels, joins, and
-  enforces shutdown deadlines for top-level tasks.
+  enforces shutdown deadlines for top-level tasks. A loop without cleanup is registered with
+  `spawn_until_cancelled` and stops at cancellation; a cooperative worker observes the token itself
+  and gets a short cleanup grace.
   `TaskGroup` is used only by services with multiple long-lived subtasks; it currently
   manages the FakeIP DNS listener. Services that already use a `JoinSet` are not wrapped again.
 - `daemon`: Composes and supervises the application. `daemon::runtime::Runtime` owns

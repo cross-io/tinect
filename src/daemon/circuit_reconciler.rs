@@ -32,7 +32,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 /// OPEN/renew/revoke operation remains behind the reconciler entry point so
 /// control-plane and startup code do not each grow their own copy of the
 /// trigger logic.
-pub(crate) async fn start(
+pub(crate) fn start(
     runtime: &Runtime,
     key: Arc<ed25519_dalek::SigningKey>,
     directory: Arc<NodeDirectory>,
@@ -40,46 +40,44 @@ pub(crate) async fn start(
 ) {
     let context = CircuitReconcileContext::new(runtime, key, directory, supervisor.clone());
     let opens = context.circuits.opens.clone();
-    supervisor
-        .spawn(async move {
-            let mut previous_links = HashSet::new();
-            let mut previous_topology_generation = 0;
-            let mut previous_open_generation = opens.active_generation();
-            loop {
-                // Register for topology changes before reading the generation
-                // so an update landing between the read and the wait cannot
-                // be lost.
-                let topology_changed = context.topology.read().await.changed();
-                let topology_notified = topology_changed.notified();
-                tokio::pin!(topology_notified);
-                topology_notified.as_mut().enable();
-                let current_links: HashSet<String> = context
-                    .links
-                    .snapshot()
-                    .into_iter()
-                    .map(|link| link.peer.clone())
-                    .collect();
-                let topology_generation = context.topology.read().await.generation();
-                let open_generation = opens.active_generation();
-                if current_links != previous_links
-                    || topology_generation != previous_topology_generation
-                    || open_generation != previous_open_generation
-                {
-                    if let Err(error) = open_configured_circuits(&context).await {
-                        tracing::warn!(error = %error, "circuit supervisor failed to reconcile paths");
-                    }
-                    previous_links = current_links;
-                    previous_topology_generation = topology_generation;
-                    previous_open_generation = open_generation;
+    supervisor.spawn_until_cancelled(async move {
+        let mut previous_links = HashSet::new();
+        let mut previous_topology_generation = 0;
+        let mut previous_open_generation = opens.active_generation();
+        loop {
+            // Register for topology changes before reading the generation
+            // so an update landing between the read and the wait cannot
+            // be lost.
+            let topology_changed = context.topology.read().await.changed();
+            let topology_notified = topology_changed.notified();
+            tokio::pin!(topology_notified);
+            topology_notified.as_mut().enable();
+            let current_links: HashSet<String> = context
+                .links
+                .snapshot()
+                .into_iter()
+                .map(|link| link.peer.clone())
+                .collect();
+            let topology_generation = context.topology.read().await.generation();
+            let open_generation = opens.active_generation();
+            if current_links != previous_links
+                || topology_generation != previous_topology_generation
+                || open_generation != previous_open_generation
+            {
+                if let Err(error) = open_configured_circuits(&context).await {
+                    tracing::warn!(error = %error, "circuit supervisor failed to reconcile paths");
                 }
-                let generation = opens.active_generation();
-                tokio::select! {
-                    _ = &mut topology_notified => {}
-                    _ = opens.wait_active_change(generation) => {}
-                }
+                previous_links = current_links;
+                previous_topology_generation = topology_generation;
+                previous_open_generation = open_generation;
             }
-        })
-        .await;
+            let generation = opens.active_generation();
+            tokio::select! {
+                _ = &mut topology_notified => {}
+                _ = opens.wait_active_change(generation) => {}
+            }
+        }
+    });
 }
 /// Serve the data plane's ensure requests until the daemon stops. Each
 /// destination claims its worker slot and runs its own OPEN worker.
@@ -101,7 +99,7 @@ pub(crate) async fn serve_ensure_requests(context: CircuitReconcileContext) {
             // serial loop would let one unreachable destination starve every
             // later recovery request.
             let worker_context = context.clone();
-            context.supervisor.spawn_background(async move {
+            context.supervisor.spawn_until_cancelled(async move {
                 if let Err(error) = open_configured_circuit(&worker_context, &destination).await {
                     tracing::warn!(%destination, %error, "Circuit ensure request failed");
                 }
@@ -210,16 +208,14 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
         };
         let worker_context = context.clone();
         let opens = circuit_opens.clone();
-        supervisor
-            .spawn(async move {
+        supervisor.spawn_until_cancelled(async move {
                 let result = open_configured_circuit(&worker_context, &destination).await;
                 if let Err(error) = result {
                     tracing::warn!(destination = %destination, error = %error, "circuit OPEN worker failed");
                 }
                 drop(worker_claim);
                 opens.request_reconcile();
-            })
-            .await;
+            });
     }
     Ok(())
 }

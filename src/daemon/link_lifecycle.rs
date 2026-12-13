@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
-pub(crate) async fn start_links(
+pub(crate) fn start_links(
     c: &Config,
     runtime: &Runtime,
     supervisor: DaemonSupervisor,
@@ -67,7 +67,7 @@ pub(crate) async fn start_links(
         supervisor: supervisor.clone(),
     };
     let accept_context = context.clone();
-    supervisor.spawn(async move {
+    supervisor.spawn_until_cancelled(async move {
         let context = accept_context;
         loop {
             let accepted = tokio::time::timeout(
@@ -99,7 +99,7 @@ pub(crate) async fn start_links(
                 Ok(Err(error)) => tracing::warn!(error = %error, "inbound QUIC link rejected"),
             }
         }
-    }).await;
+    });
     for target in &c.connect_to {
         // Config validation guarantees the target and its first endpoint.
         let peer_name = target.peer_name().to_owned();
@@ -115,7 +115,7 @@ pub(crate) async fn start_links(
         let link_health = c.link_health.clone();
         let underlay = underlay.clone();
         let dns = dns.clone();
-        supervisor.spawn(async move {
+        supervisor.spawn_until_cancelled(async move {
             let runtime = &context.runtime;
             let mut failure_streak = 0u32;
             loop {
@@ -231,7 +231,7 @@ pub(crate) async fn start_links(
                 );
                 tokio::time::sleep(retry_delay).await;
             }
-        }).await;
+        });
     }
     Ok((router, listen_addr))
 }
@@ -386,8 +386,7 @@ mod tests {
             DaemonSupervisor::default(),
             &key,
             &config.node_directory(&key.verifying_key()),
-        )
-        .await;
+        );
         drop(blocker);
         assert!(result.is_err(), "binding an in-use port must fail");
     }
@@ -412,7 +411,6 @@ mod tests {
             &key,
             &config.node_directory(&key.verifying_key()),
         )
-        .await
         .unwrap();
         assert_eq!(
             listen_addr.ip(),
@@ -450,7 +448,6 @@ mod tests {
             &key,
             &config.node_directory(&key.verifying_key()),
         )
-        .await
         .unwrap();
         assert_eq!(
             listen_addr.ip(),
@@ -487,7 +484,6 @@ mod tests {
             &key,
             &config.node_directory(&key.verifying_key()),
         )
-        .await
         .unwrap();
         wait_until(
             || async { link_last_error(&runtime, "b").await.is_some() },
@@ -525,7 +521,6 @@ mod tests {
             &key,
             &config.node_directory(&key.verifying_key()),
         )
-        .await
         .unwrap();
         wait_until(
             || async { registered_link(&runtime, "b").is_none() },
@@ -571,7 +566,6 @@ mod tests {
             &key,
             &config.node_directory(&key.verifying_key()),
         )
-        .await
         .unwrap();
         // While the healthy link is registered no dial failure is recorded;
         // the status keeps its initial "carrier not connected" placeholder.
@@ -610,7 +604,6 @@ mod tests {
             &key_b,
             &config_b.node_directory(&key_b.verifying_key()),
         )
-        .await
         .unwrap();
 
         let mut config_a = loopback_config("a");
@@ -628,7 +621,6 @@ mod tests {
             &key_a,
             &config_a.node_directory(&key_a.verifying_key()),
         )
-        .await
         .unwrap();
 
         wait_until(
@@ -697,7 +689,6 @@ mod tests {
             &key_b,
             &config.node_directory(&key_b.verifying_key()),
         )
-        .await
         .unwrap();
 
         // An unknown identity is rejected without killing the accept loop.
@@ -744,7 +735,6 @@ mod tests {
             &key,
             &config.node_directory(&key.verifying_key()),
         )
-        .await
         .unwrap();
         wait_until(
             || async {
@@ -773,7 +763,6 @@ mod tests {
             &Arc::new(identity::generate()),
             &config.node_directory(&Arc::new(identity::generate()).verifying_key()),
         )
-        .await
         .unwrap();
         assert!(!router.has_secure_dataplane());
         assert!(supervisor.task_count() >= 1);
@@ -809,7 +798,6 @@ mod tests {
             &Arc::new(server_key.clone()),
             &config.node_directory(&Arc::new(server_key.clone()).verifying_key()),
         )
-        .await
         .unwrap();
 
         let client_endpoint = loopback_endpoint(crate::config::CarrierProtocol::Quic);
@@ -867,7 +855,6 @@ mod tests {
             &Arc::new(identity::generate()),
             &config.node_directory(&Arc::new(identity::generate()).verifying_key()),
         )
-        .await
         .unwrap();
         assert!(supervisor.task_count() >= 2);
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -959,7 +946,6 @@ mod tests {
             &Arc::new(server_key.clone()),
             &reconnect_config.node_directory(&Arc::new(server_key.clone()).verifying_key()),
         )
-        .await
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         client_link.close("test complete");

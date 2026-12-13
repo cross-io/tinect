@@ -1844,8 +1844,7 @@ async fn reconciler_worker_reconciles_on_active_generation_changes() {
         Arc::new(identity::generate()),
         crate::test_support::directory(&runtime.config),
         supervisor.clone(),
-    )
-    .await;
+    );
     // A Link/lease lifecycle event must wake the idle reconciler, which
     // then spawns the per-destination OPEN worker. Keep poking until the
     // worker observes a generation change: a notify_waiters that lands

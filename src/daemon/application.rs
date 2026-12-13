@@ -177,8 +177,7 @@ impl RunningDaemon {
             self.supervisor.clone(),
             &identity,
             &directory,
-        )
-        .await?;
+        )?;
         let circuits = self.runtime.circuits.clone();
         let lease_router = router.clone();
         let lease_cancellation = self.supervisor.token();
@@ -195,8 +194,7 @@ impl RunningDaemon {
             self.runtime.observability.clone(),
             directory.clone(),
             self.supervisor.clone(),
-        )
-        .await;
+        );
         super::start_topology_advertisements(
             &self.config,
             &identity,
@@ -204,15 +202,13 @@ impl RunningDaemon {
             self.runtime.topology.clone(),
             self.runtime.state.clone(),
             self.supervisor.clone(),
-        )
-        .await;
+        );
         start_circuit_reconciler(
             &self.runtime,
             identity.clone(),
             directory.clone(),
             self.supervisor.clone(),
-        )
-        .await;
+        );
         if owns_tun(&self.config) {
             self.start_tun(&Services {
                 identity,

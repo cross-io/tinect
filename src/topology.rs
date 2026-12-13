@@ -84,16 +84,16 @@ impl LinkStateAdvertisement {
 
     fn signing_bytes(&self) -> Vec<u8> {
         let mut out = crate::wire::Writer::new();
-        out.bytes(&node_bytes(&self.origin));
+        out.raw(&node_bytes(&self.origin));
         out.u64(self.sequence);
         out.u64(self.expires_at);
         out.u16(u16::try_from(self.neighbors.len()).expect("wire-sized neighbors"));
         for neighbor in &self.neighbors {
-            out.bytes(&node_bytes(&neighbor.node));
+            out.raw(&node_bytes(&neighbor.node));
             out.u32(neighbor.cost);
             out.u16(neighbor.inner_mtu);
         }
-        out.bytes(
+        out.raw(
             &STANDARD_NO_PAD
                 .decode(&self.public_key)
                 .expect("public key"),
@@ -118,16 +118,16 @@ impl LinkStateAdvertisement {
         self.neighbors.len().saturating_mul(22).saturating_add(130)
     }
     pub fn encode_wire(&self, out: &mut crate::wire::Writer) -> Result<(), crate::wire::Error> {
-        out.bytes(&self.signing_bytes());
-        out.bytes(
+        out.raw(&self.signing_bytes());
+        out.raw(
             &STANDARD_NO_PAD
                 .decode(&self.signature)
-                .map_err(|_| crate::wire::Error::Truncated)?,
+                .map_err(|_| crate::wire::Error::Invalid("base64 key material"))?,
         );
         Ok(())
     }
     pub fn decode_wire(input: &mut crate::wire::Reader<'_>) -> Result<Self, crate::wire::Error> {
-        let origin = node_string(input.fixed()?);
+        let origin = node_string(input.raw()?);
         let sequence = input.u64()?;
         let expires_at = input.u64()?;
         let count = usize::from(input.u16()?);
@@ -137,13 +137,13 @@ impl LinkStateAdvertisement {
         let mut neighbors = Vec::with_capacity(count);
         for _ in 0..count {
             neighbors.push(LinkMetric {
-                node: node_string(input.fixed()?),
+                node: node_string(input.raw()?),
                 cost: input.u32()?,
                 inner_mtu: input.u16()?,
             });
         }
-        let public_key = STANDARD_NO_PAD.encode(input.fixed::<32>()?);
-        let signature = STANDARD_NO_PAD.encode(input.fixed::<64>()?);
+        let public_key = STANDARD_NO_PAD.encode(input.raw::<32>()?);
+        let signature = STANDARD_NO_PAD.encode(input.raw::<64>()?);
         Ok(Self {
             origin,
             sequence,

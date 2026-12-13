@@ -463,7 +463,7 @@ fn encode_control(payload: &PhysicalPayload) -> Result<Vec<u8>, PhysicalError> {
         } => {
             out.u64(*probe_id);
             out.u16(*target_len);
-            out.bytes(padding);
+            out.raw(padding);
         }
         PhysicalPayload::ProbeAck {
             probe_id,
@@ -490,7 +490,7 @@ fn encode_control(payload: &PhysicalPayload) -> Result<Vec<u8>, PhysicalError> {
             out.u32(*rid);
             out.u32(*first_esi);
             out.u16(*symbol_count);
-            out.bytes(vector);
+            out.raw(vector);
         }
         PhysicalPayload::FecSource { .. } => {
             return Err(PhysicalError::Encoding(
@@ -590,7 +590,7 @@ mod tests {
         let mut probe = Writer::new();
         probe.u64(1);
         probe.u16(64);
-        probe.bytes(&vec![0u8; MAX_PROBE_PADDING_BYTES + 1]);
+        probe.raw(&vec![0u8; MAX_PROBE_PADDING_BYTES + 1]);
         assert!(decode_control(FORM_PROBE, probe.finish()).is_err());
 
         let mut repair = Writer::new();
@@ -598,7 +598,7 @@ mod tests {
         repair.u32(2);
         repair.u32(3);
         repair.u16(1);
-        repair.bytes(&vec![0u8; crate::fec::MAX_SYMBOL_BYTES + 1]);
+        repair.raw(&vec![0u8; crate::fec::MAX_SYMBOL_BYTES + 1]);
         assert!(decode_control(FORM_FEC_REPAIR, repair.finish()).is_err());
     }
 

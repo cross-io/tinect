@@ -223,27 +223,27 @@ impl OpenRequest {
         // destination are derived from the authenticated key and path; local
         // routing policy is intentionally kept out of the signed wire object.
         out.u8(16);
-        out.bytes(&self.circuit_id.0);
-        out.bytes(&self.ephemeral_public_key);
-        out.bytes(
+        out.raw(&self.circuit_id.0);
+        out.raw(&self.ephemeral_public_key);
+        out.raw(
             &STANDARD_NO_PAD
                 .decode(&self.public_key)
                 .expect("public key"),
         );
         out.u16(u16::try_from(self.path.len()).expect("path fits wire"));
         for node in &self.path {
-            out.bytes(&node_bytes(node));
+            out.raw(&node_bytes(node));
         }
         out.finish()
     }
     pub fn encode_body(&self) -> Result<Vec<u8>, crate::wire::Error> {
         use crate::wire::Writer;
         let mut out = Writer::new();
-        out.bytes(&self.signing_bytes());
-        out.bytes(
+        out.raw(&self.signing_bytes());
+        out.raw(
             &STANDARD_NO_PAD
                 .decode(&self.signature)
-                .map_err(|_| crate::wire::Error::Truncated)?,
+                .map_err(|_| crate::wire::Error::Invalid("base64 key material"))?,
         );
         Ok(out.finish())
     }
@@ -251,29 +251,31 @@ impl OpenRequest {
         use crate::wire::Reader;
         let mut in_ = Reader::new(bytes);
         if in_.u8()? != 16 {
-            return Err(crate::wire::Error::Truncated);
+            return Err(crate::wire::Error::Invalid("OPEN domain"));
         }
-        let circuit_id = CircuitId(in_.fixed()?);
-        let ephemeral_public_key = in_.fixed()?;
-        let public_key_bytes = in_.fixed::<32>()?;
+        let circuit_id = CircuitId(in_.raw()?);
+        let ephemeral_public_key = in_.raw()?;
+        let public_key_bytes = in_.raw::<32>()?;
         let public_key = STANDARD_NO_PAD.encode(public_key_bytes);
         let count = usize::from(in_.u16()?);
         if count == 0 || count > MAX_OPEN_PATH_HOPS {
-            // Fail closed at wire-parse time. `wire::Error` has no policy
-            // variant, so over-long counts report as `Truncated`; the
-            // `verify`/`validate_open` bounds report `InvalidPath`.
-            return Err(crate::wire::Error::Truncated);
+            // Fail closed at wire-parse time; the `verify`/`validate_open`
+            // bounds report `InvalidPath`.
+            return Err(crate::wire::Error::Invalid("OPEN path length"));
         }
         let mut path = Vec::with_capacity(count);
         for _ in 0..count {
-            path.push(node_string(in_.fixed()?));
+            path.push(node_string(in_.raw()?));
         }
-        let signature = STANDARD_NO_PAD.encode(in_.fixed::<64>()?);
+        let signature = STANDARD_NO_PAD.encode(in_.raw::<64>()?);
         in_.finish()?;
         let source = crate::identity::decode_public(&public_key)
             .map(|key| node_id(&key))
-            .map_err(|_| crate::wire::Error::Truncated)?;
-        let destination = path.last().cloned().ok_or(crate::wire::Error::Truncated)?;
+            .map_err(|_| crate::wire::Error::Invalid("OPEN public key"))?;
+        let destination = path
+            .last()
+            .cloned()
+            .ok_or(crate::wire::Error::Invalid("OPEN path length"))?;
         Ok(Self {
             source,
             destination,
@@ -2245,7 +2247,7 @@ mod tests {
         let body = request.encode_body().unwrap();
         assert_eq!(
             OpenRequest::decode_body(&body).unwrap_err(),
-            crate::wire::Error::Truncated
+            crate::wire::Error::Invalid("OPEN path length")
         );
     }
 

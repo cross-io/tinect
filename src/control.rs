@@ -98,7 +98,7 @@ impl TopologySyncMode {
         match value {
             0 => Ok(Self::Snapshot),
             1 => Ok(Self::Delta),
-            _ => Err(wire::Error::Truncated),
+            _ => Err(wire::Error::Invalid("topology sync mode")),
         }
     }
 }
@@ -114,12 +114,12 @@ impl ControlMessage {
                 advertisements,
             } => {
                 if *chunk_count == 0 || *chunk_index >= *chunk_count {
-                    return Err(wire::Error::Truncated);
+                    return Err(wire::Error::Invalid("topology sync chunk"));
                 }
                 if matches!(mode, TopologySyncMode::Delta)
                     && (*chunk_count != 1 || *chunk_index != 0)
                 {
-                    return Err(wire::Error::Truncated);
+                    return Err(wire::Error::Invalid("topology sync chunk"));
                 }
                 if advertisements.len() > MAX_TOPOLOGY_SYNC_CHUNK_LSAS {
                     return Err(wire::Error::Length);
@@ -152,16 +152,16 @@ impl ControlMessage {
                 signature,
             } => {
                 let mut out = Writer::new();
-                out.bytes(&circuit_id.0);
-                out.bytes(
+                out.raw(&circuit_id.0);
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(public_key)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(signature)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
                 (17, out.finish())
             }
@@ -173,18 +173,18 @@ impl ControlMessage {
                 signature,
             } => {
                 let mut out = Writer::new();
-                out.bytes(&circuit_id.0);
+                out.raw(&circuit_id.0);
                 out.u8(*retryable as u8);
                 out.u16(*reason_code);
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(public_key)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(signature)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
                 (18, out.finish())
             }
@@ -196,7 +196,7 @@ impl ControlMessage {
                     || report.loss_ppm > 1_000_000
                     || report.burst_milli < 1_000
                 {
-                    return Err(wire::Error::Truncated);
+                    return Err(wire::Error::Invalid("FEC report"));
                 }
                 let mut out = Writer::new();
                 out.u64(report.report_id);
@@ -213,18 +213,18 @@ impl ControlMessage {
                 signature,
             } => {
                 let mut out = Writer::new();
-                out.bytes(&circuit_id.0);
+                out.raw(&circuit_id.0);
                 out.u64(*counter);
                 out.u16(*reason_code);
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(public_key)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(signature)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
                 (21, out.finish())
             }
@@ -241,17 +241,17 @@ impl ControlMessage {
                 signature,
             } => {
                 let mut out = Writer::new();
-                out.bytes(&circuit_id.0);
+                out.raw(&circuit_id.0);
                 out.u64(*counter);
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(public_key)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(signature)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
                 (
                     if matches!(self, Self::CircuitRenew { .. }) {
@@ -269,17 +269,17 @@ impl ControlMessage {
                 signature,
             } => {
                 let mut out = Writer::new();
-                out.bytes(&circuit_id.0);
+                out.raw(&circuit_id.0);
                 out.u16(*reason_code);
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(public_key)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
-                out.bytes(
+                out.raw(
                     &STANDARD_NO_PAD
                         .decode(signature)
-                        .map_err(|_| wire::Error::Truncated)?,
+                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
                 );
                 (24, out.finish())
             }
@@ -296,11 +296,11 @@ impl ControlMessage {
                 let chunk_index = input.u16()?;
                 let chunk_count = input.u16()?;
                 if chunk_count == 0 || chunk_index >= chunk_count {
-                    return Err(wire::Error::Truncated);
+                    return Err(wire::Error::Invalid("topology sync chunk"));
                 }
                 if matches!(mode, TopologySyncMode::Delta) && (chunk_count != 1 || chunk_index != 0)
                 {
-                    return Err(wire::Error::Truncated);
+                    return Err(wire::Error::Invalid("topology sync chunk"));
                 }
                 let count = usize::from(input.u16()?);
                 if count > MAX_TOPOLOGY_SYNC_CHUNK_LSAS {
@@ -326,16 +326,16 @@ impl ControlMessage {
             },
             16 => Self::Open(OpenRequest::decode_body(body)?),
             17 => Self::OpenAck {
-                circuit_id: CircuitId(input.fixed()?),
-                public_key: STANDARD_NO_PAD.encode(input.fixed::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.fixed::<64>()?),
+                circuit_id: CircuitId(input.raw()?),
+                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
+                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
             },
             18 => Self::OpenReject {
-                circuit_id: CircuitId(input.fixed()?),
+                circuit_id: CircuitId(input.raw()?),
                 retryable: input.bool()?,
                 reason_code: input.u16()?,
-                public_key: STANDARD_NO_PAD.encode(input.fixed::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.fixed::<64>()?),
+                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
+                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
             },
             19 => Self::Ping,
             20 => Self::Pong,
@@ -351,22 +351,22 @@ impl ControlMessage {
                     || report.loss_ppm > 1_000_000
                     || report.burst_milli < 1_000
                 {
-                    return Err(wire::Error::Truncated);
+                    return Err(wire::Error::Invalid("FEC report"));
                 }
                 Self::FecReport(report)
             }
             21 => Self::CircuitClose {
-                circuit_id: CircuitId(input.fixed()?),
+                circuit_id: CircuitId(input.raw()?),
                 counter: input.u64()?,
                 reason_code: input.u16()?,
-                public_key: STANDARD_NO_PAD.encode(input.fixed::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.fixed::<64>()?),
+                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
+                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
             },
             22 | 23 => {
-                let circuit_id = CircuitId(input.fixed()?);
+                let circuit_id = CircuitId(input.raw()?);
                 let counter = input.u64()?;
-                let public_key = STANDARD_NO_PAD.encode(input.fixed::<32>()?);
-                let signature = STANDARD_NO_PAD.encode(input.fixed::<64>()?);
+                let public_key = STANDARD_NO_PAD.encode(input.raw::<32>()?);
+                let signature = STANDARD_NO_PAD.encode(input.raw::<64>()?);
                 if kind == 22 {
                     Self::CircuitRenew {
                         circuit_id,
@@ -384,12 +384,12 @@ impl ControlMessage {
                 }
             }
             24 => Self::CircuitBroken {
-                circuit_id: CircuitId(input.fixed()?),
+                circuit_id: CircuitId(input.raw()?),
                 reason_code: input.u16()?,
-                public_key: STANDARD_NO_PAD.encode(input.fixed::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.fixed::<64>()?),
+                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
+                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
             },
-            _ => return Err(wire::Error::Truncated),
+            _ => return Err(wire::Error::UnknownKind(kind)),
         };
         if kind != 16 {
             input.finish()?;
@@ -645,10 +645,10 @@ fn result_bytes(
 ) -> Vec<u8> {
     let mut out = Writer::new();
     out.u8(kind);
-    out.bytes(&circuit_id.0);
+    out.raw(&circuit_id.0);
     out.u8(retryable as u8);
     out.u16(reason_code);
-    out.bytes(
+    out.raw(
         &STANDARD_NO_PAD
             .decode(public_key)
             .expect("valid result public key"),
@@ -684,10 +684,10 @@ fn close_bytes(
 ) -> Vec<u8> {
     let mut out = Writer::new();
     out.u8(kind);
-    out.bytes(&circuit_id.0);
+    out.raw(&circuit_id.0);
     out.u64(counter);
     out.u16(reason_code);
-    out.bytes(
+    out.raw(
         &STANDARD_NO_PAD
             .decode(public_key)
             .expect("valid close public key"),
@@ -697,9 +697,9 @@ fn close_bytes(
 fn renew_bytes(kind: u8, circuit_id: CircuitId, counter: u64, public_key: &str) -> Vec<u8> {
     let mut out = Writer::new();
     out.u8(kind);
-    out.bytes(&circuit_id.0);
+    out.raw(&circuit_id.0);
     out.u64(counter);
-    out.bytes(
+    out.raw(
         &STANDARD_NO_PAD
             .decode(public_key)
             .expect("valid renew public key"),
@@ -709,9 +709,9 @@ fn renew_bytes(kind: u8, circuit_id: CircuitId, counter: u64, public_key: &str) 
 fn broken_bytes(kind: u8, circuit_id: CircuitId, reason_code: u16, public_key: &str) -> Vec<u8> {
     let mut out = Writer::new();
     out.u8(kind);
-    out.bytes(&circuit_id.0);
+    out.raw(&circuit_id.0);
     out.u16(reason_code);
-    out.bytes(
+    out.raw(
         &STANDARD_NO_PAD
             .decode(public_key)
             .expect("valid broken public key"),
@@ -909,10 +909,10 @@ mod tests {
         };
         let mut invalid_mode = topology.encode().unwrap();
         invalid_mode[3] = 2;
-        assert!(matches!(
-            ControlMessage::decode(&invalid_mode),
-            Err(wire::Error::Truncated)
-        ));
+        assert_eq!(
+            ControlMessage::decode(&invalid_mode).unwrap_err(),
+            wire::Error::Invalid("topology sync mode")
+        );
         assert!(
             ControlMessage::TopologySync {
                 mode: TopologySyncMode::Snapshot,
@@ -960,7 +960,10 @@ mod tests {
         .unwrap();
         invalid_fec[3..11].fill(0);
         assert!(ControlMessage::decode(&invalid_fec).is_err());
-        assert!(ControlMessage::decode(&wire::encode_message(99, Vec::new()).unwrap()).is_err());
+        assert_eq!(
+            ControlMessage::decode(&wire::encode_message(99, Vec::new()).unwrap()).unwrap_err(),
+            wire::Error::UnknownKind(99)
+        );
 
         let id = CircuitId([19; 16]);
         assert!(!ControlMessage::Ping.verify_result());
@@ -1089,9 +1092,9 @@ mod tests {
         body.u16(0);
         body.u16(0);
         let encoded = wire::encode_message(25, body.finish()).unwrap();
-        assert!(matches!(
-            ControlMessage::decode(&encoded),
-            Err(wire::Error::Truncated)
-        ));
+        assert_eq!(
+            ControlMessage::decode(&encoded).unwrap_err(),
+            wire::Error::Invalid("topology sync chunk")
+        );
     }
 }

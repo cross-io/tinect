@@ -1,4 +1,7 @@
 //! Strict, bounded binary primitives used by every on-wire codec.
+//!
+//! `raw` reads and writes bytes verbatim; `prefixed` reads and writes a
+//! `u16` length followed by the bytes. Strings are always prefixed.
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -13,6 +16,11 @@ pub enum Error {
     Utf8,
     #[error("wire boolean is invalid")]
     Bool,
+    #[error("wire message kind {0} is unknown")]
+    UnknownKind(u8),
+    /// A well-formed field carries a value the protocol forbids.
+    #[error("wire field is invalid: {0}")]
+    Invalid(&'static str),
 }
 
 #[derive(Default)]
@@ -33,20 +41,17 @@ impl Writer {
     pub fn u64(&mut self, value: u64) {
         self.0.extend_from_slice(&value.to_be_bytes());
     }
-    pub fn bytes(&mut self, value: &[u8]) {
+    pub fn raw(&mut self, value: &[u8]) {
         self.0.extend_from_slice(value);
     }
-    pub fn raw(&mut self, value: &[u8]) {
-        self.bytes(value);
-    }
-    pub fn string(&mut self, value: &str) -> Result<(), Error> {
-        self.len_bytes(value.as_bytes())
-    }
-    pub fn len_bytes(&mut self, value: &[u8]) -> Result<(), Error> {
+    pub fn prefixed(&mut self, value: &[u8]) -> Result<(), Error> {
         let len = u16::try_from(value.len()).map_err(|_| Error::Length)?;
         self.u16(len);
-        self.bytes(value);
+        self.raw(value);
         Ok(())
+    }
+    pub fn string(&mut self, value: &str) -> Result<(), Error> {
+        self.prefixed(value.as_bytes())
     }
     pub fn optional_string(&mut self, value: Option<&str>) -> Result<(), Error> {
         self.u8(value.is_some() as u8);
@@ -92,15 +97,15 @@ impl<'a> Reader<'a> {
             self.take(8)?.try_into().expect("eight bytes"),
         ))
     }
-    pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+    pub fn raw<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         self.take(N)?.try_into().map_err(|_| Error::Truncated)
     }
-    pub fn bytes(&mut self) -> Result<&'a [u8], Error> {
+    pub fn prefixed(&mut self) -> Result<&'a [u8], Error> {
         let len = usize::from(self.u16()?);
         self.take(len)
     }
     pub fn string(&mut self) -> Result<String, Error> {
-        std::str::from_utf8(self.bytes()?)
+        std::str::from_utf8(self.prefixed()?)
             .map(str::to_owned)
             .map_err(|_| Error::Utf8)
     }
@@ -146,7 +151,7 @@ pub fn encode_message(kind: u8, body: Vec<u8>) -> Result<Vec<u8>, Error> {
 pub fn decode_message(bytes: &[u8]) -> Result<(u8, &[u8]), Error> {
     let mut r = Reader::new(bytes);
     let kind = r.u8()?;
-    let body = r.bytes()?;
+    let body = r.prefixed()?;
     r.finish()?;
     Ok((kind, body))
 }

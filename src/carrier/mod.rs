@@ -764,17 +764,17 @@ impl Hello {
         let mut input = crate::wire::Reader::new(body);
         let identity = id_string(
             input
-                .fixed()
+                .raw()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
         );
         let public_key = STANDARD_NO_PAD.encode(
             input
-                .fixed::<32>()
+                .raw::<32>()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
         );
         let nonce = STANDARD_NO_PAD.encode(
             input
-                .fixed::<32>()
+                .raw::<32>()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
         );
         let sender_receive_id = input
@@ -803,7 +803,7 @@ impl Hello {
         };
         let signature = STANDARD_NO_PAD.encode(
             input
-                .fixed::<64>()
+                .raw::<64>()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
         );
         input
@@ -861,12 +861,12 @@ impl Ack {
         let mut input = crate::wire::Reader::new(body);
         let identity = id_string(
             input
-                .fixed()
+                .raw()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
         );
         let public_key = STANDARD_NO_PAD.encode(
             input
-                .fixed::<32>()
+                .raw::<32>()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
         );
         let sender_receive_id = input
@@ -899,7 +899,7 @@ impl Ack {
         };
         let signature = STANDARD_NO_PAD.encode(
             input
-                .fixed::<64>()
+                .raw::<64>()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
         );
         input

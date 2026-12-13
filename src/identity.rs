@@ -2,15 +2,13 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ed25519_dalek::{Signature, SignatureError, SigningKey, Verifier, VerifyingKey};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fmt, fs, path::Path, str::FromStr};
+use std::{collections::HashMap, fmt, fs, path::Path};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
     #[error("invalid Ed25519 key: {0}")]
     InvalidKey(String),
-    #[error("invalid node id: {0:?}")]
-    InvalidNodeId(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -45,26 +43,6 @@ impl fmt::Display for NodeId {
 impl fmt::Debug for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
-    }
-}
-
-impl FromStr for NodeId {
-    type Err = IdentityError;
-
-    /// Parses exactly the canonical text form: 32 lowercase hex digits.
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let invalid = || IdentityError::InvalidNodeId(text.to_owned());
-        let nibble = |digit: u8| match digit {
-            b'0'..=b'9' => Some(digit - b'0'),
-            b'a'..=b'f' => Some(digit - b'a' + 10),
-            _ => None,
-        };
-        let digits: &[u8; 32] = text.as_bytes().try_into().map_err(|_| invalid())?;
-        let mut bytes = [0; 16];
-        for (byte, [high, low]) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
-            *byte = (nibble(*high).ok_or_else(invalid)? << 4) | nibble(*low).ok_or_else(invalid)?;
-        }
-        Ok(Self(bytes))
     }
 }
 
@@ -228,22 +206,11 @@ mod tests {
     }
 
     #[test]
-    fn node_id_text_round_trips_and_rejects_non_canonical_forms() {
+    fn node_id_text_is_lowercase_hex_of_the_key_digest_prefix() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
         let id = NodeId::of(&key.verifying_key());
         assert_eq!(id.to_string(), "c5b940ed3f65c391965de8295fc5d25f");
         assert_eq!(format!("{id:?}"), id.to_string());
-        assert_eq!(id.to_string().parse::<NodeId>().unwrap(), id);
-        for invalid in [
-            "",
-            "c5b940ed3f65c391965de8295fc5d25",
-            "c5b940ed3f65c391965de8295fc5d25f0",
-            "C5B940ED3F65C391965DE8295FC5D25F",
-            "+5b940ed3f65c391965de8295fc5d25f",
-            "c5b940ed3f65c391965de8295fc5d2é",
-        ] {
-            assert!(invalid.parse::<NodeId>().is_err(), "{invalid:?}");
-        }
     }
 
     #[cfg(unix)]

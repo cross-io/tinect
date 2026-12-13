@@ -9,23 +9,25 @@ existing responsibilities into smaller modules connected by explicit interfaces.
 ```text
 main (thin binary entry point)
   -> cli::run (argument parsing, local management commands)
-  -> daemon::application::up
-     -> daemon::runtime::Runtime + task::DaemonSupervisor
-├─ daemon::support (time, path, endpoint, and Link-tag helpers)
-        ├─ link_lifecycle / control_handler / topology_sync
-        │    └─ carrier::Link
-│ ├─ QUIC stream/datagram or bare Physical underlay
-        │       ├─ PhysicalSession, PMTU, FEC, priority admission
-│ └─ platform::quicp (only fake-TCP raw socket)
-        ├─ circuit_reconciler / path_resolution / route_snapshot
-        │    └─ config,topology,reconcile,circuit
-│ └─ LinkHandle (exposes only the minimal Link capabilities through a trait object)
-        ├─ dataplane
-        │    ├─ TUN, packet inspection, MSS clamp, route snapshot
-│ ├─ relay (transparent forwarding and feedback)
-        │    ├─ E2E DATA, Circuit DNS, FakeIP, direct fallback
-        │    └─ platform::TUN / routes / nft / ctnetlink
-        └─ status / observability
+  -> daemon::application::up -> RunningDaemon
+       ├─ daemon::runtime::Runtime + task::DaemonSupervisor
+       │    └─ LinkRegistry / CircuitRuntime / status
+       ├─ identity::NodeDirectory (built once at startup, passed to workers)
+       ├─ link_lifecycle / control_handler / topology_sync
+       │    └─ carrier::LinkEndpoint -> carrier::Link
+       │         ├─ QUIC stream/datagram or bare Physical underlay
+       │         ├─ PhysicalSession, PMTU, FEC, priority admission
+       │         └─ platform quicp backend (fake-TCP raw socket only)
+       ├─ circuit_reconciler / path_resolution / route_snapshot
+       │    └─ config, topology, reconcile, circuit (+ circuit::lease)
+       │         └─ LinkHandle (minimal Link capabilities, trait object)
+       ├─ dataplane
+       │    ├─ transmit (TUN -> return path / direct / secure circuit)
+       │    ├─ receive, relay (transparent forwarding and feedback)
+       │    ├─ dns (Circuit DNS), FakeIP, return_path, direct fallback
+       │    ├─ packet (shared IP parsing, checksums, MSS, PTB)
+       │    └─ platform TUN / routes / nft / ctnetlink
+       └─ status / observability
 ```
 
 The "dependency direction" here is the responsibility direction, not every Rust `use` is strictly
@@ -35,14 +37,22 @@ no Quinn, raw socket, FEC, or PMTU details are read.
 
 ### Module responsibilities
 
-- `config`: Deserializes and statically validates configuration, then loads route-set files. It may
-  read files in the configuration directory, but it does not start network tasks, create a TUN
-  device, or change routes or firewall rules. The loaded configuration is immutable; route sets are
-  referenced by `SetId` and a shared immutable index.
+- `config`: Parses a YAML document once (`config::raw`) into validated types. Carrier URLs, public
+  keys, nft targets and route selectors are parsed during that conversion and `Config::validate`
+  checks cross-field invariants afterwards; only a peer's `HOST:PORT` dial address stays text,
+  resolved on each dial so that hostnames follow DNS changes.
+  Key material is held in `secret::Secret`, whose `Debug` output is redacted. It may read files in
+  the configuration directory, but it does not start network tasks, create a TUN device, or change
+  routes or firewall rules. The loaded configuration is immutable; route sets are referenced by
+  `SetId` and a shared immutable index.
 - `identity`, `crypto`, `wire`, `physical`, `mtu`, `fec`, `priority`, `reconcile`: Provide identity
-  and encoding, end-to-end and hop-by-hop encryption, capacity calculations, FEC, send admission,
-  and declarative reconciliation primitives. `physical` defines the Physical envelope but opens no
+  (`NodeId`, typed Ed25519 keys and signatures, the startup `NodeDirectory`) and encoding,
+  end-to-end and hop-by-hop encryption, capacity calculations, FEC, send admission, and
+  declarative reconciliation primitives. `physical` defines the Physical envelope but opens no
   sockets. `reconcile` owns no runtime tasks.
+- `packet`: The only IP parsing layer: one IPv4/IPv6 header view with the single IPv6
+  extension-header walk, bounded transport identifiers, and the RFC 1071/1624 checksum helpers.
+  The dataplane, FakeIP, the return path and conntrack use it and keep their own policies.
 - `policy`, `topology`: Make policy and path-selection decisions. `policy` is a mostly pure
   decision module. `topology` signs LSAs, checks replay and expiration, calculates
   capacity, and finds paths subject to constraints. It performs no host network I/O, though it
@@ -51,32 +61,48 @@ no Quinn, raw socket, FEC, or PMTU details are read.
 - `circuit`: Verifies OPEN, enforces transit and relay admission, manages hop-by-hop bindings and
   relay labels, and handles Circuit leases, shutdown, and feedback. It is carrier-independent. Its
   outgoing bindings, Router, and relay use `link::LinkRef` and `LinkDirectory` to find a Link by
-  instance or identity and to check health before sending control or forwarding messages. The
-  daemon and carrier still manage physical Link lifecycles. The source's `CircuitOpenManager`, exit
-  session, return-flow table, and Circuit DNS remain separate components assembled by the
-  `daemon::runtime::CircuitRuntime` facade.
-- `carrier`: Provides authenticated QUIC Links and a bearer abstraction. `carrier::error` centralizes
-  transport errors, while `carrier::Link` adapts the transport to `LinkHandle`. It handles
-  Hello/HelloAck, QUIC streams and DATAGRAMs, bare-UDP receive IDs, fake-TCP adaptation,
-  `PhysicalSession`, PMTU, FEC, Link health, and priority admission. Ordinary QUIC sockets belong to
-  the carrier; fake-TCP's raw socket and RST guard are implemented by `platform`. Each Link has one
-  consumer for its Forward receive queue; that consumer may be a simple TUN bridge, the secure
-  dataplane, or a relay worker.
-- `dataplane`: Reads from and writes to TUN, parses IP packets, clamps MSS against the live path
-  budget, segments oversized TCP GSO packets, rate-limits ICMP Packet Too Big responses for
-  over-budget packets, selects routes per packet, encrypts and decrypts end-to-end DATA, and applies
-  egress ACLs. It also handles Circuit DNS, FakeIP, and Linux direct fallback. All decrypted traffic
-  sent to a remote egress must pass `EgressPolicy::authorize()`. Native direct is the explicit local
-  egress exception and does not use the remote egress ACL.
+  instance or identity and to check health before sending control or forwarding messages. Each
+  binding's lease deadline, teardown tombstone, relay labels and exit authorization live in one
+  `BindingTable` under one lock: expiry, CLOSE, relay abort and relay rejection remove and
+  tombstone a binding in one critical section, and a Link release removes all of that Link's
+  bindings at once. `circuit::lease` holds `CircuitOpenManager` (the source's circuit leases) and
+  `SessionManager` (receiver sessions for exit-side OPENs and source-side return traffic).
+  They, the return-flow table, and Circuit DNS remain separate components assembled by the
+  `daemon::runtime::CircuitRuntime` facade, whose `release_link` and `release_circuit` are the
+  daemon's only release entry points.
+- `carrier`: Provides authenticated QUIC Links and a bearer abstraction, split by ownership into
+  `handshake`, `endpoint`, `underlay`, `send`, `pmtu`, `fec_link` and `counters`. A `LinkEndpoint`
+  owns the Quinn endpoint together with its shared bare socket, and `Link::new` is the only Link
+  constructor. `carrier::error` centralizes transport errors, while `carrier::Link` adapts the
+  transport to `LinkHandle`. It handles Hello/HelloAck, QUIC streams and DATAGRAMs, bare-UDP
+  receive IDs, fake-TCP adaptation, `PhysicalSession`, PMTU, FEC, Link health, and priority
+  admission; every datagram leaves through the one `send::transmit` pipeline. The carrier holds no
+  topology synchronization state. Ordinary QUIC sockets belong to the carrier; fake-TCP's raw
+  socket and RST guard are implemented by `platform`. Each Link has one consumer for its Forward
+  receive queue; that consumer may be a simple TUN bridge, the secure dataplane, or a relay
+  worker.
+- `dataplane`: Reads from and writes to TUN, clamps MSS against the live path budget, segments
+  oversized TCP GSO packets, rate-limits ICMP Packet Too Big responses for over-budget packets,
+  selects routes per packet, encrypts and decrypts end-to-end DATA, and applies egress ACLs. It
+  also handles Circuit DNS, FakeIP, and Linux direct fallback. `dataplane::transmit` splits the TUN
+  read loop into named stages (exit-side return, FakeIP direct-return restore, classification,
+  route selection, direct or secure send), `dataplane::receive` owns the secure receive path, and
+  `dataplane::dns` owns Circuit DNS; upstream DNS exchanges live in `dns::upstream`. The route
+  snapshot is published through `SharedRoutes`, a synchronous lock handing out `Arc` snapshots, so
+  per-packet lookup never awaits. All decrypted traffic sent to a remote egress must pass
+  `EgressPolicy::authorize()`. Native direct is the explicit local egress exception and does not
+  use the remote egress ACL.
 - `route_sets`: Builds immutable mixed domain/CIDR SiteSets at configuration load. It deduplicates
   by canonical path and content hash. Routes, direct candidates, and path overrides retain a `SetId`
   and shared route specification rather than reparsing files on the packet-processing path.
-- `platform`: Adapts privileged host networking operations. Linux configures TUN, MTU, and overlay
-  and underlay routes through rtnetlink; nftables, NAT, TUN firewall rules, and ctnetlink use
-  `libnftnl`/`libmnl`; fake-TCP uses raw sockets. macOS uses `route`, `ifconfig`, and `pfctl-rs`.
-  Ordinary QUIC, FakeIP DNS, and status sockets belong to `carrier`, `fake_ip`, and `status`,
-  respectively. Runtime setup does not depend on the `ip` or `nft` commands. Lifecycle hooks are an
-  explicit trusted-shell exception.
+- `platform`: Adapts privileged host networking operations behind one facade over a backend chosen
+  at compile time (`platform::linux` or `platform::macos`); other targets fail to compile. Linux
+  configures TUN, MTU, and overlay and underlay routes through rtnetlink; nftables, NAT, TUN
+  firewall rules, and ctnetlink use `libnftnl`/`libmnl`, and every daemon-owned table is replaced
+  atomically on install, with a best-effort delete when an install fails; fake-TCP uses raw sockets
+  and an RAII RST guard. macOS uses `route`, `ifconfig`, and `pfctl-rs`. Ordinary QUIC, DNS, and status
+  sockets belong to `carrier`, `fake_ip`/`dns`, and `status`, respectively. Runtime setup does not
+  depend on the `ip` or `nft` commands. Lifecycle hooks are an explicit trusted-shell exception.
 - `cli`: The library's only public module. It parses arguments, runs key management,
   configuration checks, and read-only management-socket queries, and hands `up` to the daemon.
   `main.rs` only calls `cli::run`.
@@ -289,4 +315,6 @@ QUIC/DNS/status into `platform`, or take advantage of structural reconstruction 
 reloading, protocol compatibility layer, and flow viscosity. These will expand the fault domain, but
 cannot improve the current most important safety invariants and convergence boundaries. For detailed
 Implemented design records, see
-[RFC-0045](specs/RFC-0045-architecture-boundaries-and-simplification.md).
+[RFC-0045](specs/RFC-0045-architecture-boundaries-and-simplification.md). The follow-up
+consolidation of duplicated paths, typed protocol values and single-owner state is recorded in
+[RFC-0051](specs/RFC-0051-module-ownership-consolidation.md).

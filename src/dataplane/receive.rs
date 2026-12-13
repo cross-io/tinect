@@ -273,78 +273,7 @@ pub(super) async fn receive_secure_link<F: FakeIpMode>(
         let source_name = context.egress.names.get(&source).unwrap_or(&link.peer);
         context.metrics.circuit_rx(source_name, packet.len());
         if direction == crypto::DataDirection::DnsForward {
-            let (token, upstream, wire) = match decode_dns_query(&packet) {
-                Ok(query) => query,
-                Err(reason) => {
-                    context.metrics.reject("dns:malformed_query");
-                    tracing::debug!(%reason, ?circuit_id, "Circuit DNS query rejected");
-                    continue;
-                }
-            };
-            if !context
-                .egress
-                .authorize_dns_upstream(&source, upstream.ip())
-            {
-                continue;
-            }
-            let Some(upstream_permit) = context
-                .circuit_dns
-                .try_acquire_upstream(link.instance(), circuit_id)
-            else {
-                context.metrics.reject("dns:upstream_admission");
-                let payload = encode_dns_response(token, 1, 0, 1, b"upstream admission exhausted");
-                if let Some(frame) =
-                    context
-                        .return_flows
-                        .encrypt_dns_return(link.instance(), circuit_id, &payload)
-                {
-                    let _ = link.send_forward(&frame);
-                } else {
-                    context.metrics.reject("dns:return_no_session");
-                }
-                continue;
-            };
-            let wire = wire.to_vec();
-            let response_link = link.clone();
-            let return_flows = context.return_flows.clone();
-            let metrics = context.metrics.clone();
-            context.supervisor.spawn_background(async move {
-                let _upstream_permit = upstream_permit;
-                let result = crate::fake_ip::query_upstream(&upstream, &wire)
-                    .await
-                    .and_then(|message| message.to_vec().map_err(Into::into));
-                let (status, response) = match result {
-                    Ok(response) => (0, response),
-                    Err(error) => (1, error.to_string().into_bytes()),
-                };
-                let total = response.len().div_ceil(DNS_RESPONSE_CHUNK).max(1);
-                let Ok(total) = u16::try_from(total) else {
-                    metrics.reject("dns:response_too_large");
-                    return;
-                };
-                for index in 0..total {
-                    let start = usize::from(index) * DNS_RESPONSE_CHUNK;
-                    let end = (start + DNS_RESPONSE_CHUNK).min(response.len());
-                    let chunk = if start < response.len() {
-                        &response[start..end]
-                    } else {
-                        &[]
-                    };
-                    let payload = encode_dns_response(token, status, index, total, chunk);
-                    let Some(frame) = return_flows.encrypt_dns_return(
-                        response_link.instance(),
-                        circuit_id,
-                        &payload,
-                    ) else {
-                        metrics.reject("dns:return_no_session");
-                        return;
-                    };
-                    if response_link.send_forward(&frame).is_err() {
-                        metrics.reject("dns:return_send_failed");
-                        return;
-                    }
-                }
-            });
+            dns::serve_query(&context, &link, circuit_id, &source, &packet);
             continue;
         }
         context.metrics.capture(&packet);

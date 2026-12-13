@@ -1,3 +1,4 @@
+use super::dns::{decode_dns_response, encode_dns_query};
 use super::*;
 use crate::carrier::{Link, LinkEndpoint};
 use crate::circuit::CircuitId;

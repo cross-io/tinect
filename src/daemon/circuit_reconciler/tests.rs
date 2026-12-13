@@ -1,4 +1,7 @@
 use super::*;
+use crate::observability::Observability;
+use crate::status;
+use crate::topology::Topology;
 
 fn identity(destination: &str, hop: u64) -> crate::reconcile::CircuitIdentity {
     crate::reconcile::CircuitIdentity {
@@ -10,7 +13,7 @@ fn identity(destination: &str, hop: u64) -> crate::reconcile::CircuitIdentity {
 
 #[test]
 fn secure_dataplane_is_required_by_each_route_source() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     assert!(!secure_dataplane_required(&config));
 
     config.direct = Some(crate::config::DirectConfig {
@@ -44,19 +47,14 @@ fn secure_dataplane_is_required_by_each_route_source() {
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&identity::generate().verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(
+                &identity::generate().verifying_key(),
+            ))
         },
     );
     assert!(secure_dataplane_required(&config));
@@ -133,7 +131,7 @@ async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
 
 #[tokio::test]
 async fn renewal_failure_grace_is_cleared_when_the_active_lease_is_gone() {
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
         CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -156,7 +154,7 @@ async fn renewal_failure_grace_is_cleared_when_the_active_lease_is_gone() {
 
 #[tokio::test]
 async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
         CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -211,24 +209,17 @@ async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
 
 #[tokio::test]
 async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config.clone()).unwrap();
@@ -266,7 +257,7 @@ async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
 
 #[tokio::test]
 async fn unconfigured_circuit_worker_exits_before_resolving_topology() {
-    let config = crate::daemon::test_support::minimal_config();
+    let config = crate::test_support::minimal_config();
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
@@ -281,7 +272,7 @@ async fn unconfigured_circuit_worker_exits_before_resolving_topology() {
 
 #[tokio::test]
 async fn expired_renewal_grace_performs_complete_local_revoke() {
-    let config = crate::daemon::test_support::minimal_config();
+    let config = crate::test_support::minimal_config();
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
@@ -426,24 +417,17 @@ fn desired_resolution_reports_ready_or_cooling_down_candidates() {
 
 #[tokio::test]
 async fn configured_destination_without_a_ready_path_starts_one_worker() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -461,7 +445,7 @@ async fn configured_destination_without_a_ready_path_starts_one_worker() {
 
 #[tokio::test]
 async fn removed_destination_worker_exits_before_path_resolution() {
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
         CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -475,7 +459,7 @@ async fn removed_destination_worker_exits_before_path_resolution() {
 
 #[tokio::test]
 async fn renewal_rejects_missing_active_state_peer_and_link() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = dataplane::CircuitOpenManager::default();
     let key = identity::generate();
@@ -485,19 +469,12 @@ async fn renewal_rejects_missing_active_state_peer_and_link() {
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     opens
@@ -532,15 +509,8 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     let accept_peers = std::collections::BTreeMap::from([(
         "source".to_owned(),
         crate::config::Peer {
-            public_key: client_public,
-            endpoints: Vec::new(),
-            upstream_dns: None,
             accept_connections: Some(true),
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
+            ..crate::test_support::peer(client_public)
         },
     )]);
     let accept_key = destination_key.clone();
@@ -585,26 +555,19 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     source_link.mark_topology_snapshot_received();
     source_link.mark_topology_snapshot_acknowledged();
 
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.id = "source".into();
     config.identity_key = Some(identity::encode_secret(&source_key));
     config.identity_key_path = None;
     config.peers.insert(
         "destination".into(),
         crate::config::Peer {
-            public_key: destination_public.clone(),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["source".into(), "destination".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(destination_public.clone())
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -714,15 +677,8 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     let accept_peers = std::collections::BTreeMap::from([(
         "source".to_owned(),
         crate::config::Peer {
-            public_key: identity::encode_public(&source_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
             accept_connections: Some(true),
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
+            ..crate::test_support::peer(identity::encode_public(&source_key.verifying_key()))
         },
     )]);
     let accept_key = destination_key.clone();
@@ -767,7 +723,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     source_link.mark_topology_snapshot_received();
     source_link.mark_topology_snapshot_acknowledged();
 
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.id = "source".into();
     config.identity_key = Some(identity::encode_secret(&source_key));
     config.identity_key_path = None;
@@ -778,19 +734,12 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     config.peers.insert(
         "destination".into(),
         crate::config::Peer {
-            public_key: destination_public.clone(),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["source".into(), "destination".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(destination_public.clone())
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -956,24 +905,17 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
 
 #[tokio::test]
 async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -1006,7 +948,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
         .await
         .unwrap();
 
-    let removed_runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let removed_runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let removed_supervisor = DaemonSupervisor::default();
     let removed_context = CircuitReconcileContext::new(
         &removed_runtime,
@@ -1068,18 +1010,10 @@ fn secure_dataplane_is_required_by_route_imports_overrides_and_domains() {
     assert!(destinations.contains("domain-exit"));
 
     // Path override routes alone also require the secure dataplane.
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&route_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: vec![crate::config::RouteOverride {
@@ -1089,6 +1023,7 @@ fn secure_dataplane_is_required_by_route_imports_overrides_and_domains() {
                 }],
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&route_key.verifying_key()))
         },
     );
     assert!(!config.override_route_prefixes().is_empty());
@@ -1105,7 +1040,7 @@ fn nonretryable_rejection_wait_without_a_rejection_never_waits() {
 
 #[tokio::test]
 async fn desired_resolution_marks_a_candidate_ready_or_reports_cooldown() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let path = crate::reconcile::ResolvedPath {
         destination: "exit".into(),
         ordered_path: vec!["source".into(), "exit".into()],
@@ -1156,24 +1091,17 @@ async fn desired_resolution_marks_a_candidate_ready_or_reports_cooldown() {
 
 #[tokio::test]
 async fn migration_status_updates_only_the_matching_circuit() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -1230,7 +1158,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
 
 #[tokio::test]
 async fn migration_failure_logging_requires_a_started_migration() {
-    let config = crate::daemon::test_support::minimal_config();
+    let config = crate::test_support::minimal_config();
     let opens = dataplane::CircuitOpenManager::default();
     // No migration record at all: nothing to log.
     log_migration_failure(&config, "exit", &opens, "no migration").await;
@@ -1254,8 +1182,8 @@ async fn migration_failure_logging_requires_a_started_migration() {
 
 #[tokio::test]
 async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let pair = crate::test_support::link_pair().await;
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     runtime
         .links
         .lock()
@@ -1355,7 +1283,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
 
 #[tokio::test]
 async fn renewal_without_a_configured_peer_keeps_the_lease() {
-    let config = crate::daemon::test_support::minimal_config();
+    let config = crate::test_support::minimal_config();
     let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = dataplane::CircuitOpenManager::default();
     opens
@@ -1377,7 +1305,7 @@ async fn renewal_without_a_configured_peer_keeps_the_lease() {
 
 #[tokio::test]
 async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -1410,7 +1338,7 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
 
 #[tokio::test]
 async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -1538,24 +1466,17 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
 
 #[tokio::test]
 async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -1607,7 +1528,7 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
 
 #[tokio::test]
 async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -1701,24 +1622,17 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
 
 #[tokio::test]
 async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -1760,7 +1674,7 @@ async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
 
 #[tokio::test]
 async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -1842,10 +1756,12 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
 
 #[tokio::test]
 async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pending() {
-    let active_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let candidate_pair = crate::daemon::circuit_resolution::tests::link_pair_with_client_key(
-        active_pair.client_key.clone(),
-    )
+    let active_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::LinkPairSpec {
+        client_key: active_pair.client_key.clone(),
+        ..Default::default()
+    }
+    .connect()
     .await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
@@ -1913,8 +1829,8 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
 
 #[tokio::test]
 async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease() {
-    let active_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let candidate_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let active_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::link_pair().await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
         vec![vec!["a", "exit"]],
@@ -1924,17 +1840,9 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
     let exit_identity = config.peer_identity("exit").unwrap();
     config.peers.insert(
         relay_name.into(),
-        crate::config::Peer {
-            public_key: identity::encode_public(&candidate_pair.client_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
-        },
+        crate::test_support::peer(identity::encode_public(
+            &candidate_pair.client_key.verifying_key(),
+        )),
     );
     config.peers.get_mut("exit").unwrap().paths = vec![crate::config::ConfiguredPath {
         path: vec!["a".into(), relay_name.into(), "exit".into()],
@@ -2112,24 +2020,17 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
 
 #[tokio::test]
 async fn reconciler_worker_reconciles_on_active_generation_changes() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
         crate::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
             paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -2158,7 +2059,7 @@ async fn reconciler_worker_reconciles_on_active_generation_changes() {
 
 #[tokio::test(start_paused = true)]
 async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -2194,7 +2095,7 @@ async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
 
 #[tokio::test]
 async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -2246,7 +2147,7 @@ async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
 
 #[tokio::test(start_paused = true)]
 async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -2293,9 +2194,7 @@ async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
 
 /// Peer-side responder that acknowledges every OPEN/RENEW arriving on the
 /// client end of a link pair.
-fn spawn_client_ack_driver(
-    pair: &crate::daemon::circuit_resolution::tests::LinkPair,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_client_ack_driver(pair: &crate::test_support::LinkPair) -> tokio::task::JoinHandle<()> {
     let client_link = pair.client_link.clone();
     let client_key = pair.client_key.clone();
     tokio::spawn(async move {
@@ -2337,7 +2236,7 @@ fn spawn_client_ack_driver(
 /// Source-side resolver that publishes acknowledged OPEN/RENEW results
 /// into the open manager, mirroring the control-plane handler.
 fn spawn_server_resolve_driver(
-    pair: &crate::daemon::circuit_resolution::tests::LinkPair,
+    pair: &crate::test_support::LinkPair,
     opens: dataplane::CircuitOpenManager,
     destination_public: String,
 ) -> tokio::task::JoinHandle<()> {
@@ -2389,7 +2288,7 @@ fn spawn_drain_driver(link: &Arc<crate::carrier::Link>) -> tokio::task::JoinHand
     })
 }
 
-fn close_pair(pair: &crate::daemon::circuit_resolution::tests::LinkPair) {
+fn close_pair(pair: &crate::test_support::LinkPair) {
     pair.server_link.close("test complete");
     pair.client_link.close("test complete");
     pair.client_endpoint.close(0u32.into(), b"test complete");
@@ -2463,8 +2362,8 @@ async fn wait_for_swap_paused(
 /// A configured "exit" destination reachable directly through
 /// `active_pair` or through the `relay` node backed by `candidate_pair`.
 struct MigrationHarness {
-    active_pair: crate::daemon::circuit_resolution::tests::LinkPair,
-    candidate_pair: crate::daemon::circuit_resolution::tests::LinkPair,
+    active_pair: crate::test_support::LinkPair,
+    candidate_pair: crate::test_support::LinkPair,
     runtime: Runtime,
     local_identity: String,
     relay_identity: String,
@@ -2478,25 +2377,17 @@ async fn migration_harness(
     deadline_secs: u64,
     drain_timeout_secs: u64,
 ) -> MigrationHarness {
-    let active_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let candidate_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let active_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::link_pair().await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
         exit_paths,
     );
     config.peers.insert(
         "relay".into(),
-        crate::config::Peer {
-            public_key: identity::encode_public(&candidate_pair.client_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
-        },
+        crate::test_support::peer(identity::encode_public(
+            &candidate_pair.client_key.verifying_key(),
+        )),
     );
     config.path_migration.readiness_stability_secs = readiness_stability_secs;
     config.path_migration.deadline_secs = deadline_secs;
@@ -2641,8 +2532,8 @@ async fn shutdown_harness(harness: &MigrationHarness, supervisor: &DaemonSupervi
 
 #[tokio::test]
 async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let pair = crate::test_support::link_pair().await;
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     runtime
         .links
         .lock()
@@ -2702,7 +2593,7 @@ async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
 
 #[tokio::test]
 async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -2774,7 +2665,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
 
 #[tokio::test]
 async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -2898,7 +2789,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
 
 #[tokio::test]
 async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -2995,7 +2886,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
 
 #[tokio::test(start_paused = true)]
 async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3061,7 +2952,7 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
 
 #[tokio::test]
 async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3151,7 +3042,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
 
 #[tokio::test]
 async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3656,7 +3547,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
 
 #[tokio::test(start_paused = true)]
 async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3709,7 +3600,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
 
 #[tokio::test(start_paused = true)]
 async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3906,4 +3797,281 @@ async fn unbounded_readiness_stability_keeps_migration_pending() {
     drivers.2.abort();
     drivers.3.abort();
     shutdown_harness(&harness, &supervisor).await;
+}
+
+#[test]
+fn circuit_open_retry_is_bounded_and_destination_jittered() {
+    for attempt in [0, 1, 8, 9, 16, 100, u32::MAX] {
+        let delay = circuit_open_retry_delay("exit-a", attempt);
+        assert!((225..=5_500).contains(&delay.as_millis()));
+        assert_eq!(delay, circuit_open_retry_delay("exit-a", attempt));
+    }
+    assert_ne!(
+        circuit_open_retry_delay("exit-a", 5),
+        circuit_open_retry_delay("exit-b", 5)
+    );
+}
+
+#[test]
+fn candidate_failure_quarantine_is_bounded_and_expires() {
+    let identity = crate::reconcile::CircuitIdentity {
+        destination: "exit".into(),
+        ordered_path: vec!["source".into(), "relay".into(), "exit".into()],
+        first_hop_link_instance: 9,
+    };
+    let mut failures = HashMap::new();
+    record_candidate_failure(&mut failures, "exit", identity.clone());
+    let first_retry_at = failures.get(&identity).expect("first failure").retry_at;
+    assert!(first_retry_at > Instant::now());
+    assert_eq!(failures.get(&identity).expect("first failure").attempts, 1);
+    record_candidate_failure(&mut failures, "exit", identity.clone());
+    let second = failures.get(&identity).expect("second failure");
+    assert!(second.retry_at > first_retry_at);
+    assert_eq!(second.attempts, 2);
+    assert!(candidate_failure_delay("exit", u32::MAX) <= std::time::Duration::from_secs(61));
+}
+
+#[test]
+fn nonretryable_rejection_waits_only_for_the_same_circuit_identity() {
+    let now = Instant::now();
+    let identity = crate::reconcile::CircuitIdentity {
+        destination: "exit".into(),
+        ordered_path: vec!["source".into(), "exit".into()],
+        first_hop_link_instance: 7,
+    };
+    let mut rejection = Some((identity.clone(), now + std::time::Duration::from_secs(3)));
+    assert_eq!(
+        nonretryable_rejection_wait(&mut rejection, Some(&identity), now),
+        Some(std::time::Duration::from_secs(3)),
+    );
+    assert!(rejection.is_some());
+
+    let replacement = crate::reconcile::CircuitIdentity {
+        first_hop_link_instance: 8,
+        ..identity
+    };
+    assert_eq!(
+        nonretryable_rejection_wait(&mut rejection, Some(&replacement), now),
+        None,
+    );
+    assert!(rejection.is_none());
+
+    let mut expired = Some((replacement.clone(), now - std::time::Duration::from_secs(1)));
+    assert!(nonretryable_rejection_wait(&mut expired, Some(&replacement), now).is_none());
+    assert!(expired.is_none());
+}
+
+#[test]
+fn unix_timestamps_are_nonzero_and_monotonic_enough_for_status() {
+    assert!(unix_now() > 0);
+    assert!(unix_timestamp_secs() > 0);
+}
+
+#[test]
+fn secure_dataplane_and_destination_helpers_cover_empty_and_configured_modes() {
+    let mut config = crate::test_support::minimal_config();
+    assert!(!secure_dataplane_required(&config));
+    assert!(config.circuit_destinations().is_empty());
+
+    let peer_key = identity::generate();
+    config.peers.insert(
+        "exit".into(),
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
+                path: vec!["a".into(), "exit".into()],
+                override_routes: Vec::new(),
+                override_upstream_dns: None,
+            }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
+        },
+    );
+    assert!(config.circuit_destinations().contains("exit"));
+    config
+        .allowed_local_ports
+        .push(crate::config::AllowedLocalPort {
+            allow: vec!["tcp(443)".parse().unwrap()],
+            deny: Vec::new(),
+            r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
+        });
+    assert!(secure_dataplane_required(&config));
+}
+
+#[tokio::test]
+async fn empty_configuration_does_not_start_circuit_workers() {
+    let config = crate::test_support::minimal_config();
+    let runtime = Runtime::new(config.clone()).unwrap();
+    let supervisor = DaemonSupervisor::default();
+    let context = crate::daemon::circuit_reconciler::CircuitReconcileContext::new(
+        &runtime,
+        Arc::new(identity::generate()),
+        supervisor.clone(),
+    );
+    open_configured_circuits(&context).await.unwrap();
+    assert_eq!(supervisor.task_count(), 0);
+    supervisor
+        .shutdown(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
+    let config = crate::test_support::minimal_config();
+    let runtime = Runtime::new(config.clone()).unwrap();
+    let circuit_id = crate::circuit::CircuitId([61; 16]);
+    let circuit_key = chacha20poly1305::Key::from([61; 32]);
+    runtime
+        .circuits
+        .opens
+        .activate(
+            "exit".into(),
+            circuit_id,
+            circuit_key,
+            61,
+            (vec!["source".into(), "exit".into()], 1200),
+        )
+        .await;
+    runtime
+        .circuits
+        .return_flows
+        .install_circuit(61, circuit_id, circuit_key);
+    let source = identity::generate();
+    runtime
+        .circuits
+        .sessions
+        .install_open(61, circuit_id, source.verifying_key(), circuit_key)
+        .await;
+    let mut sender = crate::crypto::SenderSession::from_key(circuit_id, circuit_key);
+    let frame = sender.encrypt(b"payload").expect("session frame").to_vec();
+    assert!(
+        runtime
+            .circuits
+            .sessions
+            .open_data(61, &frame)
+            .await
+            .is_ok()
+    );
+    assert!(
+        runtime
+            .circuits
+            .return_flows
+            .encrypt_dns_return(61, circuit_id, b"dns")
+            .is_some()
+    );
+    let active = runtime
+        .circuits
+        .opens
+        .active_for_destination("exit")
+        .await
+        .unwrap();
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let supervisor = DaemonSupervisor::default();
+    hard_revoke_active_circuit(
+        &runtime.circuits.opens,
+        &runtime.circuits.sessions,
+        &runtime.circuits.return_flows,
+        &runtime.circuits.circuit_dns,
+        "exit",
+        &active,
+        &links,
+        &identity::generate(),
+        &supervisor,
+        "test revocation",
+    )
+    .await;
+    assert!(
+        runtime
+            .circuits
+            .opens
+            .active_for_destination("exit")
+            .await
+            .is_none()
+    );
+    assert!(
+        runtime
+            .circuits
+            .return_flows
+            .encrypt_dns_return(61, circuit_id, b"dns")
+            .is_none()
+    );
+    assert_eq!(
+        runtime.circuits.sessions.open_data(61, &frame).await,
+        Err(crate::crypto::CryptoError::UnknownSession)
+    );
+    supervisor
+        .shutdown(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn migration_status_and_failure_logging_update_the_local_snapshot() {
+    let config = crate::test_support::minimal_config();
+    let state = Arc::new(tokio::sync::RwLock::new(
+        crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+    ));
+    state
+        .write()
+        .await
+        .status
+        .circuits
+        .push(status::CircuitStatus {
+            destination: "exit".into(),
+            destination_identity: None,
+            active_path: Vec::new(),
+            active_path_names: Vec::new(),
+            healthy: true,
+            migration_state: MigrationState::Stable,
+            preferred_path: Vec::new(),
+            preferred_path_names: Vec::new(),
+            migration_started_at: None,
+            migration_last_error: None,
+        });
+    update_migration_status(
+        &state,
+        &config,
+        "exit",
+        &["unknown".into()],
+        MigrationState::MigrationOverdue,
+        Some(123),
+        Some("failed".into()),
+    )
+    .await;
+    {
+        let daemon = state.read().await;
+        let circuit = &daemon.status.circuits[0];
+        assert_eq!(circuit.migration_state, MigrationState::MigrationOverdue);
+        assert_eq!(circuit.preferred_path, vec!["unknown"]);
+        assert_eq!(circuit.preferred_path_names, vec![None]);
+        assert_eq!(circuit.migration_started_at, Some(123));
+        assert_eq!(circuit.migration_last_error.as_deref(), Some("failed"));
+    }
+
+    let opens = dataplane::CircuitOpenManager::default();
+    let identity = crate::reconcile::CircuitIdentity {
+        destination: "exit".into(),
+        ordered_path: vec!["source".into(), "exit".into()],
+        first_hop_link_instance: 62,
+    };
+    assert!(matches!(
+        opens
+            .migration_readiness("exit", &identity, true, std::time::Duration::ZERO)
+            .await,
+        Some(dataplane::MigrationReadiness::Ready)
+    ));
+    opens.begin_migration("exit").await;
+    log_migration_failure(&config, "exit", &opens, "test failure").await;
+}
+
+#[tokio::test]
+async fn candidate_resolution_without_a_candidate_preserves_unavailable_state() {
+    let config = crate::test_support::minimal_config();
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
+    let resolution = resolve_destination(&config, "missing", &links, &topology, None, 0, 0).await;
+    let desired = desired_resolution_for_candidate(&resolution, None);
+    assert!(matches!(
+        desired.availability,
+        crate::reconcile::Availability::TemporarilyUnavailable { .. }
+    ));
 }

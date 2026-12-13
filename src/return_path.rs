@@ -351,72 +351,13 @@ mod tests {
     use crate::carrier::Link;
 
     async fn connected_full_quic_links() -> (Arc<Link>, Arc<Link>) {
-        let client_key = crate::identity::generate();
-        let server_key = crate::identity::generate();
-        let server_public = crate::identity::encode_public(&server_key.verifying_key());
-        let (server, _) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let address = server.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            crate::config::Peer {
-                public_key: crate::identity::encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            crate::carrier::accept_with_bare(
-                &server,
-                None,
-                crate::config::CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = Arc::new(
-            crate::carrier::connect_with_link_health_and_bare(
-                &client,
-                None,
-                address,
-                crate::config::CarrierProtocol::QuicFull,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &crate::config::LinkHealthConfig::default(),
-            )
-            .await
-            .unwrap(),
-        );
-        let server_link = Arc::new(server_task.await.unwrap());
-        (client_link, server_link)
+        let pair = crate::test_support::LinkPairSpec {
+            protocol: crate::config::CarrierProtocol::QuicFull,
+            ..Default::default()
+        }
+        .connect()
+        .await;
+        (pair.client_link, pair.server_link)
     }
 
     fn read_u16(packet: &[u8], offset: usize) -> Option<u16> {

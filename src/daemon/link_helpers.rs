@@ -158,3 +158,124 @@ pub(crate) async fn remove_link_if_current(
         .await;
     }
 }
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_delay_is_bounded_exponential_backoff() {
+        assert_eq!(reconnect_delay(2, 0), std::time::Duration::ZERO);
+        assert_eq!(reconnect_delay(2, 1), std::time::Duration::from_millis(100));
+        assert_eq!(reconnect_delay(2, 2), std::time::Duration::from_millis(250));
+        assert_eq!(reconnect_delay(2, 3), std::time::Duration::from_millis(500));
+        assert_eq!(reconnect_delay(2, 4).as_secs(), 2);
+        assert_eq!(reconnect_delay(2, 7).as_secs(), 5);
+        assert_eq!(reconnect_delay(2, 8).as_secs(), 5);
+        assert_eq!(reconnect_delay(2, 9).as_secs(), 5);
+        assert_eq!(reconnect_delay(30, u32::MAX).as_secs(), 5);
+    }
+
+    #[test]
+    fn reconnect_jitter_stays_within_ten_percent_and_is_deterministic() {
+        for streak in 1..=12 {
+            let base = reconnect_delay(2, streak);
+            let jittered = reconnect_delay_with_jitter(2, streak, 42);
+            let spread = (base.as_millis() / 10).max(1);
+            let lower = base.as_millis().saturating_sub(spread);
+            let upper = base.as_millis().saturating_add(spread);
+            assert!((lower..=upper).contains(&jittered.as_millis()));
+            assert_eq!(jittered, reconnect_delay_with_jitter(2, streak, 42));
+            assert!(jittered >= std::time::Duration::from_millis(1));
+        }
+        assert_ne!(
+            reconnect_delay_with_jitter(2, 4, 1),
+            reconnect_delay_with_jitter(2, 4, 2)
+        );
+        assert_ne!(
+            reconnect_jitter_seed("edge-a", "quic://127.0.0.1:1"),
+            reconnect_jitter_seed("edge-b", "quic://127.0.0.1:1")
+        );
+    }
+
+    #[test]
+    fn outbound_attempt_timeout_bounds_a_stalled_handshake() {
+        let health = LinkHealthConfig {
+            keepalive_secs: 10,
+            idle_timeout_secs: 35,
+            reconnect_interval_secs: 2,
+        };
+        assert_eq!(outbound_attempt_timeout(&health).as_secs(), 5);
+
+        let zero = LinkHealthConfig {
+            keepalive_secs: 1,
+            idle_timeout_secs: 0,
+            reconnect_interval_secs: 1,
+        };
+        assert_eq!(outbound_attempt_timeout(&zero).as_secs(), 5);
+    }
+
+    #[test]
+    fn outbound_bind_address_matches_resolved_remote_family() {
+        let ipv4_listener: SocketAddr = "192.0.2.10:4433".parse().unwrap();
+        let ipv6_listener: SocketAddr = "[2001:db8::10]:4433".parse().unwrap();
+        let ipv4_remote: SocketAddr = "198.51.100.20:4434".parse().unwrap();
+        let ipv6_remote: SocketAddr = "[2001:db8::20]:4434".parse().unwrap();
+
+        assert_eq!(
+            outbound_bind_address(ipv4_listener, ipv4_remote),
+            "192.0.2.10:0".parse().unwrap()
+        );
+        assert_eq!(
+            outbound_bind_address(ipv4_listener, ipv6_remote),
+            "[::]:0".parse().unwrap()
+        );
+        assert_eq!(
+            outbound_bind_address(ipv6_listener, ipv4_remote),
+            "0.0.0.0:0".parse().unwrap()
+        );
+        assert_eq!(
+            outbound_bind_address(ipv6_listener, ipv6_remote),
+            "[2001:db8::10]:0".parse().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_endpoint_uses_a_fresh_ephemeral_port() {
+        let health = LinkHealthConfig {
+            keepalive_secs: 10,
+            idle_timeout_secs: 35,
+            reconnect_interval_secs: 2,
+        };
+        let (listener, _) = carrier::endpoint_with_options_and_bare(
+            crate::config::CarrierProtocol::Quic,
+            "127.0.0.1:0".parse().unwrap(),
+            &health,
+            None,
+            None,
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        )
+        .unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        let listener_port = listener_addr.port();
+        assert_ne!(listener_port, 0);
+
+        let (outbound, _) = carrier::endpoint_with_options_and_bare(
+            crate::config::CarrierProtocol::Quic,
+            outbound_bind_address(listener_addr, "198.51.100.20:4433".parse().unwrap()),
+            &health,
+            None,
+            None,
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        )
+        .unwrap();
+        let outbound_port = outbound.local_addr().unwrap().port();
+        assert_ne!(outbound_port, 0);
+        assert_ne!(outbound_port, listener_port);
+        assert_eq!(listener.local_addr().unwrap().port(), listener_port);
+
+        listener.close(0u32.into(), b"test complete");
+        outbound.close(0u32.into(), b"test complete");
+    }
+}

@@ -132,8 +132,8 @@ pub(crate) async fn resolve_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::circuit_resolution::tests::link_pair;
     use crate::identity;
+    use crate::test_support::link_pair;
     use crate::topology::LinkMetric;
 
     fn lsa_for(
@@ -156,7 +156,7 @@ mod tests {
     }
 
     fn config_with_identity() -> Config {
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         let key = identity::generate();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
@@ -164,14 +164,6 @@ mod tests {
         config.peers.insert(
             "exit".into(),
             crate::config::Peer {
-                public_key: identity::encode_public(&peer_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
                 paths: vec![
                     crate::config::ConfiguredPath {
                         path: vec!["a".into()],
@@ -184,6 +176,7 @@ mod tests {
                         override_upstream_dns: None,
                     },
                 ],
+                ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
             },
         );
         config
@@ -225,15 +218,9 @@ mod tests {
         config.peers.insert(
             "relay".into(),
             crate::config::Peer {
-                public_key: identity::encode_public(&relay_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
                 allow_transit: Some(true),
                 allow_relay: Some(true),
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&relay_key.verifying_key()))
             },
         );
         config.peers.get_mut("exit").unwrap().paths.clear();

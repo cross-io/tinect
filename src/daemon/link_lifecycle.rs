@@ -365,26 +365,24 @@ pub(crate) async fn start_links(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CarrierProtocol;
+    use crate::config::{CarrierProtocol, LinkHealthConfig};
+    use crate::daemon::{
+        physical_dispatch::spawn_physical_dispatcher, route_snapshot::build_route_snapshot,
+    };
+    use crate::physical::PhysicalPayload;
+    use crate::test_support::{LinkPair, LinkPairSpec, wait_until};
     use ed25519_dalek::SigningKey;
     use std::time::Duration;
 
     fn peer_config(key: &SigningKey, endpoints: Vec<String>) -> crate::config::Peer {
         crate::config::Peer {
-            public_key: identity::encode_public(&key.verifying_key()),
             endpoints,
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
+            ..crate::test_support::peer(identity::encode_public(&key.verifying_key()))
         }
     }
 
     fn loopback_config(id: &str) -> Config {
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.id = id.into();
         config.listen = "quic://127.0.0.1:0".into();
         config
@@ -416,21 +414,6 @@ mod tests {
             .iter()
             .find(|link| link.peer == peer)
             .is_some_and(|link| link.healthy)
-    }
-
-    async fn wait_until<F, Fut>(mut condition: F, timeout: Duration, description: &str)
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = bool>,
-    {
-        let deadline = std::time::Instant::now() + timeout;
-        while !condition().await {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for {description}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
     }
 
     /// Reserve a loopback UDP port and retain the socket so it cannot be
@@ -482,7 +465,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_listen_url_with_an_unknown_scheme() {
         let key = Arc::new(identity::generate());
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.listen = "http://127.0.0.1:0".into();
         let runtime = Runtime::new(config.clone()).unwrap();
         let error = match start_links(&config, &runtime, DaemonSupervisor::default(), &key).await {
@@ -500,7 +483,7 @@ mod tests {
         let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = blocker.local_addr().unwrap().port();
         let key = Arc::new(identity::generate());
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.listen = format!("quic://127.0.0.1:{port}");
         let runtime = Runtime::new(config.clone()).unwrap();
         let result = start_links(&config, &runtime, DaemonSupervisor::default(), &key).await;
@@ -633,7 +616,7 @@ mod tests {
         let runtime = Runtime::new(config.clone()).unwrap();
         // A link that closed while still registered must be reclaimed by the
         // dialer instead of suppressing retries forever.
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         pair.client_link.close("superseded test link");
         runtime
             .links
@@ -677,7 +660,7 @@ mod tests {
         let runtime = Runtime::new(config.clone()).unwrap();
         // A healthy link registered before the dialer starts suppresses
         // dialing until the link closes.
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         runtime
             .links
             .lock()
@@ -847,5 +830,234 @@ mod tests {
         .await;
         drop(sink);
         supervisor.shutdown(Duration::from_secs(2)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_links_starts_the_listener_without_creating_a_tun() {
+        let mut config = crate::test_support::minimal_config();
+        config.listen = "quic://127.0.0.1:0".into();
+        let runtime = Runtime::new(config.clone()).unwrap();
+        let supervisor = DaemonSupervisor::default();
+        let (router, _listen_addr) = start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &Arc::new(identity::generate()),
+        )
+        .await
+        .unwrap();
+        assert!(!router.has_secure_dataplane());
+        assert!(supervisor.task_count() >= 1);
+        supervisor
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_links_accepts_and_registers_an_authenticated_inbound_link() {
+        let client_key = identity::generate();
+        let server_key = identity::generate();
+
+        let mut config = crate::test_support::minimal_config();
+        config.id = "server".into();
+        config.identity_key = Some(identity::encode_secret(&server_key));
+        config.identity_key_path = None;
+        config.listen = "quic://127.0.0.1:0".into();
+        config.peers.insert(
+            "client".into(),
+            crate::config::Peer {
+                accept_connections: Some(true),
+                ..crate::test_support::peer(identity::encode_public(&client_key.verifying_key()))
+            },
+        );
+        let runtime = Runtime::new(config.clone()).unwrap();
+        let supervisor = DaemonSupervisor::default();
+        let (_router, listen_addr) = start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &Arc::new(server_key.clone()),
+        )
+        .await
+        .unwrap();
+
+        let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
+            crate::config::CarrierProtocol::Quic,
+            "127.0.0.1:0".parse().unwrap(),
+            &LinkHealthConfig::default(),
+            None,
+            None,
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        )
+        .unwrap();
+        let client_link = carrier::connect_with_link_health_and_bare_and_fec(
+            &client_endpoint,
+            client_bare.as_ref(),
+            listen_addr,
+            crate::config::CarrierProtocol::Quic,
+            "server",
+            &identity::encode_public(&server_key.verifying_key()),
+            "client",
+            &client_key,
+            &LinkHealthConfig::default(),
+            0,
+        )
+        .await
+        .unwrap();
+
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let Some(link) = runtime.links.lock().get("client").cloned() {
+                    break link;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted.peer, "client");
+        assert!(accepted.is_healthy());
+
+        client_link.close("test complete");
+        client_endpoint.close(0u32.into(), b"test complete");
+        supervisor
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_links_registers_an_outbound_supervisor_for_a_configured_peer() {
+        let mut config = crate::test_support::minimal_config();
+        config.listen = "quic://127.0.0.1:0".into();
+        let peer_key = identity::generate();
+        config.peers.insert(
+            "exit".into(),
+            crate::config::Peer {
+                endpoints: vec!["quic://127.0.0.1:1".into()],
+                ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
+            },
+        );
+        config.connect_to.push("exit".into());
+        let runtime = Runtime::new(config.clone()).unwrap();
+        let supervisor = DaemonSupervisor::default();
+        let (_router, _listen_addr) = start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &Arc::new(identity::generate()),
+        )
+        .await
+        .unwrap();
+        assert!(supervisor.task_count() >= 2);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        supervisor
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_link_drives_physical_dispatch_and_route_snapshot() {
+        let LinkPair {
+            client_link,
+            server_link,
+            client_key: source_key,
+            server_key,
+            client_endpoint,
+            ..
+        } = LinkPairSpec {
+            client_name: "source",
+            ..Default::default()
+        }
+        .connect()
+        .await;
+
+        let mut config = crate::test_support::minimal_config();
+        config.identity_key = Some(identity::encode_secret(&server_key));
+        config.identity_key_path = None;
+        config.peers.insert(
+            "exit".into(),
+            crate::config::Peer {
+                routes: vec![serde_yaml::from_str("ip_cidr: 10.0.0.0/8").unwrap()],
+                ..crate::test_support::peer(identity::encode_public(&source_key.verifying_key()))
+            },
+        );
+        let runtime = Runtime::new(config.clone()).unwrap();
+        runtime
+            .links
+            .lock()
+            .insert("exit".into(), server_link.clone());
+        server_link.set_healthy(true);
+        let circuit_id = crate::circuit::CircuitId([7; 16]);
+        runtime
+            .circuits
+            .opens
+            .activate(
+                "exit".into(),
+                circuit_id,
+                chacha20poly1305::Key::from([3; 32]),
+                server_link.instance(),
+                (
+                    vec![
+                        config.local_identity().unwrap(),
+                        identity::node_id(&source_key.verifying_key()),
+                    ],
+                    1200,
+                ),
+            )
+            .await;
+        let snapshot = build_route_snapshot(
+            &config,
+            &runtime.links,
+            &runtime.topology,
+            &runtime.circuits.opens,
+        )
+        .await;
+        assert_eq!(snapshot.all_bindings().count(), 1);
+        assert_eq!(snapshot.healthy_prefixes().count(), 1);
+
+        let mut receiver = server_link.take_forward_receiver().await.unwrap();
+        let supervisor = DaemonSupervisor::default();
+        spawn_physical_dispatcher(server_link.clone(), supervisor.clone());
+        client_link
+            .send_physical(PhysicalPayload::Keepalive)
+            .unwrap();
+        let payload = vec![0x5a; crate::crypto::FRAME_OVERHEAD + 3];
+        client_link
+            .send_physical(PhysicalPayload::Forward(payload.clone()))
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            payload
+        );
+        // A closed registered Link must be removed before the outbound
+        // supervisor schedules its reconnect attempt.
+        server_link.close("stale link");
+        let mut reconnect_config = config.clone();
+        reconnect_config.listen = "quic://127.0.0.1:0".into();
+        reconnect_config.peers.get_mut("exit").unwrap().endpoints =
+            vec!["quic://127.0.0.1:1".into()];
+        reconnect_config.connect_to = vec!["exit".into()];
+        let (_router, _listen_addr) = start_links(
+            &reconnect_config,
+            &runtime,
+            supervisor.clone(),
+            &Arc::new(server_key.clone()),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        client_link.close("test complete");
+        server_link.close("test complete");
+        client_endpoint.close(0u32.into(), b"test complete");
+        supervisor
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 }

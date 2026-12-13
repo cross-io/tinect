@@ -19,56 +19,5 @@ pub(crate) mod support;
 mod topology_advertisements;
 pub(crate) mod topology_sync;
 
-#[cfg(test)]
-mod tests;
-
 pub(super) use status_refresh::start_status_refresh;
 pub(super) use topology_advertisements::start_topology_advertisements;
-
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[cfg(test)]
-pub(crate) mod test_support {
-    use crate::config::Config;
-
-    pub(crate) fn backdate_monotonic_epoch() {
-        crate::circuit::backdate_monotonic_epoch();
-    }
-
-    pub(crate) fn minimal_config() -> Config {
-        Config {
-            id: "a".into(),
-            accept_connections: true,
-            allow_transit: true,
-            identity_key: None,
-            identity_key_path: Some("unused".into()),
-            listen: "quic://127.0.0.1:1".into(),
-            fake_tcp_reset_key: Default::default(),
-            fwmark: None,
-            managed_routes: true,
-            carrier_interface: None,
-            dns_servers: Default::default(),
-            fake_ip: None,
-            route_sets: Default::default(),
-            nft_healthy_set: None,
-            direct: None,
-            post_up: None,
-            pre_down: None,
-            tun: crate::config::TunConfig {
-                enabled: true,
-                name: "tinea".into(),
-                addresses: vec!["10.64.0.1/32".parse().unwrap()],
-                mtu: 1280,
-                clamp_mss: true,
-            },
-            runtime: Default::default(),
-            link_health: Default::default(),
-            path_migration: Default::default(),
-            peers: Default::default(),
-            connect_to: Default::default(),
-            repair_rate: 0.0,
-            path_policies: Default::default(),
-            allowed_routes: Default::default(),
-            allowed_local_ports: Default::default(),
-        }
-    }
-}

@@ -1336,12 +1336,9 @@ mod tests {
 
     #[tokio::test]
     async fn direct_conntrack_worker_opens_flushes_and_deletes_idempotently() {
-        if crate::platform::effective_uid() != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let conntrack = DirectConntrack::open(32124).unwrap();
         let key = conntrack.delete_default(&ipv4_udp_packet()).await.unwrap();
         assert_eq!(key, conntrack.flow_key(&ipv4_udp_packet()).unwrap());

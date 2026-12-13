@@ -163,8 +163,8 @@ pub(crate) async fn build_route_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::circuit_resolution::tests::link_pair_with_client_key;
     use crate::identity;
+    use crate::test_support::{LinkPairSpec, link_pair};
     use crate::topology::Topology;
     use std::{collections::HashMap, sync::Arc};
 
@@ -172,21 +172,14 @@ mod tests {
         exit_key: &ed25519_dalek::SigningKey,
         routes: Vec<crate::config::PeerRoute>,
     ) -> Config {
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&identity::generate()));
         config.identity_key_path = None;
         config.peers.insert(
             "exit".into(),
             crate::config::Peer {
-                public_key: identity::encode_public(&exit_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
                 routes,
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&exit_key.verifying_key()))
             },
         );
         config
@@ -199,7 +192,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_active_snapshot_has_no_secure_or_domain_bindings() {
-        let config = crate::daemon::test_support::minimal_config();
+        let config = crate::test_support::minimal_config();
         let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = dataplane::CircuitOpenManager::default();
@@ -212,7 +205,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_ip_routes_are_bound_with_capacity_evidence_cached_per_link() {
-        let pair = link_pair_with_client_key(identity::generate()).await;
+        let pair = link_pair().await;
         let config = config_with_exit_route(
             &pair.client_key,
             vec![ip_route("198.51.100.0/24"), ip_route("198.51.101.0/24")],
@@ -249,7 +242,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_snapshot_skips_bad_peer_keys_and_leases_without_active_circuits() {
-        let pair = link_pair_with_client_key(identity::generate()).await;
+        let pair = link_pair().await;
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = dataplane::CircuitOpenManager::default();
@@ -269,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_snapshot_skips_leases_without_next_hop_or_matching_link() {
-        let pair = link_pair_with_client_key(identity::generate()).await;
+        let pair = link_pair().await;
         let config = config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
@@ -308,23 +301,18 @@ mod tests {
     #[tokio::test]
     async fn route_snapshot_skips_leases_without_valid_downstream_proof() {
         let relay_key = identity::generate();
-        let pair = link_pair_with_client_key(relay_key.clone()).await;
+        let pair = LinkPairSpec {
+            client_key: relay_key.clone(),
+            ..Default::default()
+        }
+        .connect()
+        .await;
         let relay = identity::node_id(&relay_key.verifying_key());
         let exit_key = identity::generate();
         let mut config = config_with_exit_route(&exit_key, vec![ip_route("198.51.100.0/24")]);
         config.peers.insert(
             "relay".into(),
-            crate::config::Peer {
-                public_key: identity::encode_public(&relay_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
+            crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),
         );
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
@@ -352,7 +340,12 @@ mod tests {
     #[tokio::test]
     async fn domain_route_imports_bind_domain_bindings_with_upstreams() {
         let peer_key = identity::generate();
-        let pair = link_pair_with_client_key(peer_key.clone()).await;
+        let pair = LinkPairSpec {
+            client_key: peer_key.clone(),
+            ..Default::default()
+        }
+        .connect()
+        .await;
         let directory = tempfile::tempdir().unwrap();
         let yaml = format!(
             "id: a\nidentity_key_path: node.key\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\nfake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  exit:\n    public_key: {}\n    endpoints: []\n    routes: [{{domain: example.test, priority: 100}}]\n",

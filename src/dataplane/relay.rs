@@ -36,58 +36,10 @@ mod tests {
     use super::*;
     use crate::{
         control::ControlMessage,
-        link::{LinkError, LinkFuture, LinkHandle, LinkRef},
+        link::{LinkError, LinkHandle},
+        test_support::TestLink,
     };
-    use parking_lot::Mutex;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    struct TestLink {
-        sent: Arc<Mutex<Vec<Vec<u8>>>>,
-        fail_forward: AtomicBool,
-    }
-
-    impl LinkHandle for TestLink {
-        fn peer_name(&self) -> &str {
-            "relay-test"
-        }
-
-        fn peer_identity(&self) -> &str {
-            "relay-test-identity"
-        }
-
-        fn instance(&self) -> u64 {
-            1
-        }
-
-        fn is_healthy(&self) -> bool {
-            true
-        }
-
-        fn set_healthy(&self, _healthy: bool) {}
-
-        fn should_log_dataplane_warning(&self) -> bool {
-            true
-        }
-
-        fn is_closed(&self) -> bool {
-            false
-        }
-
-        fn send_forward(&self, frame: &[u8]) -> Result<(), LinkError> {
-            if self.fail_forward.load(Ordering::Acquire) {
-                return Err(LinkError::AdmissionRejected);
-            }
-            self.sent.lock().push(frame.to_vec());
-            Ok(())
-        }
-
-        fn send_control<'a>(&'a self, _message: &'a ControlMessage) -> LinkFuture<'a> {
-            Box::pin(async { Ok(()) })
-        }
-    }
+    use std::sync::Arc;
 
     fn encrypted_frame(circuit_id: CircuitId) -> Vec<u8> {
         let mut sender = crate::crypto::SenderSession::from_key(
@@ -134,11 +86,7 @@ mod tests {
     #[tokio::test]
     async fn relay_forwards_bound_frames_and_propagates_send_errors() {
         let circuit_id = CircuitId([4; 16]);
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let outgoing: LinkRef = Arc::new(TestLink {
-            sent: sent.clone(),
-            fail_forward: AtomicBool::new(false),
-        });
+        let outgoing = Arc::new(TestLink::new("relay-test", "relay-test-identity", 1));
         assert_eq!(outgoing.peer_name(), "relay-test");
         assert_eq!(outgoing.peer_identity(), "relay-test-identity");
         assert_eq!(outgoing.instance(), 1);
@@ -155,12 +103,12 @@ mod tests {
             relay_once_with_feedback(&mut receiver, &labels).await,
             Ok(None)
         ));
-        assert_eq!(sent.lock().as_slice(), &[frame]);
+        assert_eq!(outgoing.forwarded(), [frame]);
 
-        let failing = Arc::new(TestLink {
-            sent: Arc::new(Mutex::new(Vec::new())),
-            fail_forward: AtomicBool::new(true),
-        });
+        let failing = Arc::new(
+            TestLink::new("relay-test", "relay-test-identity", 1)
+                .with_forward_outcomes([Err(LinkError::AdmissionRejected)]),
+        );
         let mut labels = LabelTable::default();
         labels.install(circuit_id, failing).unwrap();
         let labels = parking_lot::RwLock::new(labels);

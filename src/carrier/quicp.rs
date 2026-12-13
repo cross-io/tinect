@@ -801,12 +801,9 @@ mod tests {
 
     #[tokio::test]
     async fn raw_socket_handshake_delivers_quic_and_bare_datagrams() {
-        if crate::platform::effective_uid() != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
 
         let server =
             QuicpSocket::new("127.0.0.1:0".parse().unwrap(), None, Some(b"test-reset")).unwrap();

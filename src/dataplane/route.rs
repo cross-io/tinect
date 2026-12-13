@@ -724,70 +724,8 @@ mod tests {
     use super::*;
 
     async fn authenticated_test_link() -> (Arc<crate::carrier::Link>, quinn::Endpoint) {
-        let client_key = crate::identity::generate();
-        let server_key = crate::identity::generate();
-        let server_public = crate::identity::encode_public(&server_key.verifying_key());
-        let (server, server_bare) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let address = server.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            crate::config::Peer {
-                public_key: crate::identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            crate::carrier::accept_with_bare(
-                &server,
-                server_bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, client_bare) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = crate::carrier::connect_with_link_health_and_bare(
-            &client,
-            client_bare.as_ref(),
-            address,
-            crate::config::CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            "client",
-            &client_key,
-            &crate::config::LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap();
-        let _server_link = server_task.await.unwrap();
-        (Arc::new(link), client)
+        let pair = crate::test_support::link_pair().await;
+        (pair.client_link, pair.client_endpoint)
     }
 
     #[test]

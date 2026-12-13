@@ -119,47 +119,9 @@ mod tests {
     use super::*;
     use crate::identity;
 
-    fn minimal_config() -> Config {
-        Config {
-            id: "a".into(),
-            accept_connections: true,
-            allow_transit: true,
-            identity_key: None,
-            identity_key_path: Some("unused".into()),
-            listen: "quic://127.0.0.1:1".into(),
-            fake_tcp_reset_key: Default::default(),
-            fwmark: None,
-            managed_routes: true,
-            carrier_interface: None,
-            dns_servers: Default::default(),
-            fake_ip: None,
-            route_sets: Default::default(),
-            nft_healthy_set: None,
-            direct: None,
-            post_up: None,
-            pre_down: None,
-            tun: crate::config::TunConfig {
-                enabled: true,
-                name: "tinea".into(),
-                addresses: vec!["10.64.0.1/32".parse().unwrap()],
-                mtu: 1280,
-                clamp_mss: true,
-            },
-            runtime: Default::default(),
-            link_health: Default::default(),
-            path_migration: Default::default(),
-            peers: Default::default(),
-            connect_to: Default::default(),
-            repair_rate: 0.0,
-            path_policies: Default::default(),
-            allowed_routes: Default::default(),
-            allowed_local_ports: Default::default(),
-        }
-    }
-
     #[tokio::test]
     async fn refresh_request_round_trip_completes_without_deadlock() {
-        let config = minimal_config();
+        let config = crate::test_support::minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
@@ -230,7 +192,7 @@ mod tests {
 
     #[tokio::test]
     async fn high_frequency_refresh_requests_are_throttled() {
-        let config = minimal_config();
+        let config = crate::test_support::minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
@@ -311,21 +273,11 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_attaches_live_link_metrics_to_status_links() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-        let mut config = minimal_config();
+        let pair = crate::test_support::link_pair().await;
+        let mut config = crate::test_support::minimal_config();
         config.peers.insert(
             "client".into(),
-            crate::config::Peer {
-                public_key: identity::encode_public(&pair.client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
+            crate::test_support::peer(identity::encode_public(&pair.client_key.verifying_key())),
         );
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
@@ -362,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_status_refresh_throttles_repeated_requests() {
-        let config = minimal_config();
+        let config = crate::test_support::minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));

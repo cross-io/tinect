@@ -417,8 +417,13 @@ pub(crate) fn topology_sync_chunk_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::circuit_resolution::tests::link_pair;
+    use crate::circuit::Router;
+    use crate::daemon::control_handler::{ControlHandlerContext, spawn_control_handler};
+    use crate::daemon::runtime::Runtime;
     use crate::daemon::support::RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS;
+    use crate::identity;
+    use crate::task::DaemonSupervisor;
+    use crate::test_support::{LinkPair, link_pair};
     use crate::topology::LinkMetric;
     use std::collections::HashMap;
 
@@ -767,5 +772,300 @@ mod tests {
         assert!(applying.begin_apply(10));
         assert!(applying.restore_completed_snapshot(10));
         assert_eq!(applying.rx, TopologyRxState::Synchronized);
+    }
+
+    #[test]
+    fn topology_ack_retry_backoff_is_short_and_bounded() {
+        assert_eq!(
+            topology_ack_retry_delay(0),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            topology_ack_retry_delay(1),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            topology_ack_retry_delay(2),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(MAX_TOPOLOGY_ACK_SEND_ATTEMPTS, 3);
+        assert_eq!(TOPOLOGY_ACK_SEND_TIMEOUT.as_secs(), 1);
+    }
+
+    /// Establish an authenticated client/server Link pair, run the server's
+    /// control handler against the client peer, and complete the initial
+    /// bidirectional topology Snapshot exchange so both directions are
+    /// synchronized.
+    #[allow(clippy::type_complexity)]
+    async fn topology_link_pair_synced() -> (
+        Arc<carrier::Link>,
+        Arc<carrier::Link>,
+        ed25519_dalek::SigningKey,
+        ed25519_dalek::SigningKey,
+        Runtime,
+        DaemonSupervisor,
+    ) {
+        let LinkPair {
+            client_link,
+            server_link,
+            client_key,
+            server_key,
+            ..
+        } = link_pair().await;
+        let client_public = identity::encode_public(&client_key.verifying_key());
+        let mut config = crate::test_support::minimal_config();
+        config.id = "server".into();
+        config.identity_key = Some(identity::encode_secret(&server_key));
+        config.identity_key_path = None;
+        config
+            .peers
+            .insert("client".into(), crate::test_support::peer(client_public));
+        let runtime = Runtime::new(config.clone()).unwrap();
+        runtime
+            .links
+            .lock()
+            .insert("client".into(), server_link.clone());
+        let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
+        let router = Arc::new(Router::new(
+            identity::node_id(&server_key.verifying_key()),
+            transit,
+            runtime.links.clone(),
+        ));
+        let supervisor = DaemonSupervisor::default();
+        spawn_control_handler(
+            server_link.clone(),
+            ControlHandlerContext {
+                router,
+                runtime: runtime.clone(),
+                identity: Arc::new(server_key.clone()),
+                supervisor: supervisor.clone(),
+            },
+        );
+
+        let initial = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_link.recv_control(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let initial_sync_id = match initial {
+            ControlMessage::TopologySync { sync_id, .. } => sync_id,
+            other => panic!("unexpected initial control message: {other:?}"),
+        };
+        client_link
+            .send_control(&ControlMessage::TopologySyncAck {
+                sync_id: initial_sync_id,
+            })
+            .await
+            .unwrap();
+        let inbound_sync_id = 10_000;
+        client_link
+            .send_control(&ControlMessage::TopologySync {
+                mode: crate::control::TopologySyncMode::Snapshot,
+                sync_id: inbound_sync_id,
+                chunk_index: 0,
+                chunk_count: 1,
+                advertisements: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::TopologySyncAck { sync_id: received } if received == inbound_sync_id
+        ));
+        assert!(server_link.topology_ready());
+        (
+            client_link,
+            server_link,
+            client_key,
+            server_key,
+            runtime,
+            supervisor,
+        )
+    }
+
+    /// RFC-0016 regression: the peer only flushes Deltas once it is fully
+    /// ready, which already implies our inbound baseline was applied and
+    /// ACKed. A Delta arriving while our own outbound Snapshot ACK is still
+    /// in flight (different QUIC uni stream) must be applied, not rejected
+    /// with a recovery Request that would consume the peer's recovery budget.
+    #[tokio::test]
+    async fn topology_delta_before_outbound_ack_is_applied_without_recovery() {
+        let (client_link, server_link, client_key, _server_key, _runtime, supervisor) =
+            topology_link_pair_synced().await;
+        // Simulate the peer's ACK of our Snapshot being delayed on its own
+        // uni stream while the peer is already fully ready and flushing a
+        // Delta.
+        server_link.mark_topology_outbound_unsynchronized();
+        assert!(!server_link.topology_ready());
+        let delta = LinkStateAdvertisement::new(
+            identity::node_id(&client_key.verifying_key()),
+            &client_key,
+            1,
+            100,
+            Vec::new(),
+        );
+        client_link
+            .send_control(&ControlMessage::TopologySync {
+                mode: crate::control::TopologySyncMode::Delta,
+                sync_id: 10_001,
+                chunk_index: 0,
+                chunk_count: 1,
+                advertisements: vec![delta],
+            })
+            .await
+            .unwrap();
+        // The Delta must be applied silently: no recovery Request may be sent
+        // back, and the link must stay healthy.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                client_link.recv_control(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(server_link.close_reason().is_none());
+        client_link.close("test complete");
+        server_link.close("test complete");
+        supervisor
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    /// RFC-0016 SnapshotRequired recovery is bidirectional: when the peer's
+    /// fresh Snapshot repairs our inbound while our own outbound is still
+    /// unsynchronized (e.g. its Delta outbox overflowed), the receive path
+    /// must re-fix and send our Snapshot so the peer can recover toward us.
+    #[tokio::test]
+    async fn inbound_recovery_resends_unsynchronized_outbound_snapshot() {
+        let (client_link, server_link, _client_key, _server_key, _runtime, supervisor) =
+            topology_link_pair_synced().await;
+        server_link.mark_topology_outbound_unsynchronized();
+        assert!(!server_link.topology_ready());
+        let inbound_sync_id = 10_002;
+        client_link
+            .send_control(&ControlMessage::TopologySync {
+                mode: crate::control::TopologySyncMode::Snapshot,
+                sync_id: inbound_sync_id,
+                chunk_index: 0,
+                chunk_count: 1,
+                advertisements: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::TopologySyncAck { sync_id: received } if received == inbound_sync_id
+        ));
+        // The peer's fresh Snapshot repaired inbound; the outbound resend must
+        // carry a NEW sync_id.
+        let resent = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_link.recv_control(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let resent_sync_id = match resent {
+            ControlMessage::TopologySync {
+                mode: crate::control::TopologySyncMode::Snapshot,
+                sync_id,
+                ..
+            } => sync_id,
+            other => panic!("expected outbound resend Snapshot, got {other:?}"),
+        };
+        assert_ne!(resent_sync_id, inbound_sync_id);
+        client_link
+            .send_control(&ControlMessage::TopologySyncAck {
+                sync_id: resent_sync_id,
+            })
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !server_link.topology_ready() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(server_link.topology_ready());
+        client_link.close("test complete");
+        server_link.close("test complete");
+        supervisor
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    /// RFC-0016 backpressure: when a peer's Delta outbox is full, fanout must
+    /// enter SnapshotRequired (drop stale Deltas, request recovery) instead of
+    /// closing a merely congested Link.
+    #[tokio::test]
+    async fn topology_fanout_outbox_full_requests_recovery_instead_of_closing() {
+        let (client_link, server_link, _client_key, _server_key, _runtime, supervisor) =
+            topology_link_pair_synced().await;
+        let full = (0..carrier::MAX_PENDING_TOPOLOGY_DELTAS)
+            .map(|index| LinkStateAdvertisement {
+                origin: format!("{index:032x}"),
+                sequence: 1,
+                expires_at: 1,
+                neighbors: Vec::new(),
+                public_key: String::new(),
+                signature: String::new(),
+            })
+            .collect::<Vec<_>>();
+        assert!(server_link.queue_topology_deltas(full).await);
+        let registry: crate::daemon::runtime::LinkRegistry =
+            Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
+                ("peer".into(), server_link.clone()),
+            ])));
+        let extra = LinkStateAdvertisement {
+            origin: "ffffffffffffffffffffffffffffffff".into(),
+            sequence: 1,
+            expires_at: 1,
+            neighbors: Vec::new(),
+            public_key: String::new(),
+            signature: String::new(),
+        };
+        // The incoming link is the client side of the connection; the
+        // congested peer is the server side, so the fanout must not skip it.
+        crate::daemon::topology_sync::fanout_topology_delta(
+            client_link.instance(),
+            vec![extra],
+            &registry,
+        )
+        .await;
+        // The congested Link must survive and request a recovery Snapshot
+        // instead of being closed.
+        assert!(server_link.close_reason().is_none());
+        let leftover = server_link.take_topology_deltas().await;
+        assert!(
+            leftover.is_empty(),
+            "outbox should have been cleared, found {} entries, first: {:?}",
+            leftover.len(),
+            leftover.first().map(|advertisement| &advertisement.origin),
+        );
+        assert!(matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                client_link.recv_control()
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            ControlMessage::TopologySyncRequest { .. }
+        ));
+        client_link.close("test complete");
+        server_link.close("test complete");
+        supervisor
+            .shutdown(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 }

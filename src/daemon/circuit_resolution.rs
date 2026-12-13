@@ -196,115 +196,10 @@ pub(crate) async fn resolve_destination(
 pub(crate) mod tests {
     use super::*;
     use crate::identity;
+    use crate::test_support::link_pair;
     use crate::topology::Topology;
     use ed25519_dalek::SigningKey;
     use std::collections::HashMap;
-
-    /// A live loopback QUIC link pair. `server_link` is the link under test
-    /// (its peer is "client"); `client_link` keeps the connection alive and
-    /// can be closed to force send/receive failures on the server side.
-    pub(crate) struct LinkPair {
-        pub(crate) server_link: Arc<carrier::Link>,
-        pub(crate) client_link: Arc<carrier::Link>,
-        pub(crate) client_key: SigningKey,
-        pub(crate) client_endpoint: quinn::Endpoint,
-    }
-
-    /// Create a fresh link pair with a random client identity. The server
-    /// link's `peer_identity` is the client identity's node id.
-    pub(crate) async fn link_pair() -> LinkPair {
-        link_pair_with_client_key(identity::generate()).await
-    }
-
-    /// Create a fresh link pair whose client identity is `client_key`, so a
-    /// test config can name that peer and match the server link's
-    /// `peer_identity`.
-    pub(crate) async fn link_pair_with_client_key(client_key: SigningKey) -> LinkPair {
-        link_pair_inner(client_key, 0).await
-    }
-
-    /// Like [`link_pair_with_client_key`], but with FEC workers enabled on
-    /// both sides (repair rate 100/1000).
-    pub(crate) async fn link_pair_with_fec(client_key: SigningKey) -> LinkPair {
-        link_pair_inner(client_key, 100).await
-    }
-
-    async fn link_pair_inner(client_key: SigningKey, repair_rate: u16) -> LinkPair {
-        crate::daemon::test_support::backdate_monotonic_epoch();
-        let server_key = identity::generate();
-        let server_public = identity::encode_public(&server_key.verifying_key());
-        let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let server_address = server_endpoint.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            crate::config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
-        )]);
-        let accept_key = server_key.clone();
-        let server_task = tokio::spawn(async move {
-            carrier::accept_with_bare_and_fec(
-                &server_endpoint,
-                server_bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &accept_key,
-                repair_rate,
-            )
-            .await
-            .unwrap()
-        });
-        let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = Arc::new(
-            carrier::connect_with_link_health_and_bare_and_fec(
-                &client_endpoint,
-                client_bare.as_ref(),
-                server_address,
-                crate::config::CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &crate::config::LinkHealthConfig::default(),
-                repair_rate,
-            )
-            .await
-            .unwrap(),
-        );
-        let server_link = Arc::new(server_task.await.unwrap());
-        LinkPair {
-            server_link,
-            client_link,
-            client_key,
-            client_endpoint,
-        }
-    }
 
     pub(crate) fn active_circuit(
         path: Vec<String>,
@@ -334,20 +229,12 @@ pub(crate) mod tests {
         client_key: &SigningKey,
         manual_paths: Vec<Vec<&str>>,
     ) -> Config {
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&identity::generate()));
         config.identity_key_path = None;
         config.peers.insert(
             "exit".into(),
             crate::config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
                 paths: manual_paths
                     .into_iter()
                     .map(|path| crate::config::ConfiguredPath {
@@ -356,6 +243,7 @@ pub(crate) mod tests {
                         override_upstream_dns: None,
                     })
                     .collect(),
+                ..crate::test_support::peer(identity::encode_public(&client_key.verifying_key()))
             },
         );
         config
@@ -394,7 +282,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn empty_resolution_is_temporarily_unavailable_without_an_active_lease() {
-        let config = crate::daemon::test_support::minimal_config();
+        let config = crate::test_support::minimal_config();
         let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let result = resolve_destination(&config, "missing", &links, &topology, None, 4, 9).await;
@@ -464,17 +352,7 @@ pub(crate) mod tests {
             config_with_client_peer(&pair.client_key, vec![vec!["a", "relay", "exit"]]);
         config.peers.insert(
             "relay".into(),
-            crate::config::Peer {
-                public_key: identity::encode_public(&relay_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
+            crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),
         );
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
@@ -491,23 +369,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn resolve_candidates_skips_manual_paths_without_downstream_evidence() {
         let relay_key = identity::generate();
-        let pair = link_pair_with_client_key(relay_key.clone()).await;
+        let pair = crate::test_support::LinkPairSpec {
+            client_key: relay_key.clone(),
+            ..Default::default()
+        }
+        .connect()
+        .await;
         let relay = identity::node_id(&relay_key.verifying_key());
         let mut config =
             config_with_client_peer(&identity::generate(), vec![vec!["a", "relay", "exit"]]);
         config.peers.insert(
             "relay".into(),
-            crate::config::Peer {
-                public_key: identity::encode_public(&relay_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
+            crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),
         );
         // The relay first hop is served by a topology-ready Link, but the
         // topology carries no relay -> exit advertisement, so path_evidence

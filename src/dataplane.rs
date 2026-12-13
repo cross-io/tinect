@@ -4273,7 +4273,7 @@ mod path_mtu_tests {
     use crate::link::LinkError;
     #[cfg(target_os = "linux")]
     use crate::platform;
-    use crate::{carrier, config, crypto, identity};
+    use crate::{config, crypto, identity};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -4281,95 +4281,32 @@ mod path_mtu_tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
+    /// A full-QUIC link pair whose forward path has already delivered one
+    /// frame, so tests start from an established physical channel.
     async fn connected_full_quic_link() -> (Arc<Link>, Arc<Link>, quinn::Endpoint, quinn::Endpoint)
     {
-        let client_key = identity::generate();
-        let server_key = identity::generate();
-        let server_public = identity::encode_public(&server_key.verifying_key());
-        let (server, _) = carrier::endpoint_with_options_and_bare(
-            config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let address = server.local_addr().unwrap();
-        let server_guard = server.clone();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            carrier::accept_with_bare(
-                &server,
-                None,
-                config::CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _) = carrier::endpoint_with_options_and_bare(
-            config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = Arc::new(
-            carrier::connect_with_link_health_and_bare(
-                &client,
-                None,
-                address,
-                config::CarrierProtocol::QuicFull,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &config::LinkHealthConfig::default(),
-            )
-            .await
-            .unwrap(),
-        );
-        // Keep the server endpoint alive until the first authenticated
-        // physical payload is queued; this mirrors the normal listener
-        // lifetime while the helper transfers ownership of the Link.
-        client_link
+        let pair = crate::test_support::LinkPairSpec {
+            protocol: config::CarrierProtocol::QuicFull,
+            ..Default::default()
+        }
+        .connect()
+        .await;
+        pair.client_link
             .send_physical(crate::physical::PhysicalPayload::Keepalive)
             .unwrap();
-        client_link
+        pair.client_link
             .send_forward(&[0x3c; crate::crypto::FRAME_OVERHEAD + 7])
             .unwrap();
-        let peer = Arc::new(server_task.await.unwrap());
-        loop {
-            let payload =
-                tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_physical())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            if let crate::physical::PhysicalPayload::Forward(frame) = payload {
-                assert_eq!(frame.len(), crate::crypto::FRAME_OVERHEAD + 7);
-                break;
-            }
-        }
-        (client_link, peer, client, server_guard)
+        assert_eq!(
+            receive_forward(&pair.server_link).await.len(),
+            crate::crypto::FRAME_OVERHEAD + 7
+        );
+        (
+            pair.client_link,
+            pair.server_link,
+            pair.client_endpoint,
+            pair.server_endpoint,
+        )
     }
 
     async fn receive_forward(peer: &Arc<Link>) -> Vec<u8> {
@@ -4500,12 +4437,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn privileged_direct_egress_transitions_from_closed_to_ready() {
-        if crate::platform::effective_uid() != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let egress = DirectEgress::open(46, 32123, true).unwrap();
         assert!(!egress.is_ready());
         egress.activate();
@@ -4515,12 +4449,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_direct_conntrack_cleanup_is_idempotent_for_untracked_packets() {
-        if crate::platform::effective_uid() != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let egress = DirectEgress::open(46, 32124, true).unwrap();
         let mut packet = vec![0_u8; 28];
         packet[0] = 0x45;
@@ -5061,12 +4992,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_secure_receive_authenticates_unknown_and_authorized_frames() {
-        if crate::platform::effective_uid() != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = platform::create_tun(&config::TunConfig {
             enabled: true,
             name: "tinectcvrx".into(),
@@ -5542,12 +5470,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_single_link_tun_bridge_rejects_bound_source_spoof() {
-        if crate::platform::effective_uid() != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let tun = platform::create_tun(&config::TunConfig {
             enabled: true,
             name: "tinectcvg".into(),

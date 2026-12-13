@@ -703,12 +703,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn fake_tcp_endpoint_uses_the_linux_quicp_underlay() {
-        if crate::platform::effective_uid() != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let (endpoint, bare) = open_endpoint_with_bare(
             CarrierProtocol::QuicFakeTcp,
             "127.0.0.1:0".parse().unwrap(),

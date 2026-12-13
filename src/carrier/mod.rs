@@ -4434,15 +4434,8 @@ mod tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&client_key.verifying_key()))
             },
         )]);
         let server_task = tokio::spawn(async move {
@@ -4756,15 +4749,8 @@ mod tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&client_key.verifying_key()))
             },
         )]);
         let server_task = tokio::spawn(async move {
@@ -4859,15 +4845,8 @@ mod tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(false),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&client_key.verifying_key()))
             },
         )]);
         let server_task =
@@ -4935,15 +4914,8 @@ mod tests {
         BTreeMap::from([(
             name.to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&key.verifying_key()))
             },
         )])
     }
@@ -5628,126 +5600,32 @@ mod tests {
     async fn bare_quic_link_pair(
         repair_rate: u16,
     ) -> (Arc<Link>, Arc<Link>, Arc<BareEndpoint>, SocketAddr) {
-        let client_key = generate();
-        let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
-        let (server, server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let addr = server.local_addr().unwrap();
-        let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                server_bare.as_ref(),
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &server_key,
-                repair_rate,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = Arc::new(
-            connect_with_link_health_and_bare_and_fec(
-                &client,
-                client_bare.as_ref(),
-                addr,
-                CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &LinkHealthConfig::default(),
-                repair_rate,
-            )
-            .await
-            .unwrap(),
-        );
-        let accepted = Arc::new(server_task.await.unwrap());
+        let pair = crate::test_support::LinkPairSpec {
+            repair_rate,
+            ..Default::default()
+        }
+        .connect()
+        .await;
         (
-            link,
-            accepted,
-            client_bare.expect("QUIC endpoints expose the shared bare socket"),
-            addr,
+            pair.client_link,
+            pair.server_link,
+            pair.client_bare
+                .expect("QUIC endpoints expose the shared bare socket"),
+            pair.server_endpoint.local_addr().unwrap(),
         )
     }
 
     /// Authenticated full-QUIC link pair (no bare carrier) used by the FEC
     /// worker and capacity-monitor tests.
     async fn full_quic_link_pair(repair_rate: u16) -> (Arc<Link>, Arc<Link>) {
-        let client_key = generate();
-        let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
-        let (server, _server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let addr = server.local_addr().unwrap();
-        let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                None,
-                CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                "server",
-                &server_key,
-                repair_rate,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = Arc::new(
-            connect_with_link_health_and_bare_and_fec(
-                &client,
-                None,
-                addr,
-                CarrierProtocol::QuicFull,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &LinkHealthConfig::default(),
-                repair_rate,
-            )
-            .await
-            .unwrap(),
-        );
-        let accepted = Arc::new(server_task.await.unwrap());
-        (link, accepted)
+        let pair = crate::test_support::LinkPairSpec {
+            protocol: CarrierProtocol::QuicFull,
+            repair_rate,
+            ..Default::default()
+        }
+        .connect()
+        .await;
+        (pair.client_link, pair.server_link)
     }
 
     fn saturated_fec_report(report_id: u64) -> crate::fec::FecReport {
@@ -7038,15 +6916,10 @@ mod rfc14_tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: crate::identity::encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(crate::identity::encode_public(
+                    &client_key.verifying_key(),
+                ))
             },
         )]);
         let server_bare_for_task = server_bare.clone();

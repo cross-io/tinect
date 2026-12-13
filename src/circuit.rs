@@ -1394,59 +1394,8 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
 
-    struct TestLink {
-        peer: String,
-        identity: String,
-        instance: u64,
-    }
-
-    impl TestLink {
-        fn make(peer: impl Into<String>, identity: impl Into<String>, instance: u64) -> LinkRef {
-            Arc::new(Self {
-                peer: peer.into(),
-                identity: identity.into(),
-                instance,
-            })
-        }
-    }
-
-    impl LinkHandle for TestLink {
-        fn peer_name(&self) -> &str {
-            &self.peer
-        }
-
-        fn peer_identity(&self) -> &str {
-            &self.identity
-        }
-
-        fn instance(&self) -> u64 {
-            self.instance
-        }
-
-        fn is_healthy(&self) -> bool {
-            true
-        }
-
-        fn set_healthy(&self, _healthy: bool) {}
-
-        fn should_log_dataplane_warning(&self) -> bool {
-            true
-        }
-
-        fn is_closed(&self) -> bool {
-            false
-        }
-
-        fn send_forward(&self, _frame: &[u8]) -> Result<(), crate::link::LinkError> {
-            Ok(())
-        }
-
-        fn send_control<'a>(
-            &'a self,
-            _message: &'a crate::control::ControlMessage,
-        ) -> crate::link::LinkFuture<'a> {
-            Box::pin(async { Ok(()) })
-        }
+    fn test_link(peer: impl Into<String>, identity: impl Into<String>, instance: u64) -> LinkRef {
+        Arc::new(crate::test_support::TestLink::new(peer, identity, instance))
     }
 
     struct TestDirectory {
@@ -1931,8 +1880,8 @@ mod tests {
         let relay = crate::identity::node_id(&relay_key.verifying_key());
         let exit_key = crate::identity::generate();
         let exit = crate::identity::node_id(&exit_key.verifying_key());
-        let incoming = TestLink::make("source", source.clone(), 1);
-        let outgoing = TestLink::make("exit", exit.clone(), 2);
+        let incoming = test_link("source", source.clone(), 1);
+        let outgoing = test_link("exit", exit.clone(), 2);
         let router = Router::new(
             relay,
             TransitPolicy::new(true, HashMap::new()),
@@ -2107,8 +2056,8 @@ mod tests {
 
         let relay = "aa".repeat(16);
         let exit = "bb".repeat(16);
-        let outgoing = TestLink::make("exit", exit.clone(), 2);
-        let incoming = TestLink::make("source", "source", 1);
+        let outgoing = test_link("exit", exit.clone(), 2);
+        let incoming = test_link("source", "source", 1);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::from([("source".into(), Some(true))])),
@@ -2163,7 +2112,7 @@ mod tests {
         let source_key = crate::identity::generate();
         let source = crate::identity::node_id(&source_key.verifying_key());
         let exit = "cc".repeat(16);
-        let incoming = TestLink::make("source", source.clone(), 41);
+        let incoming = test_link("source", source.clone(), 41);
         let router = Router::new(
             exit.clone(),
             TransitPolicy::default(),
@@ -2216,8 +2165,8 @@ mod tests {
         let exit = "bb".repeat(16);
         let source_key = crate::identity::generate();
         let source = crate::identity::node_id(&source_key.verifying_key());
-        let incoming = TestLink::make("source-peer", source.clone(), 1);
-        let outgoing = TestLink::make("exit-peer", exit.clone(), 2);
+        let incoming = test_link("source-peer", source.clone(), 1);
+        let outgoing = test_link("exit-peer", exit.clone(), 2);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::new()),
@@ -2396,7 +2345,7 @@ mod tests {
     fn label_table_capacity_is_bounded() {
         let mut table = LabelTable::default();
         for index in 0..MAX_LABEL_BINDINGS {
-            let link = TestLink::make("peer", "identity", index as u64);
+            let link = test_link("peer", "identity", index as u64);
             table
                 .install(
                     CircuitId([
@@ -2422,10 +2371,7 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            table.install(
-                CircuitId([0xff; 16]),
-                TestLink::make("peer", "identity", 9999)
-            ),
+            table.install(CircuitId([0xff; 16]), test_link("peer", "identity", 9999)),
             Err(CircuitError::Capacity)
         ));
     }
@@ -2520,8 +2466,8 @@ mod tests {
     #[tokio::test]
     async fn expiring_a_relay_binding_cleans_relay_labels_both_ways() {
         let exit = "exit-identity";
-        let incoming = TestLink::make("source", "source-identity", 21);
-        let outgoing = TestLink::make("exit", exit, 22);
+        let incoming = test_link("source", "source-identity", 21);
+        let outgoing = test_link("exit", exit, 22);
         let router = Router::new(
             "relay",
             TransitPolicy::default(),
@@ -2557,8 +2503,8 @@ mod tests {
     #[tokio::test]
     async fn reverse_relay_falls_back_to_binding_state_without_labels() {
         let exit = "exit-identity";
-        let incoming = TestLink::make("source", "source-identity", 23);
-        let outgoing = TestLink::make("exit", exit, 24);
+        let incoming = test_link("source", "source-identity", 23);
+        let outgoing = test_link("exit", exit, 24);
         let router = Router::new(
             "relay",
             TransitPolicy::default(),
@@ -2587,10 +2533,10 @@ mod tests {
         let identity_b = crate::identity::node_id(&source_b.verifying_key());
         let source_c = crate::identity::generate();
         let identity_c = crate::identity::node_id(&source_c.verifying_key());
-        let first = TestLink::make("source-a", identity_a.clone(), 1);
-        let second = TestLink::make("source-b", identity_b.clone(), 2);
-        let third = TestLink::make("source-c", identity_c.clone(), 4);
-        let outgoing = TestLink::make("exit", exit.clone(), 3);
+        let first = test_link("source-a", identity_a.clone(), 1);
+        let second = test_link("source-b", identity_b.clone(), 2);
+        let third = test_link("source-c", identity_c.clone(), 4);
+        let outgoing = test_link("exit", exit.clone(), 3);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::new()),
@@ -2741,9 +2687,9 @@ mod tests {
         let identity_a = crate::identity::node_id(&source_a.verifying_key());
         let identity_b = crate::identity::node_id(&source_b.verifying_key());
         let exit = crate::identity::node_id(&exit_key.verifying_key());
-        let first = TestLink::make("source-a", identity_a.clone(), 41);
-        let pending = TestLink::make("source-b", identity_b.clone(), 42);
-        let outgoing = TestLink::make("exit", exit.clone(), 43);
+        let first = test_link("source-a", identity_a.clone(), 41);
+        let pending = test_link("source-b", identity_b.clone(), 42);
+        let outgoing = test_link("exit", exit.clone(), 43);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::new()),
@@ -2827,8 +2773,8 @@ mod tests {
         let source = crate::identity::node_id(&source_key.verifying_key());
         let exit = crate::identity::node_id(&exit_key.verifying_key());
         let relay = crate::identity::node_id(&crate::identity::generate().verifying_key());
-        let incoming = TestLink::make("source", source.clone(), 28);
-        let outgoing = TestLink::make("exit", exit.clone(), 29);
+        let incoming = test_link("source", source.clone(), 28);
+        let outgoing = test_link("exit", exit.clone(), 29);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::new()),
@@ -2892,8 +2838,8 @@ mod tests {
         let source = crate::identity::node_id(&source_key.verifying_key());
         let relay = crate::identity::node_id(&crate::identity::generate().verifying_key());
         let exit = crate::identity::node_id(&crate::identity::generate().verifying_key());
-        let incoming = TestLink::make("source", source.clone(), 26);
-        let outgoing = TestLink::make("exit", exit.clone(), 27);
+        let incoming = test_link("source", source.clone(), 26);
+        let outgoing = test_link("exit", exit.clone(), 27);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::new()),
@@ -2953,7 +2899,7 @@ mod tests {
         let relay = crate::identity::node_id(&relay_key.verifying_key());
         let exit_key = crate::identity::generate();
         let exit = crate::identity::node_id(&exit_key.verifying_key());
-        let incoming = TestLink::make("source", source.clone(), 25);
+        let incoming = test_link("source", source.clone(), 25);
         let router = Router::new(
             relay.clone(),
             TransitPolicy::new(true, HashMap::new()),

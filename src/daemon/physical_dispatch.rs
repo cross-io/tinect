@@ -153,6 +153,7 @@ pub(crate) fn spawn_relay_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::LinkHandle;
 
     #[test]
     fn only_forward_payloads_are_published_to_the_relay_queue() {
@@ -194,9 +195,11 @@ mod tests {
 
     #[tokio::test]
     async fn physical_dispatcher_starts_workers_and_stops_when_the_link_closes() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair_with_fec(
-            crate::identity::generate(),
-        )
+        let pair = crate::test_support::LinkPairSpec {
+            repair_rate: 100,
+            ..Default::default()
+        }
+        .connect()
         .await;
         let supervisor = DaemonSupervisor::default();
         // The FEC-enabled link owns a capacity monitor and all three FEC
@@ -214,7 +217,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_worker_returns_when_the_forward_receiver_is_already_claimed() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         assert!(pair.server_link.take_forward_receiver().await.is_some());
         let supervisor = DaemonSupervisor::default();
         let labels = Arc::new(parking_lot::RwLock::new(
@@ -232,50 +235,6 @@ mod tests {
             .unwrap();
     }
 
-    struct RecordingLink {
-        sent: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
-    }
-
-    impl crate::link::LinkHandle for RecordingLink {
-        fn peer_name(&self) -> &str {
-            "recording"
-        }
-
-        fn peer_identity(&self) -> &str {
-            "recording-identity"
-        }
-
-        fn instance(&self) -> u64 {
-            1
-        }
-
-        fn is_healthy(&self) -> bool {
-            true
-        }
-
-        fn set_healthy(&self, _healthy: bool) {}
-
-        fn should_log_dataplane_warning(&self) -> bool {
-            true
-        }
-
-        fn is_closed(&self) -> bool {
-            false
-        }
-
-        fn send_forward(&self, frame: &[u8]) -> Result<(), crate::link::LinkError> {
-            self.sent.lock().push(frame.to_vec());
-            Ok(())
-        }
-
-        fn send_control<'a>(
-            &'a self,
-            _message: &'a crate::control::ControlMessage,
-        ) -> crate::link::LinkFuture<'a> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
     fn encrypted_frame(circuit_id: crate::circuit::CircuitId) -> Vec<u8> {
         let mut sender = crate::crypto::SenderSession::from_key(
             circuit_id,
@@ -286,10 +245,13 @@ mod tests {
 
     #[tokio::test]
     async fn relay_worker_forwards_bound_frames_and_reports_unknown_labels() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         let supervisor = DaemonSupervisor::default();
-        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let recording: crate::link::LinkRef = Arc::new(RecordingLink { sent: sent.clone() });
+        let recording = Arc::new(crate::test_support::TestLink::new(
+            "recording",
+            "recording-identity",
+            1,
+        ));
         assert_eq!(recording.peer_name(), "recording");
         assert_eq!(recording.peer_identity(), "recording-identity");
         assert_eq!(recording.instance(), 1);
@@ -300,7 +262,7 @@ mod tests {
             .unwrap();
         let mut labels_table = crate::circuit::LabelTable::default();
         labels_table
-            .install(crate::circuit::CircuitId([5; 16]), recording)
+            .install(crate::circuit::CircuitId([5; 16]), recording.clone())
             .unwrap();
         let labels = Arc::new(parking_lot::RwLock::new(labels_table));
         spawn_relay_worker(
@@ -322,7 +284,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            if sent.lock().len() == 1 {
+            if recording.forwarded().len() == 1 {
                 break;
             }
             assert!(
@@ -339,7 +301,7 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_event_listener_stops_when_the_link_is_dropped() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         let supervisor = DaemonSupervisor::default();
         let opens = dataplane::CircuitOpenManager::default();
         spawn_capacity_event_listener(&pair.server_link, opens, supervisor.clone());

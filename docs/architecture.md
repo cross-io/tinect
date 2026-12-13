@@ -206,7 +206,10 @@ decryption, resource cleanup and ACL drift risks.
 What requires convergence is code ownership and interfaces, not protocol semantics:
 
 - The library owns the CLI and the daemon; `main.rs` is a thin entry point that calls
-  `cli::run`.
+  `cli::run`. Every other module is crate-private, so unused code is reported by the compiler.
+- Unit tests share one `#[cfg(test)]` `test_support` module (minimal config, peer builder,
+  scriptable `LinkHandle` double, loopback Link pair, polling helper, and the privileged
+  network-namespace gate) instead of per-module copies.
 - `circuit::Router`, relay binding and dataplane relay outgoing path have been changed to use
   minimal `Arc<dyn LinkHandle>`; this trait only exposes instance, peer identity/name, health
   status and control/forward sending. `LinkDirectory` is responsible for searching by peer or

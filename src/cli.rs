@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn static_state_is_side_effect_free_and_preserves_node_identity() {
-        let config = crate::daemon::test_support::minimal_config();
+        let config = crate::test_support::minimal_config();
         let state = static_state(&config);
         assert_eq!(state.status.node, "a");
         assert!(state.status.links.is_empty());

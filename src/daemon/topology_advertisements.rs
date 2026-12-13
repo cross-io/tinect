@@ -105,7 +105,7 @@ mod tests {
 
     #[tokio::test]
     async fn advertisement_worker_publishes_an_empty_local_snapshot() {
-        let config = crate::daemon::test_support::minimal_config();
+        let config = crate::test_support::minimal_config();
         let key = Arc::new(identity::generate());
         let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
@@ -137,73 +137,10 @@ mod tests {
 
     #[tokio::test]
     async fn advertisement_worker_publishes_link_metrics_and_queues_deltas() {
-        let client_key = identity::generate();
-        let server_key = identity::generate();
-        let server_public = identity::encode_public(&server_key.verifying_key());
-        let (server, server_bare) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let server_addr = server.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            crate::config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            crate::carrier::accept_with_bare(
-                &server,
-                server_bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, client_bare) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = Arc::new(
-            crate::carrier::connect_with_link_health_and_bare(
-                &client,
-                client_bare.as_ref(),
-                server_addr,
-                crate::config::CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &crate::config::LinkHealthConfig::default(),
-            )
-            .await
-            .unwrap(),
-        );
-        server_task.await.unwrap();
+        let pair = crate::test_support::link_pair().await;
+        let link = pair.client_link.clone();
 
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.link_health.keepalive_secs = 1;
         config.link_health.idle_timeout_secs = 5;
         let key = Arc::new(identity::generate());
@@ -230,7 +167,7 @@ mod tests {
         assert_eq!(link.take_topology_deltas().await.len(), 1);
 
         link.close("test complete");
-        client.close(0u32.into(), b"test complete");
+        pair.client_endpoint.close(0u32.into(), b"test complete");
         supervisor
             .shutdown(std::time::Duration::from_secs(1))
             .await

@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn managed_overlay_prefixes_are_sorted_and_deduplicated() {
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.fake_ip = Some(crate::config::FakeIpConfig {
             listen: "127.0.0.1:5354".parse().unwrap(),
             upstream_dns: vec![serde_yaml::from_str("1.1.1.1").unwrap()],
@@ -385,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_and_rollback_without_owned_resources_are_safe() {
-        let config = crate::daemon::test_support::minimal_config();
+        let config = crate::test_support::minimal_config();
         let mut resources = NetworkResources::default();
         resources.cleanup().await.unwrap();
 
@@ -397,12 +397,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn network_resources_keep_tun_alive_until_cleanup() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctown0".into(),
@@ -484,12 +481,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn managed_overlay_route_sync_commits_additions_and_removals() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tinectcvnet".into(),
@@ -551,12 +545,9 @@ mod tests {
     #[tokio::test]
     async fn cleanup_collects_route_operation_after_caller_cancellation() {
         use futures_util::TryStreamExt as _;
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctcnc0".into(),
@@ -609,12 +600,9 @@ mod tests {
     #[tokio::test]
     async fn cleanup_retries_before_releasing_routes_and_tun() {
         use futures_util::TryStreamExt as _;
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctrecl0".into(),

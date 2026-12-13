@@ -34,7 +34,6 @@ mod timing;
 mod topology;
 mod wire;
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "privileged_network_tests.rs"]
+#[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod test_support;

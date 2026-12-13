@@ -186,7 +186,6 @@ pub fn circuit_statuses(config: &Config) -> Vec<CircuitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TunConfig;
 
     #[test]
     fn route_status_lists_direct_as_a_candidate() {
@@ -224,41 +223,7 @@ mod tests {
 
     #[test]
     fn initial_state_is_side_effect_free() {
-        let config = Config {
-            id: "a".into(),
-            accept_connections: true,
-            allow_transit: true,
-            identity_key: None,
-            identity_key_path: Some("unused".into()),
-            listen: "quic://127.0.0.1:1".into(),
-            fake_tcp_reset_key: Default::default(),
-            fwmark: None,
-            managed_routes: true,
-            carrier_interface: None,
-            dns_servers: Default::default(),
-            fake_ip: None,
-            route_sets: Default::default(),
-            nft_healthy_set: None,
-            direct: None,
-            post_up: None,
-            pre_down: None,
-            tun: TunConfig {
-                enabled: true,
-                name: "tinea".into(),
-                addresses: vec!["10.64.0.1/32".parse().unwrap()],
-                mtu: 1280,
-                clamp_mss: true,
-            },
-            runtime: Default::default(),
-            link_health: Default::default(),
-            path_migration: Default::default(),
-            peers: Default::default(),
-            connect_to: Default::default(),
-            repair_rate: 0.0,
-            path_policies: Default::default(),
-            allowed_routes: Default::default(),
-            allowed_local_ports: Default::default(),
-        };
+        let config = crate::test_support::minimal_config();
         let runtime = Runtime::new(config).unwrap();
         assert_eq!(runtime.state.blocking_read().status.node, "a");
         assert!(runtime.links.lock().is_empty());

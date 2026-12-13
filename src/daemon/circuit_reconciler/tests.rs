@@ -522,7 +522,6 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
             crate::config::CarrierProtocol::QuicFull,
             &accept_peers,
             false,
-            "destination",
             &accept_key,
         )
         .await
@@ -544,8 +543,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
             server_address,
             crate::config::CarrierProtocol::QuicFull,
             "destination",
-            &identity::encode_public(&destination_public),
-            "source",
+            &destination_public,
             &source_key,
             &crate::config::LinkHealthConfig::default(),
         )
@@ -690,7 +688,6 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
             crate::config::CarrierProtocol::QuicFull,
             &accept_peers,
             false,
-            "destination",
             &accept_key,
         )
         .await
@@ -712,8 +709,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
             server_address,
             crate::config::CarrierProtocol::QuicFull,
             "destination",
-            &identity::encode_public(&destination_public),
-            "source",
+            &destination_public,
             &source_key,
             &crate::config::LinkHealthConfig::default(),
         )

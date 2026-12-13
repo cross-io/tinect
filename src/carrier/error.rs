@@ -37,6 +37,13 @@ pub enum CarrierError {
     },
 }
 
+/// Malformed handshake frames are protocol violations.
+impl From<crate::wire::Error> for CarrierError {
+    fn from(error: crate::wire::Error) -> Self {
+        Self::Protocol(error.to_string())
+    }
+}
+
 impl CarrierError {
     pub(super) fn is_local_datagram_rejection(&self) -> bool {
         matches!(

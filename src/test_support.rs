@@ -282,7 +282,7 @@ impl LinkPairSpec {
         let (server_endpoint, server_bare) = endpoint();
         let (client_endpoint, client_bare) = endpoint();
         let server_address = server_endpoint.local_addr().unwrap();
-        let server_public = identity::encode_public(&self.server_key.verifying_key());
+        let server_public = self.server_key.verifying_key();
         let client = Peer {
             accept_connections: Some(true),
             ..peer(identity::encode_public(&self.client_key.verifying_key()))
@@ -294,7 +294,6 @@ impl LinkPairSpec {
             self.protocol,
             &peers,
             false,
-            self.server_name,
             &self.server_key,
             self.repair_rate,
         );
@@ -305,7 +304,6 @@ impl LinkPairSpec {
             self.protocol,
             self.server_name,
             &server_public,
-            self.client_name,
             &self.client_key,
             &health,
             self.repair_rate,

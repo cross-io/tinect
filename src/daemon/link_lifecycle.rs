@@ -44,7 +44,6 @@ pub(crate) async fn start_links(
     let peers = c.peers.clone();
     let accept_connections = c.accept_connections;
     let accept_repair_rate = crate::config::repair_rate_milli(c.repair_rate);
-    let local_id = c.id.clone();
     let accept_key = key.clone();
     let accept_state = state.clone();
     let accept_links = links.clone();
@@ -100,7 +99,6 @@ pub(crate) async fn start_links(
                     carrier_protocol,
                     &peers,
                     accept_connections,
-                    &local_id,
                     accept_key.as_ref(),
                     accept_repair_rate,
                 ),
@@ -160,9 +158,8 @@ pub(crate) async fn start_links(
         let endpoint_url = endpoint_url.clone();
         let outbound_protocol =
             crate::config::CarrierEndpoint::parse(&endpoint_url, "peer endpoint")?.protocol;
-        let public_key = peer.public_key.clone();
+        let public_key = identity::decode_public(&peer.public_key)?;
         let outbound_key = key.clone();
-        let local_id = c.id.clone();
         let outbound_state = state.clone();
         let outbound_links = links.clone();
         let outbound_router = router.clone();
@@ -246,7 +243,6 @@ pub(crate) async fn start_links(
                                 outbound_protocol,
                                 &peer_name,
                                 &public_key,
-                                &local_id,
                                 outbound_key.as_ref(),
                                 &link_health,
                                 active_repair_rate,
@@ -435,7 +431,6 @@ mod tests {
         addr: std::net::SocketAddr,
         server_key: &SigningKey,
         dial_key: &SigningKey,
-        local_id: &str,
     ) -> (
         quinn::Endpoint,
         std::result::Result<carrier::Link, carrier::CarrierError>,
@@ -456,8 +451,7 @@ mod tests {
             addr,
             CarrierProtocol::Quic,
             "b",
-            &identity::encode_public(&server_key.verifying_key()),
-            local_id,
+            &server_key.verifying_key(),
             dial_key,
             &health,
             0,
@@ -784,12 +778,12 @@ mod tests {
 
         // An unknown identity is rejected without killing the accept loop.
         let stranger = identity::generate();
-        let (stranger_endpoint, rejected) = dial_peer(addr, &key_b, &stranger, "stranger").await;
+        let (stranger_endpoint, rejected) = dial_peer(addr, &key_b, &stranger).await;
         assert!(rejected.is_err(), "unknown peer must be rejected");
         stranger_endpoint.close(0u32.into(), b"done");
 
         // A configured peer is still accepted afterwards.
-        let (client_endpoint, accepted) = dial_peer(addr, &key_b, &key_a, "a").await;
+        let (client_endpoint, accepted) = dial_peer(addr, &key_b, &key_a).await;
         let link = accepted.unwrap();
         wait_until(
             || async { registered_link(&runtime, "a").is_some() },
@@ -901,8 +895,7 @@ mod tests {
             listen_addr,
             crate::config::CarrierProtocol::Quic,
             "server",
-            &identity::encode_public(&server_key.verifying_key()),
-            "client",
+            &server_key.verifying_key(),
             &client_key,
             &LinkHealthConfig::default(),
             0,

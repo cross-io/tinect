@@ -421,7 +421,7 @@ fn registered_link_lookup_handles_empty_registry() {
 async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let client_key = identity::generate();
     let server_key = identity::generate();
-    let server_public = identity::encode_public(&server_key.verifying_key());
+    let server_public = server_key.verifying_key();
     let (server_endpoint, _) = carrier::endpoint_with_options_and_bare(
         crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
@@ -447,7 +447,6 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
             crate::config::CarrierProtocol::QuicFull,
             &peers,
             false,
-            "server",
             &accept_key,
         )
         .await
@@ -470,7 +469,6 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
             crate::config::CarrierProtocol::QuicFull,
             "server",
             &server_public,
-            "client",
             &client_key,
             &crate::config::LinkHealthConfig::default(),
         )
@@ -2006,7 +2004,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     let client_identity = identity::NodeId::of(&client_key.verifying_key());
     let server_identity = identity::NodeId::of(&server_key.verifying_key());
     let downstream_identity = identity::NodeId::of(&downstream_key.verifying_key());
-    let server_public = identity::encode_public(&server_key.verifying_key());
+    let server_public = server_key.verifying_key();
 
     let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
         crate::config::CarrierProtocol::Quic,
@@ -2044,7 +2042,6 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
                 crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &key,
                 0,
             )
@@ -2064,7 +2061,6 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
                 crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &key,
                 0,
             )
@@ -2090,7 +2086,6 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
-            "client",
             &client_key,
             &crate::config::LinkHealthConfig::default(),
             0,
@@ -2115,7 +2110,6 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
-            "downstream",
             &downstream_key,
             &crate::config::LinkHealthConfig::default(),
             0,
@@ -2697,7 +2691,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     let client_identity = identity::NodeId::of(&client_key.verifying_key());
     let server_identity = identity::NodeId::of(&server_key.verifying_key());
     let downstream_identity = identity::NodeId::of(&downstream_key.verifying_key());
-    let server_public = identity::encode_public(&server_key.verifying_key());
+    let server_public = server_key.verifying_key();
 
     let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
         crate::config::CarrierProtocol::Quic,
@@ -2735,7 +2729,6 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
                 crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &key,
                 0,
             )
@@ -2755,7 +2748,6 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
                 crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &key,
                 0,
             )
@@ -2781,7 +2773,6 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
-            "client",
             &client_key,
             &crate::config::LinkHealthConfig::default(),
             0,
@@ -2806,7 +2797,6 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
-            "downstream",
             &downstream_key,
             &crate::config::LinkHealthConfig::default(),
             0,
@@ -3410,7 +3400,7 @@ impl ThreeNodeHarness {
         let client_identity = identity::NodeId::of(&client_key.verifying_key());
         let server_identity = identity::NodeId::of(&server_key.verifying_key());
         let downstream_identity = identity::NodeId::of(&downstream_key.verifying_key());
-        let server_public = identity::encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
 
         let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
             crate::config::CarrierProtocol::Quic,
@@ -3448,7 +3438,6 @@ impl ThreeNodeHarness {
                     crate::config::CarrierProtocol::Quic,
                     &peers,
                     false,
-                    "server",
                     &key,
                     0,
                 )
@@ -3468,7 +3457,6 @@ impl ThreeNodeHarness {
                     crate::config::CarrierProtocol::Quic,
                     &peers,
                     false,
-                    "server",
                     &key,
                     0,
                 )
@@ -3494,7 +3482,6 @@ impl ThreeNodeHarness {
                 crate::config::CarrierProtocol::Quic,
                 "server",
                 &server_public,
-                "client",
                 &client_key,
                 &crate::config::LinkHealthConfig::default(),
                 0,
@@ -3519,7 +3506,6 @@ impl ThreeNodeHarness {
                 crate::config::CarrierProtocol::Quic,
                 "server",
                 &server_public,
-                "downstream",
                 &downstream_key,
                 &crate::config::LinkHealthConfig::default(),
                 0,

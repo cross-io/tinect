@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::test_support::unhex;
-use ed25519_dalek::{Signature, SigningKey, Verifier};
+use ed25519_dalek::Verifier;
 
 const NODE_ID: &str = "c5b940ed3f65c391965de8295fc5d25f";
 const PUBLIC_KEY: &str = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c";
@@ -19,53 +19,24 @@ fn key() -> SigningKey {
     SigningKey::from_bytes(&[4; 32])
 }
 
-fn hello(repair_rate: Option<u16>) -> Vec<u8> {
-    let key = key();
-    let identity = NodeId::of(&key.verifying_key());
-    let public_key = encode_public(&key.verifying_key());
-    Hello {
-        signature: sign_hello_with_rate(
-            &key,
-            &identity,
-            &public_key,
-            &NONCE,
-            HELLO_RECEIVE_ID,
-            CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate,
-        ),
-        identity,
-        public_key,
-        nonce: STANDARD_NO_PAD.encode(NONCE),
-        sender_receive_id: HELLO_RECEIVE_ID,
-        capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
+fn frame(receive_id: u32, repair_rate: Option<u16>) -> HandshakeFrame {
+    HandshakeFrame::sign(
+        &key(),
+        &NONCE,
+        receive_id,
+        CAP_RELIABLE_TOPOLOGY_STREAM,
         repair_rate,
-    }
-    .encode()
-    .unwrap()
+    )
+}
+
+fn hello(repair_rate: Option<u16>) -> Vec<u8> {
+    frame(HELLO_RECEIVE_ID, repair_rate)
+        .encode_hello(&NONCE)
+        .unwrap()
 }
 
 fn ack(repair_rate: Option<u16>) -> Vec<u8> {
-    let key = key();
-    let identity = NodeId::of(&key.verifying_key());
-    let public_key = encode_public(&key.verifying_key());
-    Ack {
-        signature: sign_ack_with_rate(
-            &key,
-            &identity,
-            &public_key,
-            &NONCE,
-            ACK_RECEIVE_ID,
-            CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate,
-        ),
-        identity,
-        public_key,
-        sender_receive_id: ACK_RECEIVE_ID,
-        capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-        repair_rate,
-    }
-    .encode()
-    .unwrap()
+    frame(ACK_RECEIVE_ID, repair_rate).encode_ack().unwrap()
 }
 
 /// Asserts the exact frame, that the golden frame decodes and re-encodes
@@ -75,8 +46,14 @@ fn assert_golden(frame: Vec<u8>, golden: &str, transcript: &str) {
     let golden = unhex(golden);
     assert_eq!(frame, golden);
     let reencoded = match golden[0] {
-        1 => Hello::decode(&golden).unwrap().encode().unwrap(),
-        _ => Ack::decode(&golden).unwrap().encode().unwrap(),
+        1 => {
+            let (frame, nonce) = HandshakeFrame::decode_hello(&golden).unwrap();
+            frame.encode_hello(&nonce).unwrap()
+        }
+        _ => HandshakeFrame::decode_ack(&golden)
+            .unwrap()
+            .encode_ack()
+            .unwrap(),
     };
     assert_eq!(reencoded, golden);
     let signature = Signature::from_slice(&golden[golden.len() - 64..]).unwrap();

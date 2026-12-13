@@ -14,14 +14,14 @@ pub use error::CarrierError;
 use self::underlay::{MixedUdpSocket, ReceiveIdRoutes};
 use crate::{
     config::{CarrierProtocol, LinkHealthConfig},
-    identity::{NodeId, decode_public, encode_public},
+    identity::{self, NodeId, encode_public},
     mtu::user_ip_capacity_from_physical_with_fec,
     physical::{PhysicalPayload, PhysicalSession},
     priority::{self, PriorityClass},
     topology::LinkStateAdvertisement,
+    wire::{Reader, Writer},
 };
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use ed25519_dalek::{Signer, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use parking_lot::Mutex;
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, crypto::rustls::QuicClientConfig};
 use rcgen::generate_simple_self_signed;
@@ -686,219 +686,186 @@ impl ReceiveIdAllocator {
     }
 }
 static RECEIVE_ID_ALLOCATOR: OnceLock<Mutex<ReceiveIdAllocator>> = OnceLock::new();
-#[derive(Debug)]
-struct Hello {
-    identity: NodeId,
-    public_key: String,
-    nonce: String,
-    sender_receive_id: u32,
-    capabilities: u32,
-    repair_rate: Option<u16>,
-    signature: String,
+
+/// The two Link handshake frames. The initiator's Hello carries a fresh
+/// nonce; the acceptor's acknowledgement omits it from the wire but still
+/// signs it.
+#[derive(Clone, Copy)]
+enum HandshakeKind {
+    Hello = 1,
+    Ack = 2,
 }
-#[derive(Debug)]
-struct Ack {
-    identity: NodeId,
-    public_key: String,
-    sender_receive_id: u32,
-    capabilities: u32,
-    repair_rate: Option<u16>,
-    signature: String,
-}
-impl Hello {
-    fn encode(&self) -> Result<Vec<u8>, CarrierError> {
-        let mut out = crate::wire::Writer::new();
-        out.raw(self.identity.as_bytes());
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.public_key)
-                .map_err(|e| CarrierError::Identity(e.to_string()))?,
-        );
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.nonce)
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        if self.sender_receive_id == 0 {
-            return Err(CarrierError::Protocol("zero receive id".into()));
+
+impl HandshakeKind {
+    /// Only a Hello carries the nonce on the wire.
+    fn carrying<T>(nonce: &Option<T>) -> Self {
+        if nonce.is_some() {
+            Self::Hello
+        } else {
+            Self::Ack
         }
-        out.u32(self.sender_receive_id);
+    }
+
+    fn unexpected(self) -> &'static str {
+        match self {
+            Self::Hello => "expected hello",
+            Self::Ack => "expected hello acknowledgement",
+        }
+    }
+
+    fn invalid_extension(self) -> &'static str {
+        match self {
+            Self::Hello => "invalid hello FEC extension",
+            Self::Ack => "invalid acknowledgement FEC extension",
+        }
+    }
+}
+
+/// An authenticated Link handshake frame. Hello and acknowledgement carry the
+/// same fields and both sign
+/// `identity | public key | Hello nonce | receive id | capabilities | [repair rate]`.
+#[derive(Debug, Clone)]
+struct HandshakeFrame {
+    identity: NodeId,
+    public_key: VerifyingKey,
+    receive_id: u32,
+    capabilities: u32,
+    repair_rate: Option<u16>,
+    signature: Signature,
+}
+
+impl HandshakeFrame {
+    fn sign(
+        key: &SigningKey,
+        nonce: &[u8; 32],
+        receive_id: u32,
+        capabilities: u32,
+        repair_rate: Option<u16>,
+    ) -> Self {
+        let public_key = key.verifying_key();
+        let mut frame = Self {
+            identity: NodeId::of(&public_key),
+            public_key,
+            receive_id,
+            capabilities,
+            repair_rate,
+            signature: Signature::from_bytes(&[0; 64]),
+        };
+        frame.signature = key.sign(&frame.transcript(nonce));
+        frame
+    }
+
+    /// Checks the signature over the Hello nonce this frame answers or carries.
+    fn verify(&self, nonce: &[u8; 32]) -> Result<(), CarrierError> {
+        identity::verify(&self.public_key, &self.transcript(nonce), &self.signature)
+            .map_err(|e| CarrierError::Identity(e.to_string()))
+    }
+
+    /// Additionally requires the frame to come from `expected`.
+    fn verify_from(&self, expected: &VerifyingKey, nonce: &[u8; 32]) -> Result<(), CarrierError> {
+        if self.public_key != *expected || self.identity != NodeId::of(expected) {
+            return Err(CarrierError::Identity("unexpected peer identity".into()));
+        }
+        self.verify(nonce)
+    }
+
+    fn transcript(&self, nonce: &[u8; 32]) -> Vec<u8> {
+        let mut out = Writer::new();
+        self.write_fields(&mut out, Some(nonce));
+        out.finish()
+    }
+
+    fn write_fields(&self, out: &mut Writer, nonce: Option<&[u8; 32]>) {
+        out.raw(self.identity.as_bytes());
+        out.raw(self.public_key.as_bytes());
+        if let Some(nonce) = nonce {
+            out.raw(nonce);
+        }
+        out.u32(self.receive_id);
         out.u32(self.capabilities);
         if let Some(rate) = self.repair_rate {
-            if rate == 0 || rate > crate::fec::MAX_RATE_MILLI {
-                return Err(CarrierError::Protocol(
-                    "FEC repair rate exceeds limit".into(),
-                ));
-            }
             out.u16(rate);
         }
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.signature)
-                .map_err(|e| CarrierError::Identity(e.to_string()))?,
-        );
-        crate::wire::encode_message(1, out.finish())
-            .map_err(|e| CarrierError::Protocol(e.to_string()))
     }
-    fn decode(bytes: &[u8]) -> Result<Self, CarrierError> {
-        let (kind, body) = crate::wire::decode_message(bytes)
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        if kind != 1 {
-            return Err(CarrierError::Protocol("expected hello".into()));
+
+    fn encode_hello(&self, nonce: &[u8; 32]) -> Result<Vec<u8>, CarrierError> {
+        self.encode(Some(nonce))
+    }
+
+    fn encode_ack(&self) -> Result<Vec<u8>, CarrierError> {
+        self.encode(None)
+    }
+
+    fn decode_hello(bytes: &[u8]) -> Result<(Self, [u8; 32]), CarrierError> {
+        let mut nonce = [0; 32];
+        let frame = Self::decode(bytes, Some(&mut nonce))?;
+        Ok((frame, nonce))
+    }
+
+    fn decode_ack(bytes: &[u8]) -> Result<Self, CarrierError> {
+        Self::decode(bytes, None)
+    }
+
+    fn encode(&self, nonce: Option<&[u8; 32]>) -> Result<Vec<u8>, CarrierError> {
+        check_handshake_receive_id(self.receive_id)?;
+        if let Some(rate) = self.repair_rate {
+            check_handshake_repair_rate(rate)?;
         }
-        let mut input = crate::wire::Reader::new(body);
-        let identity = NodeId::from_bytes(
-            input
-                .raw()
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        let public_key = STANDARD_NO_PAD.encode(
-            input
-                .raw::<32>()
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        let nonce = STANDARD_NO_PAD.encode(
-            input
-                .raw::<32>()
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        let sender_receive_id = input
-            .u32()
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        if sender_receive_id == 0 {
-            return Err(CarrierError::Protocol("zero receive id".into()));
+        let mut out = Writer::new();
+        self.write_fields(&mut out, nonce);
+        out.raw(&self.signature.to_bytes());
+        Ok(crate::wire::encode_message(
+            HandshakeKind::carrying(&nonce) as u8,
+            out.finish(),
+        )?)
+    }
+
+    fn decode(bytes: &[u8], nonce: Option<&mut [u8; 32]>) -> Result<Self, CarrierError> {
+        let kind = HandshakeKind::carrying(&nonce);
+        let (wire_kind, body) = crate::wire::decode_message(bytes)?;
+        if wire_kind != kind as u8 {
+            return Err(CarrierError::Protocol(kind.unexpected().into()));
         }
-        let capabilities = input
-            .u32()
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
+        let mut input = Reader::new(body);
+        let identity = NodeId::from_bytes(input.raw()?);
+        let public_key = identity::read_public_key(&mut input)?;
+        if let Some(nonce) = nonce {
+            *nonce = input.raw()?;
+        }
+        let receive_id = check_handshake_receive_id(input.u32()?)?;
+        let capabilities = input.u32()?;
         let repair_rate = match input.remaining().len() {
             64 => None,
-            66 => {
-                let rate = input
-                    .u16()
-                    .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-                if rate == 0 || rate > crate::fec::MAX_RATE_MILLI {
-                    return Err(CarrierError::Protocol(
-                        "FEC repair rate exceeds limit".into(),
-                    ));
-                }
-                Some(rate)
-            }
-            _ => return Err(CarrierError::Protocol("invalid hello FEC extension".into())),
+            66 => Some(check_handshake_repair_rate(input.u16()?)?),
+            _ => return Err(CarrierError::Protocol(kind.invalid_extension().into())),
         };
-        let signature = STANDARD_NO_PAD.encode(
-            input
-                .raw::<64>()
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        input
-            .finish()
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
+        let signature = Signature::from_bytes(&input.raw()?);
+        input.finish()?;
         Ok(Self {
             identity,
             public_key,
-            nonce,
-            sender_receive_id,
+            receive_id,
             capabilities,
             repair_rate,
             signature,
         })
     }
 }
-impl Ack {
-    fn encode(&self) -> Result<Vec<u8>, CarrierError> {
-        let mut out = crate::wire::Writer::new();
-        out.raw(self.identity.as_bytes());
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.public_key)
-                .map_err(|e| CarrierError::Identity(e.to_string()))?,
-        );
-        if self.sender_receive_id == 0 {
-            return Err(CarrierError::Protocol("zero receive id".into()));
-        }
-        out.u32(self.sender_receive_id);
-        out.u32(self.capabilities);
-        if let Some(rate) = self.repair_rate {
-            if rate == 0 || rate > crate::fec::MAX_RATE_MILLI {
-                return Err(CarrierError::Protocol(
-                    "FEC repair rate exceeds limit".into(),
-                ));
-            }
-            out.u16(rate);
-        }
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.signature)
-                .map_err(|e| CarrierError::Identity(e.to_string()))?,
-        );
-        crate::wire::encode_message(2, out.finish())
-            .map_err(|e| CarrierError::Protocol(e.to_string()))
+
+fn check_handshake_receive_id(id: u32) -> Result<u32, CarrierError> {
+    if id == 0 {
+        return Err(CarrierError::Protocol("zero receive id".into()));
     }
-    fn decode(bytes: &[u8]) -> Result<Self, CarrierError> {
-        let (kind, body) = crate::wire::decode_message(bytes)
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        if kind != 2 {
-            return Err(CarrierError::Protocol(
-                "expected hello acknowledgement".into(),
-            ));
-        }
-        let mut input = crate::wire::Reader::new(body);
-        let identity = NodeId::from_bytes(
-            input
-                .raw()
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        let public_key = STANDARD_NO_PAD.encode(
-            input
-                .raw::<32>()
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        let sender_receive_id = input
-            .u32()
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        if sender_receive_id == 0 {
-            return Err(CarrierError::Protocol("zero receive id".into()));
-        }
-        let capabilities = input
-            .u32()
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        let repair_rate = match input.remaining().len() {
-            64 => None,
-            66 => {
-                let rate = input
-                    .u16()
-                    .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-                if rate == 0 || rate > crate::fec::MAX_RATE_MILLI {
-                    return Err(CarrierError::Protocol(
-                        "FEC repair rate exceeds limit".into(),
-                    ));
-                }
-                Some(rate)
-            }
-            _ => {
-                return Err(CarrierError::Protocol(
-                    "invalid acknowledgement FEC extension".into(),
-                ));
-            }
-        };
-        let signature = STANDARD_NO_PAD.encode(
-            input
-                .raw::<64>()
-                .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-        );
-        input
-            .finish()
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        Ok(Self {
-            identity,
-            public_key,
-            sender_receive_id,
-            capabilities,
-            repair_rate,
-            signature,
-        })
+    Ok(id)
+}
+
+fn check_handshake_repair_rate(rate: u16) -> Result<u16, CarrierError> {
+    if rate == 0 || rate > crate::fec::MAX_RATE_MILLI {
+        return Err(CarrierError::Protocol(
+            "FEC repair rate exceeds limit".into(),
+        ));
     }
+    Ok(rate)
 }
 pub struct Link {
     /// Local configuration name, used only for local status and link lookup.
@@ -3539,8 +3506,7 @@ pub async fn connect(
     endpoint: &Endpoint,
     remote: SocketAddr,
     expected_peer: &str,
-    expected_key: &str,
-    _local_identity: &str,
+    expected_key: &VerifyingKey,
     local_key: &ed25519_dalek::SigningKey,
 ) -> Result<Link, CarrierError> {
     connect_with_link_health(
@@ -3549,7 +3515,6 @@ pub async fn connect(
         CarrierProtocol::Quic,
         expected_peer,
         expected_key,
-        _local_identity,
         local_key,
         &LinkHealthConfig::default(),
     )
@@ -3562,8 +3527,7 @@ pub async fn connect_with_link_health(
     remote: SocketAddr,
     protocol: CarrierProtocol,
     expected_peer: &str,
-    expected_key: &str,
-    _local_identity: &str,
+    expected_key: &VerifyingKey,
     local_key: &ed25519_dalek::SigningKey,
     health: &LinkHealthConfig,
 ) -> Result<Link, CarrierError> {
@@ -3574,7 +3538,6 @@ pub async fn connect_with_link_health(
         protocol,
         expected_peer,
         expected_key,
-        _local_identity,
         local_key,
         health,
     )
@@ -3589,8 +3552,7 @@ pub async fn connect_with_link_health_and_bare(
     remote: SocketAddr,
     protocol: CarrierProtocol,
     expected_peer: &str,
-    expected_key: &str,
-    _local_identity: &str,
+    expected_key: &VerifyingKey,
     local_key: &ed25519_dalek::SigningKey,
     health: &LinkHealthConfig,
 ) -> Result<Link, CarrierError> {
@@ -3601,7 +3563,6 @@ pub async fn connect_with_link_health_and_bare(
         protocol,
         expected_peer,
         expected_key,
-        _local_identity,
         local_key,
         health,
         0,
@@ -3616,8 +3577,7 @@ pub async fn connect_with_link_health_and_bare_and_fec(
     remote: SocketAddr,
     protocol: CarrierProtocol,
     expected_peer: &str,
-    expected_key: &str,
-    _local_identity: &str,
+    expected_key: &VerifyingKey,
     local_key: &ed25519_dalek::SigningKey,
     health: &LinkHealthConfig,
     repair_rate: u16,
@@ -3643,42 +3603,23 @@ pub async fn connect_with_link_health_and_bare_and_fec(
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).expect("OS random source unavailable");
     let sender_receive_id = next_receive_id();
-    let local_identity = NodeId::of(&local_key.verifying_key());
-    let hello = Hello {
-        identity: local_identity,
-        public_key: encode_public(&local_key.verifying_key()),
-        nonce: STANDARD_NO_PAD.encode(nonce),
+    let hello = HandshakeFrame::sign(
+        local_key,
+        &nonce,
         sender_receive_id,
-        capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-        repair_rate: (repair_rate != 0).then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
-        signature: sign_hello_with_rate(
-            local_key,
-            &local_identity,
-            &encode_public(&local_key.verifying_key()),
-            &nonce,
-            sender_receive_id,
-            CAP_RELIABLE_TOPOLOGY_STREAM,
-            (repair_rate != 0).then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
-        ),
-    };
-    write_bytes(&mut send, &hello.encode()?).await?;
-    let ack = Ack::decode(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)?;
-    verify_ack_with_rate(&ack, expected_peer, expected_key, &nonce)?;
+        CAP_RELIABLE_TOPOLOGY_STREAM,
+        (repair_rate != 0).then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
+    );
+    write_bytes(&mut send, &hello.encode_hello(&nonce)?).await?;
+    let ack = HandshakeFrame::decode_ack(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)?;
+    ack.verify_from(expected_key, &nonce)?;
     if ack.capabilities & CAP_RELIABLE_TOPOLOGY_STREAM == 0 {
         return Err(CarrierError::Protocol(
             "peer does not support reliable topology stream".into(),
         ));
     }
-    let peer_key =
-        decode_public(expected_key).map_err(|e| CarrierError::Identity(e.to_string()))?;
-    let physical = PhysicalSession::new(
-        local_key,
-        &peer_key,
-        &STANDARD_NO_PAD
-            .decode(&hello.nonce)
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?,
-    )
-    .map_err(|e| CarrierError::Protocol(e.to_string()))?;
+    let physical = PhysicalSession::new(local_key, expected_key, &nonce)
+        .map_err(|e| CarrierError::Protocol(e.to_string()))?;
     let carrier = if protocol.is_bare_udp() {
         let socket = bare_socket.ok_or_else(|| {
             CarrierError::Protocol("bare UDP endpoint has no shared socket".into())
@@ -3687,7 +3628,7 @@ pub async fn connect_with_link_health_and_bare_and_fec(
         LinkCarrier::BareUdp {
             socket: socket.clone(),
             remote,
-            destination_receive_id: ack.sender_receive_id,
+            destination_receive_id: ack.receive_id,
             receiver: AsyncMutex::new(receiver),
             local_receive_id: sender_receive_id,
         }
@@ -3698,8 +3639,8 @@ pub async fn connect_with_link_health_and_bare_and_fec(
     let (capacity_events, _) = broadcast::channel(128);
     Ok(Link {
         peer: expected_peer.into(),
-        peer_identity: NodeId::of(&peer_key),
-        peer_key,
+        peer_identity: ack.identity,
+        peer_key: *expected_key,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -3817,7 +3758,6 @@ pub async fn accept(
     endpoint: &Endpoint,
     peers: &BTreeMap<String, crate::config::Peer>,
     accept_connections: bool,
-    _local_identity: &str,
     local_key: &ed25519_dalek::SigningKey,
 ) -> Result<Link, CarrierError> {
     accept_with_bare(
@@ -3826,7 +3766,6 @@ pub async fn accept(
         CarrierProtocol::Quic,
         peers,
         accept_connections,
-        _local_identity,
         local_key,
     )
     .await
@@ -3840,7 +3779,6 @@ pub async fn accept_with_bare(
     protocol: CarrierProtocol,
     peers: &BTreeMap<String, crate::config::Peer>,
     accept_connections: bool,
-    _local_identity: &str,
     local_key: &ed25519_dalek::SigningKey,
 ) -> Result<Link, CarrierError> {
     accept_with_bare_and_fec(
@@ -3849,7 +3787,6 @@ pub async fn accept_with_bare(
         protocol,
         peers,
         accept_connections,
-        _local_identity,
         local_key,
         0,
     )
@@ -3863,7 +3800,6 @@ pub async fn accept_with_bare_and_fec(
     protocol: CarrierProtocol,
     peers: &BTreeMap<String, crate::config::Peer>,
     accept_connections: bool,
-    _local_identity: &str,
     local_key: &ed25519_dalek::SigningKey,
     repair_rate: u16,
 ) -> Result<Link, CarrierError> {
@@ -3890,15 +3826,17 @@ pub async fn accept_with_bare_and_fec(
                 stage: "opening identity stream",
                 reason: error.to_string(),
             })?;
-    let hello: Hello = Hello::decode(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)
-        .map_err(|error| CarrierError::InboundHandshake {
-            remote,
-            stage: "reading identity hello",
-            reason: error.to_string(),
-        })?;
+    let (hello, nonce) =
+        HandshakeFrame::decode_hello(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)
+            .map_err(|error| CarrierError::InboundHandshake {
+                remote,
+                stage: "reading identity hello",
+                reason: error.to_string(),
+            })?;
+    let public_key = encode_public(&hello.public_key);
     let peer_name = peers
         .iter()
-        .find_map(|(name, peer)| (peer.public_key == hello.public_key).then_some(name.clone()));
+        .find_map(|(name, peer)| (peer.public_key == public_key).then_some(name.clone()));
     let Some(peer_name) = peer_name else {
         return Err(CarrierError::Identity(
             "unknown peer cannot establish a link".into(),
@@ -3909,61 +3847,37 @@ pub async fn accept_with_bare_and_fec(
             "peer is not allowed to connect".into(),
         ));
     }
-    let nonce = STANDARD_NO_PAD
-        .decode(&hello.nonce)
-        .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-    let pk = decode_public(&hello.public_key).map_err(|e| CarrierError::Identity(e.to_string()))?;
-    if hello.identity != NodeId::of(&pk) {
+    if hello.identity != NodeId::of(&hello.public_key) {
         return Err(CarrierError::Identity(
             "peer identity does not match public key".into(),
         ));
     }
-    verify_signed_receive_id_with_rate(
-        &pk,
-        &hello.identity,
-        &hello.public_key,
-        &nonce,
-        hello.sender_receive_id,
-        hello.capabilities,
-        hello.repair_rate,
-        &hello.signature,
-    )?;
+    hello.verify(&nonce)?;
     if hello.capabilities & CAP_RELIABLE_TOPOLOGY_STREAM == 0 {
         return Err(CarrierError::Protocol(
             "peer does not support reliable topology stream".into(),
         ));
     }
-    let local_identity = NodeId::of(&local_key.verifying_key());
     let sender_receive_id = next_receive_id();
-    let ack = Ack {
-        identity: local_identity,
-        public_key: encode_public(&local_key.verifying_key()),
+    let ack = HandshakeFrame::sign(
+        local_key,
+        &nonce,
         sender_receive_id,
-        capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-        repair_rate: (repair_rate != 0 && hello.repair_rate.is_some_and(|rate| rate != 0))
+        CAP_RELIABLE_TOPOLOGY_STREAM,
+        (repair_rate != 0 && hello.repair_rate.is_some_and(|rate| rate != 0))
             .then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
-        signature: sign_ack_with_rate(
-            local_key,
-            &local_identity,
-            &encode_public(&local_key.verifying_key()),
-            &nonce,
-            sender_receive_id,
-            CAP_RELIABLE_TOPOLOGY_STREAM,
-            (repair_rate != 0 && hello.repair_rate.is_some_and(|rate| rate != 0))
-                .then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
-        ),
-    };
+    );
     if !priority.admit_stream(PriorityClass::S0, 0).await {
         return Err(CarrierError::AdmissionRejected);
     }
-    write_bytes(&mut send, &ack.encode()?)
+    write_bytes(&mut send, &ack.encode_ack()?)
         .await
         .map_err(|error| CarrierError::InboundHandshake {
             remote,
             stage: "sending identity acknowledgement",
             reason: error.to_string(),
         })?;
-    let physical = PhysicalSession::new(local_key, &pk, &nonce)
+    let physical = PhysicalSession::new(local_key, &hello.public_key, &nonce)
         .map_err(|e| CarrierError::Protocol(e.to_string()))?;
     let carrier = if protocol.is_bare_udp() {
         let socket = bare_socket.ok_or_else(|| {
@@ -3974,7 +3888,7 @@ pub async fn accept_with_bare_and_fec(
         LinkCarrier::BareUdp {
             socket: socket.clone(),
             remote,
-            destination_receive_id: hello.sender_receive_id,
+            destination_receive_id: hello.receive_id,
             receiver: AsyncMutex::new(receiver),
             local_receive_id,
         }
@@ -3986,7 +3900,7 @@ pub async fn accept_with_bare_and_fec(
     Ok(Link {
         peer: peer_name.clone(),
         peer_identity: hello.identity,
-        peer_key: pk,
+        peer_key: hello.public_key,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -4100,134 +4014,6 @@ pub async fn accept_with_bare_and_fec(
     })
 }
 
-fn signed(id: &NodeId, public_key: &str, nonce: &[u8]) -> Vec<u8> {
-    [
-        id.as_bytes().as_slice(),
-        STANDARD_NO_PAD
-            .decode(public_key)
-            .expect("public key")
-            .as_slice(),
-        nonce,
-    ]
-    .concat()
-}
-fn signed_with_receive_id_and_rate(
-    id: &NodeId,
-    public_key: &str,
-    nonce: &[u8],
-    receive_id: u32,
-    capabilities: u32,
-    repair_rate: Option<u16>,
-) -> Vec<u8> {
-    let mut out = [
-        signed(id, public_key, nonce).as_slice(),
-        &receive_id.to_be_bytes(),
-        &capabilities.to_be_bytes(),
-    ]
-    .concat();
-    if let Some(rate) = repair_rate {
-        out.extend_from_slice(&rate.to_be_bytes());
-    }
-    out
-}
-fn sign_hello_with_rate(
-    k: &ed25519_dalek::SigningKey,
-    id: &NodeId,
-    public_key: &str,
-    nonce: &[u8],
-    receive_id: u32,
-    capabilities: u32,
-    repair_rate: Option<u16>,
-) -> String {
-    STANDARD_NO_PAD.encode(
-        k.sign(&signed_with_receive_id_and_rate(
-            id,
-            public_key,
-            nonce,
-            receive_id,
-            capabilities,
-            repair_rate,
-        ))
-        .to_bytes(),
-    )
-}
-fn sign_ack_with_rate(
-    k: &ed25519_dalek::SigningKey,
-    id: &NodeId,
-    public_key: &str,
-    hello_nonce: &[u8],
-    receive_id: u32,
-    capabilities: u32,
-    repair_rate: Option<u16>,
-) -> String {
-    sign_hello_with_rate(
-        k,
-        id,
-        public_key,
-        hello_nonce,
-        receive_id,
-        capabilities,
-        repair_rate,
-    )
-}
-#[cfg(test)]
-fn sign_hello(
-    k: &ed25519_dalek::SigningKey,
-    id: &NodeId,
-    public_key: &str,
-    nonce: &[u8],
-    receive_id: u32,
-    capabilities: u32,
-) -> String {
-    sign_hello_with_rate(k, id, public_key, nonce, receive_id, capabilities, None)
-}
-#[cfg(test)]
-fn sign_ack(
-    k: &ed25519_dalek::SigningKey,
-    id: &NodeId,
-    public_key: &str,
-    hello_nonce: &[u8],
-    receive_id: u32,
-    capabilities: u32,
-) -> String {
-    sign_ack_with_rate(
-        k,
-        id,
-        public_key,
-        hello_nonce,
-        receive_id,
-        capabilities,
-        None,
-    )
-}
-fn verify_ack_with_rate(
-    ack: &Ack,
-    _peer: &str,
-    key: &str,
-    nonce: &[u8],
-) -> Result<(), CarrierError> {
-    let pk = decode_public(key).map_err(|e| CarrierError::Identity(e.to_string()))?;
-    if ack.identity != NodeId::of(&pk) || ack.public_key != key {
-        return Err(CarrierError::Identity("unexpected peer identity".into()));
-    }
-    let raw = STANDARD_NO_PAD
-        .decode(&ack.signature)
-        .map_err(|e| CarrierError::Identity(e.to_string()))?;
-    let signature = ed25519_dalek::Signature::from_slice(&raw)
-        .map_err(|e| CarrierError::Identity(e.to_string()))?;
-    pk.verify(
-        &signed_with_receive_id_and_rate(
-            &ack.identity,
-            &ack.public_key,
-            nonce,
-            ack.sender_receive_id,
-            ack.capabilities,
-            ack.repair_rate,
-        ),
-        &signature,
-    )
-    .map_err(|e| CarrierError::Identity(e.to_string()))
-}
 fn next_receive_id() -> u32 {
     RECEIVE_ID_ALLOCATOR
         .get_or_init(|| Mutex::new(ReceiveIdAllocator::default()))
@@ -4240,59 +4026,6 @@ fn release_receive_id(id: u32) {
         .get_or_init(|| Mutex::new(ReceiveIdAllocator::default()))
         .lock()
         .release(id);
-}
-#[cfg(test)]
-fn verify_signed_receive_id(
-    k: &ed25519_dalek::VerifyingKey,
-    id: &NodeId,
-    public_key: &str,
-    nonce: &[u8],
-    receive_id: u32,
-    capabilities: u32,
-    sig: &str,
-) -> Result<(), CarrierError> {
-    verify_signed_receive_id_with_rate(
-        k,
-        id,
-        public_key,
-        nonce,
-        receive_id,
-        capabilities,
-        None,
-        sig,
-    )
-}
-#[allow(clippy::too_many_arguments)]
-fn verify_signed_receive_id_with_rate(
-    k: &ed25519_dalek::VerifyingKey,
-    id: &NodeId,
-    public_key: &str,
-    nonce: &[u8],
-    receive_id: u32,
-    capabilities: u32,
-    repair_rate: Option<u16>,
-    sig: &str,
-) -> Result<(), CarrierError> {
-    if receive_id == 0 {
-        return Err(CarrierError::Identity("zero receive id".into()));
-    }
-    let raw = STANDARD_NO_PAD
-        .decode(sig)
-        .map_err(|e| CarrierError::Identity(e.to_string()))?;
-    let signature = ed25519_dalek::Signature::from_slice(&raw)
-        .map_err(|e| CarrierError::Identity(e.to_string()))?;
-    k.verify(
-        &signed_with_receive_id_and_rate(
-            id,
-            public_key,
-            nonce,
-            receive_id,
-            capabilities,
-            repair_rate,
-        ),
-        &signature,
-    )
-    .map_err(|e| CarrierError::Identity(e.to_string()))
 }
 async fn write_bytes(send: &mut quinn::SendStream, data: &[u8]) -> Result<(), CarrierError> {
     send.write_all(data).await?;
@@ -4412,7 +4145,7 @@ mod tests {
     async fn authenticated_quic_link_transports_datagrams() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
@@ -4437,7 +4170,6 @@ mod tests {
                 CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &server_key,
                 1_000,
             )
@@ -4461,7 +4193,6 @@ mod tests {
                 CarrierProtocol::Quic,
                 "server",
                 &server_public,
-                "client",
                 &client_key,
                 &LinkHealthConfig::default(),
                 1_000,
@@ -4727,7 +4458,7 @@ mod tests {
     async fn full_quic_link_transports_datagrams_and_control_streams() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, _server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::QuicFull,
             "127.0.0.1:0".parse().unwrap(),
@@ -4752,7 +4483,6 @@ mod tests {
                 CarrierProtocol::QuicFull,
                 &peers,
                 false,
-                "server",
                 &server_key,
                 0,
             )
@@ -4776,7 +4506,6 @@ mod tests {
                 CarrierProtocol::QuicFull,
                 "server",
                 &server_public,
-                "client",
                 &client_key,
                 &LinkHealthConfig::default(),
                 0,
@@ -4831,7 +4560,7 @@ mod tests {
     async fn rejects_a_peer_that_disallows_inbound_connections() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
         let peers = BTreeMap::from([(
@@ -4842,20 +4571,13 @@ mod tests {
             },
         )]);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, "server", &server_key).await });
+            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
         let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
 
         assert!(
-            connect(
-                &client,
-                addr,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-            )
-            .await
-            .is_err()
+            connect(&client, addr, "server", &server_public, &client_key,)
+                .await
+                .is_err()
         );
         assert!(matches!(
             server_task.await.unwrap(),
@@ -4870,7 +4592,7 @@ mod tests {
         server.close(0u32.into(), b"test shutdown");
 
         assert!(matches!(
-            accept(&server, &BTreeMap::new(), true, "server", &server_key).await,
+            accept(&server, &BTreeMap::new(), true, &server_key).await,
             Err(CarrierError::EndpointClosed)
         ));
     }
@@ -5032,7 +4754,7 @@ mod tests {
 
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
@@ -5051,7 +4773,6 @@ mod tests {
                 CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &server_key,
                 1_000,
             )
@@ -5075,7 +4796,6 @@ mod tests {
                 CarrierProtocol::Quic,
                 "server",
                 &server_public,
-                "client",
                 &client_key,
                 &LinkHealthConfig::default(),
                 1_000,
@@ -5267,7 +4987,7 @@ mod tests {
     async fn full_quic_link_rejects_fec_payloads_and_reports() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, _server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::QuicFull,
             "127.0.0.1:0".parse().unwrap(),
@@ -5286,7 +5006,6 @@ mod tests {
                 CarrierProtocol::QuicFull,
                 &peers,
                 false,
-                "server",
                 &server_key,
                 0,
             )
@@ -5309,7 +5028,6 @@ mod tests {
             CarrierProtocol::QuicFull,
             "server",
             &server_public,
-            "client",
             &client_key,
             &LinkHealthConfig::default(),
             0,
@@ -5392,24 +5110,16 @@ mod tests {
     async fn accept_rejects_an_unknown_peer_identity() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            accept(&server, &BTreeMap::new(), true, "server", &server_key).await
-        });
+        let server_task =
+            tokio::spawn(async move { accept(&server, &BTreeMap::new(), true, &server_key).await });
         let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         assert!(
-            connect(
-                &client,
-                addr,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-            )
-            .await
-            .is_err()
+            connect(&client, addr, "server", &server_public, &client_key,)
+                .await
+                .is_err()
         );
         assert!(matches!(
             server_task.await.unwrap(),
@@ -5426,9 +5136,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let server_task = {
             let server_key = server_key.clone();
-            tokio::spawn(async move {
-                accept(&server, &BTreeMap::new(), true, "server", &server_key).await
-            })
+            tokio::spawn(async move { accept(&server, &BTreeMap::new(), true, &server_key).await })
         };
         let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let connection = client
@@ -5451,9 +5159,8 @@ mod tests {
         // accept at the stream stage (or earlier during hello reads).
         let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            accept(&server, &BTreeMap::new(), true, "server", &server_key).await
-        });
+        let server_task =
+            tokio::spawn(async move { accept(&server, &BTreeMap::new(), true, &server_key).await });
         let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let connection = client
             .connect_with(client_config(), addr, "tinect")
@@ -5471,7 +5178,7 @@ mod tests {
     async fn bare_udp_connect_requires_the_shared_socket() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
@@ -5490,7 +5197,6 @@ mod tests {
                 CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &server_key,
                 0,
             )
@@ -5515,10 +5221,8 @@ mod tests {
                 CarrierProtocol::Quic,
                 "server",
                 &server_public,
-                "client",
                 &client_key,
-                &LinkHealthConfig::default(),
-            )
+                &LinkHealthConfig::default(),)
             .await,
             Err(CarrierError::Protocol(message)) if message == "bare UDP endpoint has no shared socket"
         ));
@@ -5530,7 +5234,7 @@ mod tests {
     async fn bare_udp_ipv6_links_use_ipv6_capacity_bounds() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::Quic,
             "[::1]:0".parse().unwrap(),
@@ -5549,7 +5253,6 @@ mod tests {
                 CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &server_key,
                 0,
             )
@@ -5572,7 +5275,6 @@ mod tests {
             CarrierProtocol::Quic,
             "server",
             &server_public,
-            "client",
             &client_key,
             &LinkHealthConfig::default(),
         )
@@ -6202,7 +5904,7 @@ mod tests {
     async fn bare_udp_accept_requires_the_shared_socket() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, _server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
@@ -6221,7 +5923,6 @@ mod tests {
                 CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &server_key,
                 0,
             )
@@ -6246,7 +5947,6 @@ mod tests {
             CarrierProtocol::Quic,
             "server",
             &server_public,
-            "client",
             &client_key,
             &LinkHealthConfig::default(),
         )
@@ -6262,7 +5962,7 @@ mod tests {
 
     /// Drive the identity exchange from a raw QUIC client so the accept side
     /// can be fed crafted hellos.
-    async fn write_raw_hello(addr: SocketAddr, hello: &Hello) -> (Endpoint, Connection) {
+    async fn write_raw_hello(addr: SocketAddr, hello: &[u8]) -> (Endpoint, Connection) {
         let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let connection = client
             .connect_with(client_config(), addr, "tinect")
@@ -6270,9 +5970,7 @@ mod tests {
             .await
             .unwrap();
         let (mut send, _recv) = connection.open_bi().await.unwrap();
-        write_bytes(&mut send, &hello.encode().unwrap())
-            .await
-            .unwrap();
+        write_bytes(&mut send, hello).await.unwrap();
         (client, connection)
     }
 
@@ -6284,28 +5982,16 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, "server", &server_key).await });
-        let public = encode_public(&client_key.verifying_key());
-        let wrong_identity = NodeId::of(&generate().verifying_key());
+            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
         let nonce = [5; 32];
-        let hello = Hello {
-            identity: wrong_identity,
-            public_key: public.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 7,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature: sign_hello_with_rate(
-                &client_key,
-                &wrong_identity,
-                &public,
-                &nonce,
-                7,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                None,
-            ),
-        };
-        let (_endpoint, connection) = write_raw_hello(addr, &hello).await;
+        // The hello is validly signed over a foreign identity, so only the
+        // identity binding fails.
+        let mut hello =
+            HandshakeFrame::sign(&client_key, &nonce, 7, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        hello.identity = NodeId::of(&generate().verifying_key());
+        hello.signature = client_key.sign(&hello.transcript(&nonce));
+        let (_endpoint, connection) =
+            write_raw_hello(addr, &hello.encode_hello(&nonce).unwrap()).await;
         assert!(matches!(
             server_task.await.unwrap(),
             Err(CarrierError::Identity(message)) if message == "peer identity does not match public key"
@@ -6321,29 +6007,12 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, "server", &server_key).await });
-        let identity = NodeId::of(&client_key.verifying_key());
-        let public = encode_public(&client_key.verifying_key());
-        let nonce = [6; 32];
-        let hello = Hello {
-            identity,
-            public_key: public.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 7,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            // The signature covers a different nonce than the hello carries.
-            signature: sign_hello_with_rate(
-                &client_key,
-                &identity,
-                &public,
-                &[9; 32],
-                7,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                None,
-            ),
-        };
-        let (_endpoint, connection) = write_raw_hello(addr, &hello).await;
+            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
+        // The signature covers a different nonce than the hello carries.
+        let hello =
+            HandshakeFrame::sign(&client_key, &[9; 32], 7, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        let (_endpoint, connection) =
+            write_raw_hello(addr, &hello.encode_hello(&[6; 32]).unwrap()).await;
         assert!(matches!(
             server_task.await.unwrap(),
             Err(CarrierError::Identity(_))
@@ -6359,22 +6028,13 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, "server", &server_key).await });
-        let identity = NodeId::of(&client_key.verifying_key());
-        let public = encode_public(&client_key.verifying_key());
+            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
         let nonce = [7; 32];
-        let hello = Hello {
-            identity,
-            public_key: public.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 7,
-            capabilities: 0,
-            repair_rate: None,
-            // The signature is valid for the (capability-free) hello, so the
-            // rejection comes from the capability check itself.
-            signature: sign_hello_with_rate(&client_key, &identity, &public, &nonce, 7, 0, None),
-        };
-        let (_endpoint, connection) = write_raw_hello(addr, &hello).await;
+        // The signature is valid for the (capability-free) hello, so the
+        // rejection comes from the capability check itself.
+        let hello = HandshakeFrame::sign(&client_key, &nonce, 7, 0, None);
+        let (_endpoint, connection) =
+            write_raw_hello(addr, &hello.encode_hello(&nonce).unwrap()).await;
         assert!(matches!(
             server_task.await.unwrap(),
             Err(CarrierError::Protocol(message)) if message == "peer does not support reliable topology stream"
@@ -6386,7 +6046,7 @@ mod tests {
     async fn connect_rejects_an_ack_without_reliable_topology_support() {
         let client_key = generate();
         let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
         let server_task = {
@@ -6395,27 +6055,9 @@ mod tests {
                 let connection = server.accept().await.unwrap().await.unwrap();
                 let (mut send, mut recv) = connection.accept_bi().await.unwrap();
                 let hello_bytes = read_bytes(&mut recv, usize::from(u16::MAX)).await.unwrap();
-                let hello = Hello::decode(&hello_bytes).unwrap();
-                let nonce = STANDARD_NO_PAD.decode(&hello.nonce).unwrap();
-                let identity = NodeId::of(&server_key.verifying_key());
-                let public = encode_public(&server_key.verifying_key());
-                let ack = Ack {
-                    identity,
-                    public_key: public.clone(),
-                    sender_receive_id: 9,
-                    capabilities: 0,
-                    repair_rate: None,
-                    signature: sign_ack_with_rate(
-                        &server_key,
-                        &identity,
-                        &public,
-                        &nonce,
-                        9,
-                        0,
-                        None,
-                    ),
-                };
-                write_bytes(&mut send, &ack.encode().unwrap())
+                let (_, nonce) = HandshakeFrame::decode_hello(&hello_bytes).unwrap();
+                let ack = HandshakeFrame::sign(&server_key, &nonce, 9, 0, None);
+                write_bytes(&mut send, &ack.encode_ack().unwrap())
                     .await
                     .unwrap();
                 // Keep the connection alive until the client has read the
@@ -6426,7 +6068,7 @@ mod tests {
         };
         let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         assert!(matches!(
-            connect(&client, addr, "server", &server_public, "client", &client_key).await,
+            connect(&client, addr, "server", &server_public, &client_key).await,
             Err(CarrierError::Protocol(message)) if message == "peer does not support reliable topology stream"
         ));
         server_task.await.unwrap();
@@ -6443,8 +6085,7 @@ mod tests {
             &client,
             "127.0.0.1:9".parse().unwrap(),
             "server",
-            &encode_public(&generate().verifying_key()),
-            "client",
+            &generate().verifying_key(),
             &client_key,
         )
         .await;
@@ -6535,288 +6176,126 @@ mod rfc14_tests {
     #[test]
     fn receive_id_is_bound_by_hello_signature() {
         let key = crate::identity::generate();
-        let id = crate::identity::NodeId::of(&key.verifying_key());
-        let public = crate::identity::encode_public(&key.verifying_key());
         let nonce = [3; 32];
-        let signature = sign_hello(&key, &id, &public, &nonce, 7, CAP_RELIABLE_TOPOLOGY_STREAM);
-        assert!(
-            verify_signed_receive_id(
-                &key.verifying_key(),
-                &id,
-                &public,
-                &nonce,
-                7,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                &signature,
-            )
-            .is_ok()
-        );
-        assert!(
-            verify_signed_receive_id(
-                &key.verifying_key(),
-                &id,
-                &public,
-                &nonce,
-                8,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                &signature,
-            )
-            .is_err()
-        );
+        let mut hello = HandshakeFrame::sign(&key, &nonce, 7, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        assert!(hello.verify(&nonce).is_ok());
+        hello.receive_id = 8;
+        assert!(hello.verify(&nonce).is_err());
     }
 
     #[test]
     fn hello_and_ack_use_fixed_width_rfc14_bodies() {
         let key = crate::identity::generate();
-        let identity = crate::identity::NodeId::of(&key.verifying_key());
-        let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [9; 32];
-        let hello = Hello {
-            identity,
-            public_key: public_key.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 11,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature: sign_hello(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                11,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            ),
-        };
-        let encoded = hello.encode().unwrap();
+        let hello = HandshakeFrame::sign(&key, &nonce, 11, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        let encoded = hello.encode_hello(&nonce).unwrap();
         let (_, body) = crate::wire::decode_message(&encoded).unwrap();
         assert_eq!(body.len(), 16 + 32 + 32 + 4 + 4 + 64);
 
-        let ack = Ack {
-            identity,
-            public_key: public_key.clone(),
-            sender_receive_id: 12,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature: sign_ack(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            ),
-        };
-        let encoded = ack.encode().unwrap();
+        let ack = HandshakeFrame::sign(&key, &nonce, 12, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        let encoded = ack.encode_ack().unwrap();
         let (_, body) = crate::wire::decode_message(&encoded).unwrap();
         assert_eq!(body.len(), 16 + 32 + 4 + 4 + 64);
 
-        let enabled = Hello {
-            identity,
-            public_key: public_key.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 13,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: Some(750),
-            signature: sign_hello_with_rate(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                13,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                Some(750),
-            ),
-        };
-        let decoded = Hello::decode(&enabled.encode().unwrap()).unwrap();
+        let enabled =
+            HandshakeFrame::sign(&key, &nonce, 13, CAP_RELIABLE_TOPOLOGY_STREAM, Some(750));
+        let (decoded, decoded_nonce) =
+            HandshakeFrame::decode_hello(&enabled.encode_hello(&nonce).unwrap()).unwrap();
         assert_eq!(decoded.repair_rate, Some(750));
+        assert_eq!(decoded_nonce, nonce);
+        assert!(decoded.verify(&nonce).is_ok());
 
-        let zero = Hello {
-            repair_rate: Some(0),
-            signature: sign_hello_with_rate(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                14,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                Some(0),
-            ),
-            sender_receive_id: 14,
-            ..enabled
-        };
-        assert!(zero.encode().is_err());
-
-        let zero_ack = Ack {
-            repair_rate: Some(0),
-            signature: sign_ack_with_rate(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                15,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                Some(0),
-            ),
-            sender_receive_id: 15,
-            ..ack
-        };
-        assert!(zero_ack.encode().is_err());
+        // Zero and oversized repair rates are never put on the wire.
+        for rate in [0, crate::fec::MAX_RATE_MILLI + 1] {
+            let frame =
+                HandshakeFrame::sign(&key, &nonce, 14, CAP_RELIABLE_TOPOLOGY_STREAM, Some(rate));
+            assert!(frame.encode_hello(&nonce).is_err());
+            assert!(frame.encode_ack().is_err());
+        }
     }
 
     #[test]
     fn hello_and_ack_codecs_reject_invalid_identity_extensions_and_trailing_data() {
         let key = crate::identity::generate();
-        let identity = crate::identity::NodeId::of(&key.verifying_key());
-        let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [9; 32];
-        let hello = Hello {
-            identity,
-            public_key: public_key.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 11,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature: sign_hello(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                11,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            ),
-        };
-        let encoded = hello.encode().unwrap();
-        assert!(Hello::decode(&[]).is_err());
-        assert!(Hello::decode(&crate::wire::encode_message(2, vec![]).unwrap()).is_err());
+        // y = 2 is not on the Ed25519 curve.
+        let mut invalid_point = [0; 32];
+        invalid_point[0] = 2;
+        let hello = HandshakeFrame::sign(&key, &nonce, 11, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        let encoded = hello.encode_hello(&nonce).unwrap();
+        assert!(HandshakeFrame::decode_hello(&[]).is_err());
+        assert!(
+            HandshakeFrame::decode_hello(&crate::wire::encode_message(2, vec![]).unwrap()).is_err()
+        );
 
         let mut truncated = encoded.clone();
         truncated.truncate(truncated.len() - 1);
-        assert!(Hello::decode(&truncated).is_err());
+        assert!(HandshakeFrame::decode_hello(&truncated).is_err());
 
         let mut zero_id = encoded.clone();
         let id_offset = 3 + 16 + 32 + 32;
         zero_id[id_offset..id_offset + 4].fill(0);
-        assert!(Hello::decode(&zero_id).is_err());
+        assert!(HandshakeFrame::decode_hello(&zero_id).is_err());
 
         let mut bad_extension = encoded.clone();
         bad_extension.insert(bad_extension.len() - 64, 1);
-        assert!(Hello::decode(&bad_extension).is_err());
+        assert!(HandshakeFrame::decode_hello(&bad_extension).is_err());
 
-        let invalid_rate = Hello {
-            identity: hello.identity,
-            public_key: hello.public_key.clone(),
-            nonce: hello.nonce.clone(),
-            sender_receive_id: hello.sender_receive_id,
-            capabilities: hello.capabilities,
-            repair_rate: Some(crate::fec::MAX_RATE_MILLI + 1),
-            signature: hello.signature.clone(),
-        };
-        assert!(invalid_rate.encode().is_err());
+        let mut bad_key = encoded;
+        bad_key[3 + 16..3 + 16 + 32].copy_from_slice(&invalid_point);
+        assert!(matches!(
+            HandshakeFrame::decode_hello(&bad_key),
+            Err(CarrierError::Protocol(_))
+        ));
 
-        let ack = Ack {
-            identity,
-            public_key,
-            sender_receive_id: 12,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature: sign_ack(
-                &key,
-                &hello.identity,
-                &hello.public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            ),
-        };
-        let encoded_ack = ack.encode().unwrap();
-        assert!(Ack::decode(&[]).is_err());
-        assert!(Ack::decode(&crate::wire::encode_message(1, vec![]).unwrap()).is_err());
+        let ack = HandshakeFrame::sign(&key, &nonce, 12, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        let encoded_ack = ack.encode_ack().unwrap();
+        assert!(HandshakeFrame::decode_ack(&[]).is_err());
+        assert!(
+            HandshakeFrame::decode_ack(&crate::wire::encode_message(1, vec![]).unwrap()).is_err()
+        );
         let mut truncated_ack = encoded_ack.clone();
         truncated_ack.truncate(truncated_ack.len() - 1);
-        assert!(Ack::decode(&truncated_ack).is_err());
+        assert!(HandshakeFrame::decode_ack(&truncated_ack).is_err());
         let mut zero_ack_id = encoded_ack.clone();
         zero_ack_id[3 + 16 + 32..3 + 16 + 32 + 4].fill(0);
-        assert!(Ack::decode(&zero_ack_id).is_err());
-        let mut bad_ack_extension = encoded_ack;
+        assert!(HandshakeFrame::decode_ack(&zero_ack_id).is_err());
+        let mut bad_ack_extension = encoded_ack.clone();
         bad_ack_extension.insert(bad_ack_extension.len() - 64, 1);
-        assert!(Ack::decode(&bad_ack_extension).is_err());
-        let invalid_ack = Ack {
-            repair_rate: Some(crate::fec::MAX_RATE_MILLI + 1),
-            ..ack
-        };
-        assert!(invalid_ack.encode().is_err());
+        assert!(HandshakeFrame::decode_ack(&bad_ack_extension).is_err());
+        let mut bad_ack_key = encoded_ack;
+        bad_ack_key[3 + 16..3 + 16 + 32].copy_from_slice(&invalid_point);
+        assert!(HandshakeFrame::decode_ack(&bad_ack_key).is_err());
     }
 
     #[test]
     fn hello_ack_verifiers_and_pmtu_helpers_cover_rejection_boundaries() {
         let key = crate::identity::generate();
-        let identity = crate::identity::NodeId::of(&key.verifying_key());
-        let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [7; 32];
-        let hello = Hello {
-            identity,
-            public_key: public_key.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 11,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: Some(750),
-            signature: sign_hello_with_rate(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                11,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                Some(750),
-            ),
-        };
-        let encoded = hello.encode().unwrap();
+        let hello = HandshakeFrame::sign(&key, &nonce, 11, CAP_RELIABLE_TOPOLOGY_STREAM, Some(750));
+        let encoded = hello.encode_hello(&nonce).unwrap();
         let rate_offset = 3 + 16 + 32 + 32 + 4 + 4;
         for rate in [0_u16, crate::fec::MAX_RATE_MILLI + 1] {
             let mut invalid = encoded.clone();
             invalid[rate_offset..rate_offset + 2].copy_from_slice(&rate.to_be_bytes());
-            assert!(Hello::decode(&invalid).is_err());
+            assert!(HandshakeFrame::decode_hello(&invalid).is_err());
         }
 
-        let ack = Ack {
-            identity,
-            public_key: public_key.clone(),
-            sender_receive_id: 12,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: Some(750),
-            signature: sign_ack_with_rate(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                Some(750),
-            ),
-        };
-        let encoded_ack = ack.encode().unwrap();
+        let ack = HandshakeFrame::sign(&key, &nonce, 12, CAP_RELIABLE_TOPOLOGY_STREAM, Some(750));
+        let encoded_ack = ack.encode_ack().unwrap();
         let ack_rate_offset = 3 + 16 + 32 + 4 + 4;
         for rate in [0_u16, crate::fec::MAX_RATE_MILLI + 1] {
             let mut invalid = encoded_ack.clone();
             invalid[ack_rate_offset..ack_rate_offset + 2].copy_from_slice(&rate.to_be_bytes());
-            assert!(Ack::decode(&invalid).is_err());
+            assert!(HandshakeFrame::decode_ack(&invalid).is_err());
         }
-        assert!(verify_ack_with_rate(&ack, "ignored", &public_key, &nonce).is_ok());
+        assert!(ack.verify_from(&key.verifying_key(), &nonce).is_ok());
         let mut invalid_ack = ack;
         invalid_ack.identity = NodeId::from_bytes([0; 16]);
-        assert!(verify_ack_with_rate(&invalid_ack, "ignored", &public_key, &nonce).is_err());
         assert!(
-            verify_signed_receive_id_with_rate(
-                &key.verifying_key(),
-                &identity,
-                &public_key,
-                &nonce,
-                0,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                None,
-                "",
-            )
-            .is_err()
+            invalid_ack
+                .verify_from(&key.verifying_key(), &nonce)
+                .is_err()
         );
 
         assert!(pmtu_should_retry_candidate(None));
@@ -6890,7 +6369,7 @@ mod rfc14_tests {
     async fn bare_udp_physical_uses_the_same_socket_as_quic_handshake() {
         let server_key = crate::identity::generate();
         let client_key = crate::identity::generate();
-        let server_public = crate::identity::encode_public(&server_key.verifying_key());
+        let server_public = server_key.verifying_key();
         let (server, server_bare) = endpoint_with_options_and_bare(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
@@ -6918,7 +6397,6 @@ mod rfc14_tests {
                 CarrierProtocol::Quic,
                 &peers,
                 false,
-                "server",
                 &server_key,
             )
             .await
@@ -6940,7 +6418,6 @@ mod rfc14_tests {
             CarrierProtocol::Quic,
             "server",
             &server_public,
-            "client",
             &client_key,
             &LinkHealthConfig::default(),
         )
@@ -7000,93 +6477,26 @@ mod rfc14_tests {
     }
 
     #[test]
-    fn hello_and_ack_encode_reject_zero_receive_ids_and_invalid_base64() {
+    fn hello_and_ack_encode_reject_zero_receive_ids() {
         let key = crate::identity::generate();
-        let identity = crate::identity::NodeId::of(&key.verifying_key());
-        let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [4; 32];
-        let signature = |receive_id: u32| {
-            sign_hello(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                receive_id,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            )
-        };
-        let hello = |receive_id: u32, public_key: String, nonce: String, signature: String| Hello {
-            identity,
-            public_key,
-            nonce,
-            sender_receive_id: receive_id,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature,
-        };
-        let valid_nonce = || STANDARD_NO_PAD.encode(nonce);
+        let frame = HandshakeFrame::sign(&key, &nonce, 0, CAP_RELIABLE_TOPOLOGY_STREAM, None);
         assert!(matches!(
-            hello(0, public_key.clone(), valid_nonce(), signature(11)).encode(),
+            frame.encode_hello(&nonce),
             Err(CarrierError::Protocol(message)) if message == "zero receive id"
         ));
         assert!(matches!(
-            hello(11, "not base64!!".into(), valid_nonce(), signature(11)).encode(),
-            Err(CarrierError::Identity(_))
-        ));
-        assert!(matches!(
-            hello(11, public_key.clone(), "not base64!!".into(), signature(11)).encode(),
-            Err(CarrierError::Protocol(_))
-        ));
-        assert!(matches!(
-            hello(11, public_key.clone(), valid_nonce(), "not base64!!".into()).encode(),
-            Err(CarrierError::Identity(_))
-        ));
-
-        let ack = |receive_id: u32, public_key: String, signature: String| Ack {
-            identity,
-            public_key,
-            sender_receive_id: receive_id,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature,
-        };
-        assert!(matches!(
-            ack(0, public_key.clone(), signature(12)).encode(),
+            frame.encode_ack(),
             Err(CarrierError::Protocol(message)) if message == "zero receive id"
-        ));
-        assert!(matches!(
-            ack(12, "not base64!!".into(), signature(12)).encode(),
-            Err(CarrierError::Identity(_))
-        ));
-        assert!(matches!(
-            ack(12, public_key.clone(), "not base64!!".into()).encode(),
-            Err(CarrierError::Identity(_))
         ));
     }
 
     #[test]
     fn hello_and_ack_decode_reject_unknown_extension_lengths() {
         let key = crate::identity::generate();
-        let identity = crate::identity::NodeId::of(&key.verifying_key());
-        let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [6; 32];
-        let hello = Hello {
-            identity,
-            public_key: public_key.clone(),
-            nonce: STANDARD_NO_PAD.encode(nonce),
-            sender_receive_id: 11,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature: sign_hello(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                11,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            ),
-        };
-        let encoded = hello.encode().unwrap();
+        let hello = HandshakeFrame::sign(&key, &nonce, 11, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        let encoded = hello.encode_hello(&nonce).unwrap();
         let (kind, body) = crate::wire::decode_message(&encoded).unwrap();
         assert_eq!(kind, 1);
         // Insert one byte between the fixed header and the signature so the
@@ -7097,7 +6507,7 @@ mod rfc14_tests {
         extended.insert(extended.len() - 64, 0);
         let reframed = crate::wire::encode_message(1, extended).unwrap();
         assert!(matches!(
-            Hello::decode(&reframed),
+            HandshakeFrame::decode_hello(&reframed),
             Err(CarrierError::Protocol(message)) if message == "invalid hello FEC extension"
         ));
         let mut extended = body.to_vec();
@@ -7106,169 +6516,65 @@ mod rfc14_tests {
         }
         let reframed = crate::wire::encode_message(1, extended).unwrap();
         assert!(matches!(
-            Hello::decode(&reframed),
+            HandshakeFrame::decode_hello(&reframed),
             Err(CarrierError::Protocol(message)) if message == "invalid hello FEC extension"
         ));
 
-        let ack = Ack {
-            identity,
-            public_key: public_key.clone(),
-            sender_receive_id: 12,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature: sign_ack(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            ),
-        };
-        let encoded = ack.encode().unwrap();
+        let ack = HandshakeFrame::sign(&key, &nonce, 12, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        let encoded = ack.encode_ack().unwrap();
         let (kind, body) = crate::wire::decode_message(&encoded).unwrap();
         assert_eq!(kind, 2);
         let mut extended = body.to_vec();
         extended.insert(extended.len() - 64, 0);
         let reframed = crate::wire::encode_message(2, extended).unwrap();
         assert!(matches!(
-            Ack::decode(&reframed),
+            HandshakeFrame::decode_ack(&reframed),
             Err(CarrierError::Protocol(message)) if message == "invalid acknowledgement FEC extension"
+        ));
+        assert!(matches!(
+            HandshakeFrame::decode_hello(&encoded),
+            Err(CarrierError::Protocol(message)) if message == "expected hello"
+        ));
+        assert!(matches!(
+            HandshakeFrame::decode_ack(&hello.encode_hello(&nonce).unwrap()),
+            Err(CarrierError::Protocol(message)) if message == "expected hello acknowledgement"
         ));
     }
 
     #[test]
-    fn ack_and_receive_id_verification_reject_malformed_inputs() {
+    fn ack_verification_rejects_unexpected_keys_and_foreign_signatures() {
         let key = crate::identity::generate();
         let other = crate::identity::generate();
-        let identity = crate::identity::NodeId::of(&key.verifying_key());
-        let public_key = crate::identity::encode_public(&key.verifying_key());
+        let expected = key.verifying_key();
         let nonce = [8; 32];
-        let ack = |signature: String| Ack {
-            identity,
-            public_key: public_key.clone(),
-            sender_receive_id: 12,
-            capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
-            repair_rate: None,
-            signature,
-        };
-        let valid = || {
-            ack(sign_ack(
-                &key,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-            ))
-        };
-        // An undecodable expected key is an identity error, not a crash.
-        assert!(matches!(
-            verify_ack_with_rate(&valid(), "ignored", "not base64!!", &nonce),
-            Err(CarrierError::Identity(_))
-        ));
+        let ack = HandshakeFrame::sign(&key, &nonce, 12, CAP_RELIABLE_TOPOLOGY_STREAM, None);
+        assert!(ack.verify_from(&expected, &nonce).is_ok());
         // A well-formed but unexpected key rejects the ack identity.
-        let wrong_public = crate::identity::encode_public(&other.verifying_key());
         assert!(matches!(
-            verify_ack_with_rate(&valid(), "ignored", &wrong_public, &nonce),
+            ack.verify_from(&other.verifying_key(), &nonce),
             Err(CarrierError::Identity(message)) if message == "unexpected peer identity"
         ));
-        // Malformed signature encodings and foreign signatures are rejected.
+        // Zero and foreign signatures are rejected.
+        let mut forged = ack.clone();
+        forged.signature = Signature::from_bytes(&[0; 64]);
         assert!(matches!(
-            verify_ack_with_rate(&ack("not base64!!".into()), "ignored", &public_key, &nonce),
+            forged.verify_from(&expected, &nonce),
             Err(CarrierError::Identity(_))
         ));
+        forged.signature = other.sign(&ack.transcript(&nonce));
         assert!(matches!(
-            verify_ack_with_rate(
-                &ack(STANDARD_NO_PAD.encode([0; 32])),
-                "ignored",
-                &public_key,
-                &nonce,
-            ),
+            forged.verify_from(&expected, &nonce),
             Err(CarrierError::Identity(_))
         ));
-        let foreign = ack(sign_ack(
-            &other,
-            &identity,
-            &public_key,
-            &nonce,
-            12,
-            CAP_RELIABLE_TOPOLOGY_STREAM,
-        ));
-        assert!(matches!(
-            verify_ack_with_rate(&foreign, "ignored", &public_key, &nonce),
-            Err(CarrierError::Identity(_))
-        ));
+        // The acknowledgement is bound to the Hello nonce it answers.
+        assert!(ack.verify_from(&expected, &[9; 32]).is_err());
 
-        let verifying = key.verifying_key();
-        assert!(
-            verify_signed_receive_id_with_rate(
-                &verifying,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                Some(750),
-                &sign_hello_with_rate(
-                    &key,
-                    &identity,
-                    &public_key,
-                    &nonce,
-                    12,
-                    CAP_RELIABLE_TOPOLOGY_STREAM,
-                    Some(750),
-                ),
-            )
-            .is_ok()
-        );
         // A signature that omits the negotiated repair rate must not verify.
-        assert!(
-            verify_signed_receive_id_with_rate(
-                &verifying,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                Some(750),
-                &sign_hello(
-                    &key,
-                    &identity,
-                    &public_key,
-                    &nonce,
-                    12,
-                    CAP_RELIABLE_TOPOLOGY_STREAM
-                ),
-            )
-            .is_err()
-        );
-        assert!(
-            verify_signed_receive_id_with_rate(
-                &verifying,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                None,
-                "not base64!!",
-            )
-            .is_err()
-        );
-        assert!(
-            verify_signed_receive_id_with_rate(
-                &verifying,
-                &identity,
-                &public_key,
-                &nonce,
-                12,
-                CAP_RELIABLE_TOPOLOGY_STREAM,
-                None,
-                &STANDARD_NO_PAD.encode([0; 32]),
-            )
-            .is_err()
-        );
+        let mut extended = ack;
+        extended.repair_rate = Some(750);
+        assert!(extended.verify(&nonce).is_err());
+        let rated = HandshakeFrame::sign(&key, &nonce, 12, CAP_RELIABLE_TOPOLOGY_STREAM, Some(750));
+        assert!(rated.verify(&nonce).is_ok());
     }
 
     #[test]

@@ -11,8 +11,8 @@ use crate::{
     task::DaemonSupervisor,
     topology::Topology,
 };
-use crate::{circuit::CircuitId, crypto, identity::encode_public};
-use ed25519_dalek::SigningKey;
+use crate::{circuit::CircuitId, crypto};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use ipnet::IpNet;
 use std::sync::{
     Arc,
@@ -69,7 +69,7 @@ pub use relay::relay_once_with_feedback;
 #[cfg(test)]
 mod rfc8_tests {
     use super::*;
-    use crate::test_support::node;
+    use crate::test_support::{node, verifying_key};
 
     #[tokio::test]
     async fn withdrawing_active_snapshot_wakes_worker_and_prevents_stale_route_use() {
@@ -225,15 +225,20 @@ mod rfc8_tests {
             .register(
                 7,
                 circuit_id,
-                "destination-key".into(),
-                vec!["destination-key".into()],
+                verifying_key("destination-key"),
+                vec![verifying_key("destination-key")],
                 None,
                 crate::link::LinkToken::default(),
             )
             .await;
         assert!(
             opens
-                .resolve(7, circuit_id, "destination-key", OpenResult::Acknowledged,)
+                .resolve(
+                    7,
+                    circuit_id,
+                    &verifying_key("destination-key"),
+                    OpenResult::Acknowledged,
+                )
                 .await
         );
         assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
@@ -339,7 +344,7 @@ mod rfc8_tests {
             .register(
                 31,
                 attempt.circuit_id,
-                "destination-key".into(),
+                verifying_key("destination-key"),
                 vec![],
                 None,
                 crate::link::LinkToken::default(),
@@ -350,7 +355,7 @@ mod rfc8_tests {
                 .resolve(
                     31,
                     attempt.circuit_id,
-                    "destination-key",
+                    &verifying_key("destination-key"),
                     OpenResult::Acknowledged,
                 )
                 .await
@@ -709,15 +714,20 @@ mod rfc8_tests {
             .register(
                 41,
                 circuit_id,
-                "expected".into(),
-                vec!["reject".into()],
+                verifying_key("expected"),
+                vec![verifying_key("reject")],
                 None,
                 crate::link::LinkToken::default(),
             )
             .await;
         assert!(
             !opens
-                .resolve(41, circuit_id, "wrong", OpenResult::Acknowledged,)
+                .resolve(
+                    41,
+                    circuit_id,
+                    &verifying_key("wrong"),
+                    OpenResult::Acknowledged,
+                )
                 .await
         );
         assert!(
@@ -725,7 +735,7 @@ mod rfc8_tests {
                 .resolve(
                     41,
                     circuit_id,
-                    "wrong",
+                    &verifying_key("wrong"),
                     OpenResult::Rejected {
                         retryable: false,
                         reason: "wrong signer".into(),
@@ -738,7 +748,7 @@ mod rfc8_tests {
                 .resolve(
                     41,
                     circuit_id,
-                    "reject",
+                    &verifying_key("reject"),
                     OpenResult::Rejected {
                         retryable: true,
                         reason: "temporary".into(),
@@ -2159,7 +2169,6 @@ async fn receive_secure_link<F: FakeIpMode>(
                 continue;
             }
         };
-        let source_id = encode_public(&source);
         let fake_forward =
             direction == crypto::DataDirection::Forward && fake_destination.is_some();
         if fake_destination.is_some()
@@ -2218,7 +2227,7 @@ async fn receive_secure_link<F: FakeIpMode>(
         }
         if !context
             .authorizations
-            .permits(link.instance(), circuit_id, &source_id)
+            .permits(link.instance(), circuit_id, &source)
             .await
         {
             context.metrics.reject("egress:unopened_circuit");
@@ -3460,7 +3469,7 @@ mod tests {
             .register(
                 7,
                 stale_id,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 None,
                 crate::link::LinkToken::default(),
@@ -3471,7 +3480,7 @@ mod tests {
             .register(
                 7,
                 current_id,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 None,
                 crate::link::LinkToken::default(),
@@ -3479,12 +3488,22 @@ mod tests {
             .await;
         assert!(
             !opens
-                .resolve(7, stale_id, "exit-key", OpenResult::Acknowledged)
+                .resolve(
+                    7,
+                    stale_id,
+                    &verifying_key("exit-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert!(
             opens
-                .resolve(7, current_id, "exit-key", OpenResult::Acknowledged)
+                .resolve(
+                    7,
+                    current_id,
+                    &verifying_key("exit-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert_eq!(current.await.unwrap(), OpenResult::Acknowledged);
@@ -3500,7 +3519,7 @@ mod tests {
             .register(
                 17,
                 circuit_id,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 None,
                 link_token.clone(),
@@ -3511,7 +3530,12 @@ mod tests {
         assert!(waiter.await.is_err());
         assert!(
             !opens
-                .resolve(17, circuit_id, "exit-key", OpenResult::Acknowledged)
+                .resolve(
+                    17,
+                    circuit_id,
+                    &verifying_key("exit-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert!(!opens.is_authorized(17, circuit_id).await);
@@ -3523,7 +3547,7 @@ mod tests {
             .register(
                 18,
                 circuit_id,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 None,
                 replacement_token,
@@ -3531,7 +3555,12 @@ mod tests {
             .await;
         assert!(
             opens
-                .resolve(18, circuit_id, "exit-key", OpenResult::Acknowledged)
+                .resolve(
+                    18,
+                    circuit_id,
+                    &verifying_key("exit-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert_eq!(replacement.await.unwrap(), OpenResult::Acknowledged);
@@ -3546,7 +3575,7 @@ mod tests {
             .register(
                 7,
                 circuit_id,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 Some(2),
                 crate::link::LinkToken::default(),
@@ -3558,7 +3587,7 @@ mod tests {
                 .resolve(
                     7,
                     circuit_id,
-                    "exit-key",
+                    &verifying_key("exit-key"),
                     OpenResult::RenewAcknowledged { counter: 1 },
                 )
                 .await
@@ -3568,7 +3597,7 @@ mod tests {
                 .resolve(
                     7,
                     circuit_id,
-                    "exit-key",
+                    &verifying_key("exit-key"),
                     OpenResult::RenewAcknowledged { counter: 2 },
                 )
                 .await
@@ -3588,8 +3617,8 @@ mod tests {
             .register(
                 7,
                 first_id,
-                "exit-key".into(),
-                vec!["relay-key".into()],
+                verifying_key("exit-key"),
+                vec![verifying_key("relay-key")],
                 None,
                 crate::link::LinkToken::default(),
             )
@@ -3598,7 +3627,7 @@ mod tests {
             .register(
                 7,
                 second_id,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 None,
                 crate::link::LinkToken::default(),
@@ -3609,7 +3638,7 @@ mod tests {
                 .resolve(
                     7,
                     first_id,
-                    "relay-key",
+                    &verifying_key("relay-key"),
                     OpenResult::Rejected {
                         retryable: true,
                         reason: "next hop unavailable".into(),
@@ -3626,7 +3655,12 @@ mod tests {
         );
         assert!(
             opens
-                .resolve(7, second_id, "exit-key", OpenResult::Acknowledged)
+                .resolve(
+                    7,
+                    second_id,
+                    &verifying_key("exit-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert_eq!(second.await.unwrap(), OpenResult::Acknowledged);
@@ -3677,7 +3711,7 @@ mod tests {
             .register(
                 7,
                 circuit_id,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 None,
                 crate::link::LinkToken::default(),
@@ -3685,7 +3719,12 @@ mod tests {
             .await;
         assert!(
             opens
-                .resolve(7, circuit_id, "exit-key", OpenResult::Acknowledged)
+                .resolve(
+                    7,
+                    circuit_id,
+                    &verifying_key("exit-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
@@ -4101,7 +4140,7 @@ mod tests {
         let waiter = guard_wins
             .register_for_attempt(
                 &attempt,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 crate::link::LinkToken::default(),
             )
@@ -4111,7 +4150,7 @@ mod tests {
                 .resolve(
                     70,
                     CircuitId([74; 16]),
-                    "exit-key",
+                    &verifying_key("exit-key"),
                     OpenResult::Acknowledged
                 )
                 .await
@@ -4152,7 +4191,7 @@ mod tests {
         let waiter = attempt_wins
             .register_for_attempt(
                 &attempt,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 crate::link::LinkToken::default(),
             )
@@ -4162,7 +4201,7 @@ mod tests {
                 .resolve(
                     70,
                     CircuitId([75; 16]),
-                    "exit-key",
+                    &verifying_key("exit-key"),
                     OpenResult::Acknowledged
                 )
                 .await
@@ -4250,7 +4289,7 @@ mod tests {
         let waiter = replacement
             .register_for_attempt(
                 &attempt,
-                "exit-key".into(),
+                verifying_key("exit-key"),
                 Vec::new(),
                 crate::link::LinkToken::default(),
             )
@@ -4260,7 +4299,7 @@ mod tests {
                 .resolve(
                     70,
                     CircuitId([79; 16]),
-                    "exit-key",
+                    &verifying_key("exit-key"),
                     OpenResult::Acknowledged
                 )
                 .await
@@ -5069,7 +5108,7 @@ mod path_mtu_tests {
             .install(
                 server_link.instance(),
                 circuit_id,
-                identity::encode_public(&source_key.verifying_key()),
+                source_key.verifying_key(),
             )
             .await
             .unwrap();
@@ -5104,7 +5143,7 @@ mod path_mtu_tests {
             .register(
                 server_link.instance(),
                 circuit_id,
-                "peer".into(),
+                verifying_key("peer"),
                 Vec::new(),
                 None,
                 server_link.lifecycle_token(),
@@ -5115,7 +5154,7 @@ mod path_mtu_tests {
                 .resolve(
                     server_link.instance(),
                     circuit_id,
-                    "peer",
+                    &verifying_key("peer"),
                     super::OpenResult::Acknowledged,
                 )
                 .await

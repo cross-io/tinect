@@ -70,8 +70,8 @@ pub fn should_report_circuit_broken_feedback(
 }
 struct OpenWaiter {
     attempt_id: Option<u64>,
-    expected_public_key: String,
-    allowed_reject_public_keys: Vec<String>,
+    expected_public_key: VerifyingKey,
+    allowed_reject_public_keys: Vec<VerifyingKey>,
     expected_renewal_counter: Option<u64>,
     link_token: crate::link::LinkToken,
     sender: oneshot::Sender<OpenResult>,
@@ -267,8 +267,8 @@ impl CircuitOpenManager {
     async fn register_inner(
         &self,
         key: (u64, CircuitId),
-        expected_public_key: String,
-        allowed_reject_public_keys: Vec<String>,
+        expected_public_key: VerifyingKey,
+        allowed_reject_public_keys: Vec<VerifyingKey>,
         expected_renewal_counter: Option<u64>,
         link_token: crate::link::LinkToken,
         attempt_id: Option<u64>,
@@ -294,8 +294,8 @@ impl CircuitOpenManager {
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
-        expected_public_key: String,
-        allowed_reject_public_keys: Vec<String>,
+        expected_public_key: VerifyingKey,
+        allowed_reject_public_keys: Vec<VerifyingKey>,
         expected_renewal_counter: Option<u64>,
         link_token: crate::link::LinkToken,
     ) -> oneshot::Receiver<OpenResult> {
@@ -312,8 +312,8 @@ impl CircuitOpenManager {
     pub async fn register_for_attempt(
         &self,
         attempt: &OpenAttempt,
-        expected_public_key: String,
-        allowed_reject_public_keys: Vec<String>,
+        expected_public_key: VerifyingKey,
+        allowed_reject_public_keys: Vec<VerifyingKey>,
         link_token: crate::link::LinkToken,
     ) -> oneshot::Receiver<OpenResult> {
         self.register_inner(
@@ -330,7 +330,7 @@ impl CircuitOpenManager {
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
-        responder_public_key: &str,
+        responder_public_key: &VerifyingKey,
         result: OpenResult,
     ) -> bool {
         let key = (link_instance, circuit_id);
@@ -340,19 +340,18 @@ impl CircuitOpenManager {
                 OpenResult::Acknowledged => {
                     waiter.link_token.is_active()
                         && waiter.expected_renewal_counter.is_none()
-                        && waiter.expected_public_key == responder_public_key
+                        && waiter.expected_public_key == *responder_public_key
                 }
                 OpenResult::RenewAcknowledged { counter } => {
                     waiter.link_token.is_active()
                         && waiter.expected_renewal_counter == Some(*counter)
-                        && waiter.expected_public_key == responder_public_key
+                        && waiter.expected_public_key == *responder_public_key
                 }
                 OpenResult::Rejected { .. } => {
                     waiter.link_token.is_active()
                         && waiter
                             .allowed_reject_public_keys
-                            .iter()
-                            .any(|key| key == responder_public_key)
+                            .contains(responder_public_key)
                 }
             });
             let waiter = permitted.then(|| waiters.remove(&key)).flatten();
@@ -1401,7 +1400,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::node;
+    use crate::test_support::{node, verifying_key};
 
     #[tokio::test]
     async fn acknowledged_open_is_not_delivered_before_authorization_is_published() {
@@ -1412,7 +1411,7 @@ mod tests {
             .register(
                 17,
                 circuit_id,
-                "peer-key".into(),
+                verifying_key("peer-key"),
                 Vec::new(),
                 None,
                 link_token,
@@ -1423,7 +1422,12 @@ mod tests {
         let opens_for_resolve = opens.clone();
         let resolve = tokio::spawn(async move {
             opens_for_resolve
-                .resolve(17, circuit_id, "peer-key", OpenResult::Acknowledged)
+                .resolve(
+                    17,
+                    circuit_id,
+                    &verifying_key("peer-key"),
+                    OpenResult::Acknowledged,
+                )
                 .await
         });
 
@@ -1449,7 +1453,7 @@ mod tests {
             .register(
                 18,
                 circuit_id,
-                "peer-key".into(),
+                verifying_key("peer-key"),
                 Vec::new(),
                 None,
                 link_token.clone(),
@@ -1460,7 +1464,12 @@ mod tests {
         let opens_for_resolve = opens.clone();
         let resolve = tokio::spawn(async move {
             opens_for_resolve
-                .resolve(18, circuit_id, "peer-key", OpenResult::Acknowledged)
+                .resolve(
+                    18,
+                    circuit_id,
+                    &verifying_key("peer-key"),
+                    OpenResult::Acknowledged,
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_millis(100), async {
@@ -1500,14 +1509,19 @@ mod tests {
         let receiver = opens
             .register_for_attempt(
                 &attempt,
-                "peer-key".into(),
+                verifying_key("peer-key"),
                 Vec::new(),
                 crate::link::LinkToken::default(),
             )
             .await;
         assert!(
             opens
-                .resolve(19, circuit_id, "peer-key", OpenResult::Acknowledged)
+                .resolve(
+                    19,
+                    circuit_id,
+                    &verifying_key("peer-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert!(opens.is_authorized(19, circuit_id).await);
@@ -1537,7 +1551,7 @@ mod tests {
         let receiver = opens
             .register_for_attempt(
                 &attempt,
-                "peer-key".into(),
+                verifying_key("peer-key"),
                 Vec::new(),
                 crate::link::LinkToken::default(),
             )
@@ -1546,7 +1560,12 @@ mod tests {
         opens.cancel_attempt(&attempt).await;
         assert!(
             !opens
-                .resolve(20, circuit_id, "peer-key", OpenResult::Acknowledged)
+                .resolve(
+                    20,
+                    circuit_id,
+                    &verifying_key("peer-key"),
+                    OpenResult::Acknowledged
+                )
                 .await
         );
         assert!(receiver.await.is_err());

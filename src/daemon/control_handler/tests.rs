@@ -1,6 +1,6 @@
 use super::*;
 use crate::daemon::circuit_reconciler::open_configured_circuit;
-use crate::identity::NodeId;
+use crate::identity::{self, NodeId};
 use crate::link::LinkError;
 use crate::test_support::{LinkPair, LinkPairSpec, TestLink, link_pair};
 use crate::topology::LinkStateAdvertisement;
@@ -187,9 +187,10 @@ impl LiveControlHarness {
     }
 }
 
-fn corrupt_signature(signature: &mut String) {
-    let replacement = if signature.starts_with('A') { "B" } else { "A" };
-    signature.replace_range(..1, replacement);
+fn corrupt_signature(signature: &mut ed25519_dalek::Signature) {
+    let mut bytes = signature.to_bytes();
+    bytes[0] ^= 1;
+    *signature = ed25519_dalek::Signature::from_bytes(&bytes);
 }
 
 /// A control-plane test Link whose `send_control` outcomes are scripted.
@@ -386,8 +387,7 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
             circuit_id: sent_id,
             retryable,
             reason_code,
-            public_key,
-            signature,
+            signed_by,
         },
     ] = messages.as_slice()
     else {
@@ -396,8 +396,8 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
     assert_eq!(*sent_id, circuit_id);
     assert!(*retryable);
     assert_eq!(*reason_code, OPEN_REJECT_REASON_MISSING_NEXT_HOP);
-    assert!(!public_key.is_empty());
-    assert!(!signature.is_empty());
+    assert_eq!(signed_by.public_key, identity.verifying_key());
+    assert!(messages[0].verify());
 
     let failed = control_test_link([Err(LinkError::EndpointClosed)]);
     send_open_reject(
@@ -778,33 +778,33 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     // messages through the live handler so a forged control frame is
     // ignored without mutating the circuit state or closing the Link.
     let mut invalid_ack = ControlMessage::open_ack(&client_key, invalid_id);
-    if let ControlMessage::OpenAck { signature, .. } = &mut invalid_ack {
-        corrupt_signature(signature);
+    if let ControlMessage::OpenAck { signed_by, .. } = &mut invalid_ack {
+        corrupt_signature(&mut signed_by.signature);
     }
     client_link.send_control(&invalid_ack).await.unwrap();
 
     let mut invalid_reject =
         ControlMessage::open_reject(&client_key, invalid_id, false, OPEN_REJECT_REASON_GENERIC);
-    if let ControlMessage::OpenReject { signature, .. } = &mut invalid_reject {
-        corrupt_signature(signature);
+    if let ControlMessage::OpenReject { signed_by, .. } = &mut invalid_reject {
+        corrupt_signature(&mut signed_by.signature);
     }
     client_link.send_control(&invalid_reject).await.unwrap();
 
     let mut invalid_close = ControlMessage::circuit_close(&client_key, invalid_id, 1, 1);
-    if let ControlMessage::CircuitClose { signature, .. } = &mut invalid_close {
-        corrupt_signature(signature);
+    if let ControlMessage::CircuitClose { signed_by, .. } = &mut invalid_close {
+        corrupt_signature(&mut signed_by.signature);
     }
     client_link.send_control(&invalid_close).await.unwrap();
 
     let mut invalid_renew = ControlMessage::circuit_renew(&client_key, invalid_id, 1);
-    if let ControlMessage::CircuitRenew { signature, .. } = &mut invalid_renew {
-        corrupt_signature(signature);
+    if let ControlMessage::CircuitRenew { signed_by, .. } = &mut invalid_renew {
+        corrupt_signature(&mut signed_by.signature);
     }
     client_link.send_control(&invalid_renew).await.unwrap();
 
     let mut invalid_broken = ControlMessage::circuit_broken(&client_key, invalid_id, 1);
-    if let ControlMessage::CircuitBroken { signature, .. } = &mut invalid_broken {
-        corrupt_signature(signature);
+    if let ControlMessage::CircuitBroken { signed_by, .. } = &mut invalid_broken {
+        corrupt_signature(&mut signed_by.signature);
     }
     client_link.send_control(&invalid_broken).await.unwrap();
 
@@ -850,7 +850,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
 
-    let client_public = identity::encode_public(&harness.client_key.verifying_key());
+    let client_public = harness.client_key.verifying_key();
     let circuit_id = crate::circuit::CircuitId([41; 16]);
 
     let ack_waiter = harness
@@ -860,8 +860,8 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         .register(
             harness.server_link.instance(),
             circuit_id,
-            client_public.clone(),
-            vec![client_public.clone()],
+            client_public,
+            vec![client_public],
             None,
             harness.server_link.lifecycle_token(),
         )
@@ -900,8 +900,8 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         .register(
             harness.server_link.instance(),
             rejected_id,
-            client_public.clone(),
-            vec![client_public.clone()],
+            client_public,
+            vec![client_public],
             None,
             harness.server_link.lifecycle_token(),
         )
@@ -946,7 +946,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             harness.server_link.instance(),
             renewal_id,
             client_public,
-            vec![identity::encode_public(&harness.client_key.verifying_key())],
+            vec![harness.client_key.verifying_key()],
             Some(9),
             harness.server_link.lifecycle_token(),
         )
@@ -1499,8 +1499,8 @@ async fn control_handler_ignores_invalid_renew_acknowledgements() {
     harness.acknowledge_initial_snapshot().await;
     let circuit_id = crate::circuit::CircuitId([151; 16]);
     let mut invalid = ControlMessage::circuit_renew_ack(&harness.client_key, circuit_id, 1);
-    if let ControlMessage::CircuitRenewAck { signature, .. } = &mut invalid {
-        corrupt_signature(signature);
+    if let ControlMessage::CircuitRenewAck { signed_by, .. } = &mut invalid {
+        corrupt_signature(&mut signed_by.signature);
     }
     harness.client_link.send_control(&invalid).await.unwrap();
     // A valid acknowledgement for an unknown circuit is also ignored.
@@ -1695,8 +1695,8 @@ async fn control_handler_ignores_forged_signed_messages() {
     harness.acknowledge_initial_snapshot().await;
     let circuit_id = crate::circuit::CircuitId([161; 16]);
     let mut forged_ack = ControlMessage::open_ack(&harness.client_key, circuit_id);
-    if let ControlMessage::OpenAck { signature, .. } = &mut forged_ack {
-        corrupt_signature(signature);
+    if let ControlMessage::OpenAck { signed_by, .. } = &mut forged_ack {
+        corrupt_signature(&mut signed_by.signature);
     }
     harness.client_link.send_control(&forged_ack).await.unwrap();
     let mut forged_reject = ControlMessage::open_reject(
@@ -1705,8 +1705,8 @@ async fn control_handler_ignores_forged_signed_messages() {
         false,
         OPEN_REJECT_REASON_GENERIC,
     );
-    if let ControlMessage::OpenReject { signature, .. } = &mut forged_reject {
-        corrupt_signature(signature);
+    if let ControlMessage::OpenReject { signed_by, .. } = &mut forged_reject {
+        corrupt_signature(&mut signed_by.signature);
     }
     harness
         .client_link
@@ -1714,8 +1714,8 @@ async fn control_handler_ignores_forged_signed_messages() {
         .await
         .unwrap();
     let mut forged_close = ControlMessage::circuit_close(&harness.client_key, circuit_id, 1, 1);
-    if let ControlMessage::CircuitClose { signature, .. } = &mut forged_close {
-        corrupt_signature(signature);
+    if let ControlMessage::CircuitClose { signed_by, .. } = &mut forged_close {
+        corrupt_signature(&mut signed_by.signature);
     }
     harness
         .client_link
@@ -1723,8 +1723,8 @@ async fn control_handler_ignores_forged_signed_messages() {
         .await
         .unwrap();
     let mut forged_renew = ControlMessage::circuit_renew(&harness.client_key, circuit_id, 1);
-    if let ControlMessage::CircuitRenew { signature, .. } = &mut forged_renew {
-        corrupt_signature(signature);
+    if let ControlMessage::CircuitRenew { signed_by, .. } = &mut forged_renew {
+        corrupt_signature(&mut signed_by.signature);
     }
     harness
         .client_link
@@ -1732,8 +1732,8 @@ async fn control_handler_ignores_forged_signed_messages() {
         .await
         .unwrap();
     let mut forged_broken = ControlMessage::circuit_broken(&harness.client_key, circuit_id, 1);
-    if let ControlMessage::CircuitBroken { signature, .. } = &mut forged_broken {
-        corrupt_signature(signature);
+    if let ControlMessage::CircuitBroken { signed_by, .. } = &mut forged_broken {
+        corrupt_signature(&mut signed_by.signature);
     }
     harness
         .client_link
@@ -3793,8 +3793,8 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
         false,
         OPEN_REJECT_REASON_GENERIC,
     );
-    if let ControlMessage::OpenReject { signature, .. } = &mut forged {
-        corrupt_signature(signature);
+    if let ControlMessage::OpenReject { signed_by, .. } = &mut forged {
+        corrupt_signature(&mut signed_by.signature);
     }
     harness.downstream_link.send_control(&forged).await.unwrap();
 
@@ -4543,7 +4543,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         .unwrap();
 
     let mut invalid = request;
-    invalid.signature = format!("A{}", &invalid.signature[1..]);
+    corrupt_signature(&mut invalid.signature);
     client_link
         .send_control(&ControlMessage::Open(invalid))
         .await

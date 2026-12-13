@@ -18,9 +18,9 @@ use crate::link::LinkHandle;
 use crate::{
     carrier,
     circuit::Router,
-    control::ControlMessage,
+    control::{ControlMessage, SignedBy},
     daemon::runtime::{LinkRegistry, Runtime},
-    dataplane, identity,
+    dataplane,
     task::DaemonSupervisor,
 };
 use std::{
@@ -385,27 +385,8 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             .await;
                             continue;
                         }
-                        let (chunk_bytes, chunk_neighbors) = match topology_sync_chunk_bytes(
-                            &advertisements,
-                        ) {
-                            Ok(accounting) => accounting,
-                            Err(error) => {
-                                tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "topology snapshot accounting failed");
-                                invalidate_topology_receive(
-                                    &mut topology_sync,
-                                    &mut snapshots,
-                                    &mut superseded_snapshots,
-                                    Some(sync_id),
-                                );
-                                request_topology_snapshot_recovery(
-                                    link.as_ref(),
-                                    &mut last_snapshot_request,
-                                    4,
-                                )
-                                .await;
-                                continue;
-                            }
-                        };
+                        let (chunk_bytes, chunk_neighbors) =
+                            topology_sync_chunk_bytes(&advertisements);
                         // `retain_current_snapshot_assembly` above keeps at
                         // most the current transfer, so this snapshot is the
                         // single in-flight RX assembly by construction.
@@ -754,13 +735,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             }
                         }
                         Ok(None) => {
-                            let source = match identity::decode_public(&request.public_key) {
-                                Ok(source) => source,
-                                Err(error) => {
-                                    tracing::warn!(%error, "OPEN source key rejected");
-                                    continue;
-                                }
-                            };
+                            let source = request.public_key;
                             match crate::crypto::open_key(
                                 identity.as_ref(),
                                 &source,
@@ -822,7 +797,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                 }
                 ref message @ ControlMessage::OpenAck {
                     circuit_id,
-                    ref public_key,
+                    signed_by: SignedBy { public_key, .. },
                     ..
                 } => {
                     if let Some(previous) = router.reverse_relay(link.instance(), circuit_id).await
@@ -848,14 +823,14 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             )
                             .await;
                         }
-                    } else if !message.verify_result() {
+                    } else if !message.verify() {
                         tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, "discarded invalid circuit OPEN acknowledgement signature");
                     } else if !control_plane
                         .opens
                         .resolve(
                             link.instance(),
                             circuit_id,
-                            public_key,
+                            &public_key,
                             dataplane::OpenResult::Acknowledged,
                         )
                         .await
@@ -867,15 +842,15 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     circuit_id,
                     retryable,
                     reason_code,
-                    ref public_key,
+                    signed_by: SignedBy { public_key, .. },
                     ..
                 } => {
-                    if !message.verify_result() {
+                    if !message.verify() {
                         tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, "discarded invalid circuit OPEN rejection signature");
                         continue;
                     }
                     match router
-                        .abort_relay_reject(link.instance(), circuit_id, public_key)
+                        .abort_relay_reject(link.instance(), circuit_id, &public_key)
                         .await
                     {
                         Ok(Some(rejected)) => {
@@ -906,7 +881,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                 .resolve(
                                     link.instance(),
                                     circuit_id,
-                                    public_key,
+                                    &public_key,
                                     dataplane::OpenResult::Rejected {
                                         retryable,
                                         reason: format!("code:{reason_code}"),
@@ -925,15 +900,15 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                 ref message @ ControlMessage::CircuitClose {
                     circuit_id,
                     counter,
-                    ref public_key,
+                    signed_by: SignedBy { public_key, .. },
                     ..
                 } => {
-                    if !message.verify_close() {
+                    if !message.verify() {
                         tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, "discarded invalid circuit CLOSE signature");
                         continue;
                     }
                     if let Some(closed) = router
-                        .close_binding(link.instance(), circuit_id, public_key, counter)
+                        .close_binding(link.instance(), circuit_id, &public_key, counter)
                         .await
                     {
                         control_plane
@@ -958,19 +933,14 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                 ref message @ ControlMessage::CircuitRenew {
                     circuit_id,
                     counter,
-                    ref public_key,
+                    signed_by: SignedBy { public_key, .. },
                     ..
                 } => {
-                    if !message.verify_renew() {
+                    if !message.verify() {
                         tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, "discarded invalid circuit RENEW signature");
                         continue;
                     }
-                    match router.renew_binding(
-                        link.instance(),
-                        circuit_id,
-                        public_key,
-                        counter,
-                    ) {
+                    match router.renew_binding(link.instance(), circuit_id, &public_key, counter) {
                         Ok(Some(next)) => {
                             if let Err(error) =
                                 send_control_with_admission_retry(next.as_ref(), message).await
@@ -1037,14 +1007,14 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                 ref message @ ControlMessage::CircuitRenewAck {
                     circuit_id,
                     counter,
-                    ref public_key,
+                    signed_by: SignedBy { public_key, .. },
                     ..
                 } => {
                     // Verify before relaying: otherwise a malicious
                     // downstream can burn upstream bandwidth/processing with
                     // forged acks and probe relay topology.
                     //
-                    // Residual: `verify_renew` proves self-signature only.
+                    // Residual: `verify` proves self-signature only.
                     // `reverse_relay` already constrains relay to acks
                     // arriving on the circuit's actual downstream link, and
                     // the source's `resolve` rejects wrong-key/counter acks,
@@ -1053,7 +1023,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     // and CLOSE, which share this property. Checking the ack
                     // against the exit identity would need a path-to-key
                     // lookup the circuit layer does not have.
-                    if !message.verify_renew() {
+                    if !message.verify() {
                         tracing::debug!(peer_name = %link.peer, circuit_id = ?circuit_id, "discarded invalid circuit RENEW acknowledgement before relay");
                         continue;
                     }
@@ -1079,7 +1049,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                         .resolve(
                             link.instance(),
                             circuit_id,
-                            public_key,
+                            &public_key,
                             dataplane::OpenResult::RenewAcknowledged { counter },
                         )
                         .await
@@ -1090,13 +1060,11 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                 ref message @ ControlMessage::CircuitBroken {
                     circuit_id,
                     reason_code,
-                    ref public_key,
+                    signed_by: SignedBy { public_key, .. },
                     ..
                 } => {
-                    let signer_is_first_hop = identity::decode_public(public_key)
-                        .ok()
-                        .is_some_and(|key| key == link.peer_key);
-                    if !message.verify_broken() || !signer_is_first_hop {
+                    let signer_is_first_hop = public_key == link.peer_key;
+                    if !message.verify() || !signer_is_first_hop {
                         tracing::debug!(peer_name = %link.peer, ?circuit_id, "ignored invalid circuit-broken notification");
                     } else if !matches!(
                         reason_code,

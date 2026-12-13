@@ -495,7 +495,7 @@ async fn renewal_rejects_missing_active_state_peer_and_link() {
 async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     let source_key = identity::generate();
     let destination_key = identity::generate();
-    let destination_public = identity::encode_public(&destination_key.verifying_key());
+    let destination_public = destination_key.verifying_key();
     let (server_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
         crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
@@ -506,12 +506,12 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     )
     .unwrap();
     let server_address = server_endpoint.local_addr().unwrap();
-    let client_public = identity::encode_public(&source_key.verifying_key());
+    let client_public = source_key.verifying_key();
     let accept_peers = std::collections::BTreeMap::from([(
         "source".to_owned(),
         crate::config::Peer {
             accept_connections: Some(true),
-            ..crate::test_support::peer(client_public)
+            ..crate::test_support::peer(identity::encode_public(&client_public))
         },
     )]);
     let accept_key = destination_key.clone();
@@ -544,7 +544,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
             server_address,
             crate::config::CarrierProtocol::QuicFull,
             "destination",
-            &destination_public,
+            &identity::encode_public(&destination_public),
             "source",
             &source_key,
             &crate::config::LinkHealthConfig::default(),
@@ -568,7 +568,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
-            ..crate::test_support::peer(destination_public.clone())
+            ..crate::test_support::peer(identity::encode_public(&destination_public))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -612,7 +612,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     });
     let resolve_link = source_link.clone();
     let resolve_opens = runtime.circuits.opens.clone();
-    let resolve_public = destination_public.clone();
+    let resolve_public = destination_public;
     let source_responder = tokio::spawn(async move {
         let message = resolve_link.recv_control().await.unwrap();
         let ControlMessage::CircuitRenewAck {
@@ -664,7 +664,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
 async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_state() {
     let source_key = identity::generate();
     let destination_key = identity::generate();
-    let destination_public = identity::encode_public(&destination_key.verifying_key());
+    let destination_public = destination_key.verifying_key();
     let (server_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
         crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
@@ -712,7 +712,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
             server_address,
             crate::config::CarrierProtocol::QuicFull,
             "destination",
-            &destination_public,
+            &identity::encode_public(&destination_public),
             "source",
             &source_key,
             &crate::config::LinkHealthConfig::default(),
@@ -740,7 +740,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
-            ..crate::test_support::peer(destination_public.clone())
+            ..crate::test_support::peer(identity::encode_public(&destination_public))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -750,7 +750,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
         .insert("destination".into(), source_link.clone());
     let resolve_link = source_link.clone();
     let resolve_opens = runtime.circuits.opens.clone();
-    let resolve_public = destination_public.clone();
+    let resolve_public = destination_public;
     let source_responder = tokio::spawn(async move {
         let message = resolve_link.recv_control().await.unwrap();
         let ControlMessage::OpenAck { circuit_id, .. } = message else {
@@ -830,16 +830,15 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
         .await;
     let reject_source_link = source_link.clone();
     let reject_opens = runtime.circuits.opens.clone();
-    let reject_public = destination_public.clone();
+    let reject_public = destination_public;
     let reject_source_responder = tokio::spawn(async move {
         let message = reject_source_link.recv_control().await.unwrap();
-        assert!(message.verify_result());
+        assert!(message.verify());
         let ControlMessage::OpenReject {
             circuit_id,
             retryable,
             reason_code,
-            public_key,
-            ..
+            signed_by,
         } = &message
         else {
             panic!("expected OpenReject");
@@ -857,7 +856,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
                 )
                 .await
         );
-        assert_eq!(public_key, &reject_public);
+        assert_eq!(signed_by.public_key, reject_public);
     });
     let reject_destination_link = destination_link.clone();
     let reject_key = destination_key.clone();
@@ -1380,7 +1379,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
     let resolver_link = pair.client_link.clone();
     let resolver_opens = opens.clone();
     let resolver_instance = pair.server_link.instance();
-    let resolver_public = config.peers["exit"].public_key.clone();
+    let resolver_public = identity::decode_public(&config.peers["exit"].public_key).unwrap();
     let responder = tokio::spawn(async move {
         let ControlMessage::CircuitRenew {
             circuit_id,
@@ -1424,7 +1423,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
     });
     let resolver_link = pair.client_link.clone();
     let resolver_opens = opens.clone();
-    let resolver_public = config.peers["exit"].public_key.clone();
+    let resolver_public = identity::decode_public(&config.peers["exit"].public_key).unwrap();
     let responder = tokio::spawn(async move {
         let ControlMessage::CircuitRenew {
             circuit_id,
@@ -1534,7 +1533,7 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
         &pair.client_key,
         Vec::new(),
     );
-    let client_public = identity::encode_public(&pair.client_key.verifying_key());
+    let client_public = pair.client_key.verifying_key();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
@@ -1948,7 +1947,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
     });
     let resolve_link = candidate_pair.server_link.clone();
     let resolve_opens = runtime.circuits.opens.clone();
-    let resolve_public = runtime.config.peers["exit"].public_key.clone();
+    let resolve_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let resolver = tokio::spawn(async move {
         let ControlMessage::OpenAck { circuit_id, .. } = resolve_link.recv_control().await.unwrap()
         else {
@@ -2239,7 +2238,7 @@ fn spawn_client_ack_driver(pair: &crate::test_support::LinkPair) -> tokio::task:
 fn spawn_server_resolve_driver(
     pair: &crate::test_support::LinkPair,
     opens: dataplane::CircuitOpenManager,
-    destination_public: String,
+    destination_public: ed25519_dalek::VerifyingKey,
 ) -> tokio::task::JoinHandle<()> {
     let server_link = pair.server_link.clone();
     let server_instance = pair.server_link.instance();
@@ -2369,7 +2368,7 @@ struct MigrationHarness {
     local_identity: NodeId,
     relay_identity: NodeId,
     exit_identity: NodeId,
-    exit_public: String,
+    exit_public: ed25519_dalek::VerifyingKey,
 }
 
 async fn migration_harness(
@@ -2403,7 +2402,7 @@ async fn migration_harness(
         .mark_topology_snapshot_acknowledged();
     let relay_identity = identity::NodeId::of(&candidate_pair.client_key.verifying_key());
     let exit_identity = config.peer_identity("exit").unwrap();
-    let exit_public = config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&config.peers["exit"].public_key).unwrap();
     let local_identity = config.local_identity().unwrap();
     let runtime = Runtime::new(config).unwrap();
     {
@@ -2614,7 +2613,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
     let resolver_link = pair.client_link.clone();
     let resolver_opens = opens.clone();
     let resolver_instance = pair.server_link.instance();
-    let resolver_public = config.peers["exit"].public_key.clone();
+    let resolver_public = identity::decode_public(&config.peers["exit"].public_key).unwrap();
     let responder = tokio::spawn(async move {
         // Six renewals: local admission backpressure twice, one success,
         // then three more rejections to exhaust the bounded retry budget.
@@ -2674,7 +2673,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    let exit_public = runtime.config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let server_instance = pair.server_link.instance();
     runtime
         .circuits
@@ -2696,7 +2695,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
     // credited to its replacement.
     let responder_link = pair.client_link.clone();
     let responder_opens = runtime.circuits.opens.clone();
-    let responder_public = exit_public.clone();
+    let responder_public = exit_public;
     let responder_path = active_path.clone();
     let responder = tokio::spawn(async move {
         let ControlMessage::CircuitRenew {
@@ -2740,7 +2739,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
     // acknowledged renewal still reports that nothing is active anymore.
     let responder_link = pair.client_link.clone();
     let responder_opens = runtime.circuits.opens.clone();
-    let responder_public = exit_public.clone();
+    let responder_public = exit_public;
     let responder = tokio::spawn(async move {
         let ControlMessage::CircuitRenew {
             circuit_id,
@@ -2798,7 +2797,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    let exit_public = runtime.config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let server_instance = pair.server_link.instance();
     runtime
         .circuits
@@ -2894,7 +2893,7 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    let exit_public = runtime.config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let opens = runtime.circuits.opens.clone();
     let client_driver = spawn_client_ack_driver(&pair);
     let server_driver = spawn_server_resolve_driver(&pair, opens.clone(), exit_public);
@@ -2959,7 +2958,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    let exit_public = runtime.config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let opens = runtime.circuits.opens.clone();
     let client_driver = spawn_client_ack_driver(&pair);
     // Bump the authorization generation before publishing the first ACK:
@@ -2968,7 +2967,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
     let stale_opens = opens.clone();
     let stale_server = pair.server_link.clone();
     let stale_instance = pair.server_link.instance();
-    let stale_public = exit_public.clone();
+    let stale_public = exit_public;
     let bumped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bumped_driver = bumped.clone();
     let server_driver = tokio::spawn(async move {
@@ -3049,7 +3048,7 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    let exit_public = runtime.config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let opens = runtime.circuits.opens.clone();
     // Hold a pending attempt so the worker cannot publish its own OPEN.
     let blocking = opens
@@ -3133,17 +3132,9 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
     let opens = harness.runtime.circuits.opens.clone();
     let drivers = (
         spawn_client_ack_driver(&harness.active_pair),
-        spawn_server_resolve_driver(
-            &harness.active_pair,
-            opens.clone(),
-            harness.exit_public.clone(),
-        ),
+        spawn_server_resolve_driver(&harness.active_pair, opens.clone(), harness.exit_public),
         spawn_client_ack_driver(&harness.candidate_pair),
-        spawn_server_resolve_driver(
-            &harness.candidate_pair,
-            opens.clone(),
-            harness.exit_public.clone(),
-        ),
+        spawn_server_resolve_driver(&harness.candidate_pair, opens.clone(), harness.exit_public),
     );
     let supervisor = DaemonSupervisor::default();
     let context = CircuitReconcileContext::new(
@@ -3334,11 +3325,7 @@ async fn migration_open_send_failure_marks_pending_and_retains_old_lease() {
     let opens = harness.runtime.circuits.opens.clone();
     let drivers = (
         spawn_client_ack_driver(&harness.active_pair),
-        spawn_server_resolve_driver(
-            &harness.active_pair,
-            opens.clone(),
-            harness.exit_public.clone(),
-        ),
+        spawn_server_resolve_driver(&harness.active_pair, opens.clone(), harness.exit_public),
     );
     // The relay Link is down: the migration OPEN fails to send and the
     // candidate is quarantined while the old lease keeps renewing.
@@ -3392,11 +3379,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
     let opens = harness.runtime.circuits.opens.clone();
     let drivers = (
         spawn_client_ack_driver(&harness.active_pair),
-        spawn_server_resolve_driver(
-            &harness.active_pair,
-            opens.clone(),
-            harness.exit_public.clone(),
-        ),
+        spawn_server_resolve_driver(&harness.active_pair, opens.clone(), harness.exit_public),
     );
     // The relay rejects every migration OPEN with a non-retryable error.
     let open_attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -3432,7 +3415,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
     let resolve_link = harness.candidate_pair.server_link.clone();
     let resolve_instance = harness.candidate_pair.server_link.instance();
     let resolve_opens = opens.clone();
-    let resolve_public = harness.exit_public.clone();
+    let resolve_public = harness.exit_public;
     let resolve_topology = harness.runtime.topology.clone();
     let relay_identity = harness.relay_identity;
     let relay_key = harness.candidate_pair.client_key.clone();
@@ -3548,7 +3531,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    let exit_public = runtime.config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let opens = runtime.circuits.opens.clone();
     let client_driver = spawn_client_ack_driver(&pair);
     let server_driver = spawn_server_resolve_driver(&pair, opens.clone(), exit_public);
@@ -3601,13 +3584,13 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
         .links
         .lock()
         .insert("client".into(), pair.server_link.clone());
-    let exit_public = runtime.config.peers["exit"].public_key.clone();
+    let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let replacement_path = vec![
         runtime.config.local_identity().unwrap(),
         runtime.config.peer_identity("exit").unwrap(),
     ];
     let opens = runtime.circuits.opens.clone();
-    let server_driver = spawn_server_resolve_driver(&pair, opens.clone(), exit_public.clone());
+    let server_driver = spawn_server_resolve_driver(&pair, opens.clone(), exit_public);
     // The first renewal finds its lease already replaced: reject it so the
     // worker retires the stale snapshot instead of charging the failure
     // against the replacement circuit.
@@ -3727,17 +3710,9 @@ async fn unbounded_readiness_stability_keeps_migration_pending() {
     let opens = harness.runtime.circuits.opens.clone();
     let drivers = (
         spawn_client_ack_driver(&harness.active_pair),
-        spawn_server_resolve_driver(
-            &harness.active_pair,
-            opens.clone(),
-            harness.exit_public.clone(),
-        ),
+        spawn_server_resolve_driver(&harness.active_pair, opens.clone(), harness.exit_public),
         spawn_client_ack_driver(&harness.candidate_pair),
-        spawn_server_resolve_driver(
-            &harness.candidate_pair,
-            opens.clone(),
-            harness.exit_public.clone(),
-        ),
+        spawn_server_resolve_driver(&harness.candidate_pair, opens.clone(), harness.exit_public),
     );
     let supervisor = DaemonSupervisor::default();
     let context = CircuitReconcileContext::new(

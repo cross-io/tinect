@@ -1,12 +1,12 @@
 //! Binary QUIC control-plane messages.
 use crate::{
     circuit::{CircuitId, OpenRequest},
-    identity::{decode_public, encode_public},
+    fec::FecReport,
+    identity,
     topology::LinkStateAdvertisement,
     wire::{self, Reader, Writer},
 };
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use ed25519_dalek::{Signer, Verifier};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 pub const MAX_TOPOLOGY_SYNC_CHUNK_LSAS: usize = 512;
 pub const CIRCUIT_UNKNOWN_SESSION_REASON: u16 = 2;
@@ -17,6 +17,73 @@ pub const CIRCUIT_BROKEN_REASON_LINK_CLOSED: u16 = 1;
 /// `CircuitBroken` reason sent when a relay cannot deliver a Renew/RenewAck
 /// to its next hop and aborts the binding.
 pub const CIRCUIT_BROKEN_REASON_RELAY_FAILURE: u16 = 7;
+
+/// The wire kind of every control message. Signed messages also bind their
+/// kind into the signature transcript, so it doubles as the signing domain.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+    Open = 16,
+    OpenAck = 17,
+    OpenReject = 18,
+    Ping = 19,
+    Pong = 20,
+    CircuitClose = 21,
+    CircuitRenew = 22,
+    CircuitRenewAck = 23,
+    CircuitBroken = 24,
+    TopologySync = 25,
+    TopologySyncAck = 26,
+    TopologySyncRequest = 27,
+    FecReport = 29,
+}
+
+impl TryFrom<u8> for ControlKind {
+    type Error = wire::Error;
+
+    fn try_from(kind: u8) -> Result<Self, wire::Error> {
+        const ALL: [ControlKind; 13] = [
+            ControlKind::Open,
+            ControlKind::OpenAck,
+            ControlKind::OpenReject,
+            ControlKind::Ping,
+            ControlKind::Pong,
+            ControlKind::CircuitClose,
+            ControlKind::CircuitRenew,
+            ControlKind::CircuitRenewAck,
+            ControlKind::CircuitBroken,
+            ControlKind::TopologySync,
+            ControlKind::TopologySyncAck,
+            ControlKind::TopologySyncRequest,
+            ControlKind::FecReport,
+        ];
+        ALL.into_iter()
+            .find(|known| *known as u8 == kind)
+            .ok_or(wire::Error::UnknownKind(kind))
+    }
+}
+
+/// The signer of a circuit-lifecycle message and its signature over the
+/// message transcript. On the wire it trails the signed fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignedBy {
+    pub public_key: VerifyingKey,
+    pub signature: Signature,
+}
+
+impl SignedBy {
+    fn write(&self, out: &mut Writer) {
+        out.raw(self.public_key.as_bytes());
+        out.raw(&self.signature.to_bytes());
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, wire::Error> {
+        Ok(Self {
+            public_key: identity::read_public_key(input)?,
+            signature: Signature::from_bytes(&input.raw()?),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ControlMessage {
@@ -38,46 +105,40 @@ pub enum ControlMessage {
     Open(OpenRequest),
     OpenAck {
         circuit_id: CircuitId,
-        public_key: String,
-        signature: String,
+        signed_by: SignedBy,
     },
     OpenReject {
         circuit_id: CircuitId,
         retryable: bool,
         reason_code: u16,
-        public_key: String,
-        signature: String,
+        signed_by: SignedBy,
     },
     CircuitClose {
         circuit_id: CircuitId,
         counter: u64,
         reason_code: u16,
-        public_key: String,
-        signature: String,
+        signed_by: SignedBy,
     },
     CircuitRenew {
         circuit_id: CircuitId,
         counter: u64,
-        public_key: String,
-        signature: String,
+        signed_by: SignedBy,
     },
     CircuitRenewAck {
         circuit_id: CircuitId,
         counter: u64,
-        public_key: String,
-        signature: String,
+        signed_by: SignedBy,
     },
     CircuitBroken {
         circuit_id: CircuitId,
         reason_code: u16,
-        public_key: String,
-        signature: String,
+        signed_by: SignedBy,
     },
     Ping,
     Pong,
     /// Link-local datagram loss feedback. This message is never relayed
     /// through a circuit or topology path.
-    FecReport(crate::fec::FecReport),
+    FecReport(FecReport),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,9 +164,62 @@ impl TopologySyncMode {
     }
 }
 
+/// A Snapshot has `chunk_count` ordered chunks; a Delta is a single chunk.
+fn check_sync_chunk(
+    mode: TopologySyncMode,
+    chunk_index: u16,
+    chunk_count: u16,
+) -> Result<(), wire::Error> {
+    let valid = match mode {
+        TopologySyncMode::Snapshot => chunk_index < chunk_count,
+        TopologySyncMode::Delta => (chunk_index, chunk_count) == (0, 1),
+    };
+    valid
+        .then_some(())
+        .ok_or(wire::Error::Invalid("topology sync chunk"))
+}
+
+fn check_fec_report(report: &FecReport) -> Result<(), wire::Error> {
+    let valid = report.report_id != 0
+        && report.samples != 0
+        && report.loss_ppm <= 1_000_000
+        && report.burst_milli >= 1_000;
+    valid
+        .then_some(())
+        .ok_or(wire::Error::Invalid("FEC report"))
+}
+
 impl ControlMessage {
+    pub fn kind(&self) -> ControlKind {
+        match self {
+            Self::TopologySync { .. } => ControlKind::TopologySync,
+            Self::TopologySyncAck { .. } => ControlKind::TopologySyncAck,
+            Self::TopologySyncRequest { .. } => ControlKind::TopologySyncRequest,
+            Self::Open(_) => ControlKind::Open,
+            Self::OpenAck { .. } => ControlKind::OpenAck,
+            Self::OpenReject { .. } => ControlKind::OpenReject,
+            Self::CircuitClose { .. } => ControlKind::CircuitClose,
+            Self::CircuitRenew { .. } => ControlKind::CircuitRenew,
+            Self::CircuitRenewAck { .. } => ControlKind::CircuitRenewAck,
+            Self::CircuitBroken { .. } => ControlKind::CircuitBroken,
+            Self::Ping => ControlKind::Ping,
+            Self::Pong => ControlKind::Pong,
+            Self::FecReport(_) => ControlKind::FecReport,
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, wire::Error> {
-        let (kind, body) = match self {
+        let mut out = Writer::new();
+        if let Some(signed_by) = self.write_fields(&mut out)? {
+            signed_by.write(&mut out);
+        }
+        wire::encode_message(self.kind() as u8, out.finish())
+    }
+
+    /// Writes every field that precedes the signer, and returns the signer of
+    /// a signed message.
+    fn write_fields(&self, out: &mut Writer) -> Result<Option<&SignedBy>, wire::Error> {
+        let signed_by = match self {
             Self::TopologySync {
                 mode,
                 sync_id,
@@ -113,195 +227,108 @@ impl ControlMessage {
                 chunk_count,
                 advertisements,
             } => {
-                if *chunk_count == 0 || *chunk_index >= *chunk_count {
-                    return Err(wire::Error::Invalid("topology sync chunk"));
-                }
-                if matches!(mode, TopologySyncMode::Delta)
-                    && (*chunk_count != 1 || *chunk_index != 0)
-                {
-                    return Err(wire::Error::Invalid("topology sync chunk"));
-                }
+                check_sync_chunk(*mode, *chunk_index, *chunk_count)?;
                 if advertisements.len() > MAX_TOPOLOGY_SYNC_CHUNK_LSAS {
                     return Err(wire::Error::Length);
                 }
-                let mut out = Writer::new();
                 out.u8(mode.encode());
                 out.u64(*sync_id);
                 out.u16(*chunk_index);
                 out.u16(*chunk_count);
                 out.u16(u16::try_from(advertisements.len()).map_err(|_| wire::Error::Length)?);
                 for advertisement in advertisements {
-                    advertisement.encode_wire(&mut out)?;
+                    advertisement.encode_wire(out);
                 }
-                (25, out.finish())
+                None
             }
             Self::TopologySyncAck { sync_id } => {
-                let mut out = Writer::new();
                 out.u64(*sync_id);
-                (26, out.finish())
+                None
             }
             Self::TopologySyncRequest { reason } => {
-                let mut out = Writer::new();
                 out.u16(*reason);
-                (27, out.finish())
+                None
             }
-            Self::Open(request) => (16, request.encode_body()?),
+            Self::Open(request) => {
+                out.raw(&request.encode_body());
+                None
+            }
+            Self::Ping | Self::Pong => None,
+            Self::FecReport(report) => {
+                check_fec_report(report)?;
+                out.u64(report.report_id);
+                out.u32(report.samples);
+                out.u32(report.loss_ppm);
+                out.u16(report.burst_milli);
+                None
+            }
             Self::OpenAck {
                 circuit_id,
-                public_key,
-                signature,
+                signed_by,
             } => {
-                let mut out = Writer::new();
                 out.raw(&circuit_id.0);
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(public_key)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(signature)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                (17, out.finish())
+                Some(signed_by)
             }
             Self::OpenReject {
                 circuit_id,
                 retryable,
                 reason_code,
-                public_key,
-                signature,
+                signed_by,
             } => {
-                let mut out = Writer::new();
                 out.raw(&circuit_id.0);
-                out.u8(*retryable as u8);
+                out.u8(u8::from(*retryable));
                 out.u16(*reason_code);
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(public_key)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(signature)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                (18, out.finish())
-            }
-            Self::Ping => (19, Vec::new()),
-            Self::Pong => (20, Vec::new()),
-            Self::FecReport(report) => {
-                if report.report_id == 0
-                    || report.samples == 0
-                    || report.loss_ppm > 1_000_000
-                    || report.burst_milli < 1_000
-                {
-                    return Err(wire::Error::Invalid("FEC report"));
-                }
-                let mut out = Writer::new();
-                out.u64(report.report_id);
-                out.u32(report.samples);
-                out.u32(report.loss_ppm);
-                out.u16(report.burst_milli);
-                (29, out.finish())
+                Some(signed_by)
             }
             Self::CircuitClose {
                 circuit_id,
                 counter,
                 reason_code,
-                public_key,
-                signature,
+                signed_by,
             } => {
-                let mut out = Writer::new();
                 out.raw(&circuit_id.0);
                 out.u64(*counter);
                 out.u16(*reason_code);
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(public_key)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(signature)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                (21, out.finish())
+                Some(signed_by)
             }
             Self::CircuitRenew {
                 circuit_id,
                 counter,
-                public_key,
-                signature,
+                signed_by,
             }
             | Self::CircuitRenewAck {
                 circuit_id,
                 counter,
-                public_key,
-                signature,
+                signed_by,
             } => {
-                let mut out = Writer::new();
                 out.raw(&circuit_id.0);
                 out.u64(*counter);
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(public_key)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(signature)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                (
-                    if matches!(self, Self::CircuitRenew { .. }) {
-                        22
-                    } else {
-                        23
-                    },
-                    out.finish(),
-                )
+                Some(signed_by)
             }
             Self::CircuitBroken {
                 circuit_id,
                 reason_code,
-                public_key,
-                signature,
+                signed_by,
             } => {
-                let mut out = Writer::new();
                 out.raw(&circuit_id.0);
                 out.u16(*reason_code);
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(public_key)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                out.raw(
-                    &STANDARD_NO_PAD
-                        .decode(signature)
-                        .map_err(|_| wire::Error::Invalid("base64 key material"))?,
-                );
-                (24, out.finish())
+                Some(signed_by)
             }
         };
-        wire::encode_message(kind, body)
+        Ok(signed_by)
     }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, wire::Error> {
         let (kind, body) = wire::decode_message(bytes)?;
         let mut input = Reader::new(body);
-        let message = match kind {
-            25 => {
+        let message = match ControlKind::try_from(kind)? {
+            ControlKind::Open => return Ok(Self::Open(OpenRequest::decode_body(body)?)),
+            ControlKind::TopologySync => {
                 let mode = TopologySyncMode::decode(input.u8()?)?;
                 let sync_id = input.u64()?;
                 let chunk_index = input.u16()?;
                 let chunk_count = input.u16()?;
-                if chunk_count == 0 || chunk_index >= chunk_count {
-                    return Err(wire::Error::Invalid("topology sync chunk"));
-                }
-                if matches!(mode, TopologySyncMode::Delta) && (chunk_count != 1 || chunk_index != 0)
-                {
-                    return Err(wire::Error::Invalid("topology sync chunk"));
-                }
+                check_sync_chunk(mode, chunk_index, chunk_count)?;
                 let count = usize::from(input.u16()?);
                 if count > MAX_TOPOLOGY_SYNC_CHUNK_LSAS {
                     return Err(wire::Error::Length);
@@ -318,405 +345,156 @@ impl ControlMessage {
                     advertisements,
                 }
             }
-            26 => Self::TopologySyncAck {
+            ControlKind::TopologySyncAck => Self::TopologySyncAck {
                 sync_id: input.u64()?,
             },
-            27 => Self::TopologySyncRequest {
+            ControlKind::TopologySyncRequest => Self::TopologySyncRequest {
                 reason: input.u16()?,
             },
-            16 => Self::Open(OpenRequest::decode_body(body)?),
-            17 => Self::OpenAck {
-                circuit_id: CircuitId(input.raw()?),
-                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
-            },
-            18 => Self::OpenReject {
-                circuit_id: CircuitId(input.raw()?),
-                retryable: input.bool()?,
-                reason_code: input.u16()?,
-                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
-            },
-            19 => Self::Ping,
-            20 => Self::Pong,
-            29 => {
-                let report = crate::fec::FecReport {
+            ControlKind::Ping => Self::Ping,
+            ControlKind::Pong => Self::Pong,
+            ControlKind::FecReport => {
+                let report = FecReport {
                     report_id: input.u64()?,
                     samples: input.u32()?,
                     loss_ppm: input.u32()?,
                     burst_milli: input.u16()?,
                 };
-                if report.report_id == 0
-                    || report.samples == 0
-                    || report.loss_ppm > 1_000_000
-                    || report.burst_milli < 1_000
-                {
-                    return Err(wire::Error::Invalid("FEC report"));
-                }
+                check_fec_report(&report)?;
                 Self::FecReport(report)
             }
-            21 => Self::CircuitClose {
+            ControlKind::OpenAck => Self::OpenAck {
+                circuit_id: CircuitId(input.raw()?),
+                signed_by: SignedBy::read(&mut input)?,
+            },
+            ControlKind::OpenReject => Self::OpenReject {
+                circuit_id: CircuitId(input.raw()?),
+                retryable: input.bool()?,
+                reason_code: input.u16()?,
+                signed_by: SignedBy::read(&mut input)?,
+            },
+            ControlKind::CircuitClose => Self::CircuitClose {
                 circuit_id: CircuitId(input.raw()?),
                 counter: input.u64()?,
                 reason_code: input.u16()?,
-                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
+                signed_by: SignedBy::read(&mut input)?,
             },
-            22 | 23 => {
-                let circuit_id = CircuitId(input.raw()?);
-                let counter = input.u64()?;
-                let public_key = STANDARD_NO_PAD.encode(input.raw::<32>()?);
-                let signature = STANDARD_NO_PAD.encode(input.raw::<64>()?);
-                if kind == 22 {
-                    Self::CircuitRenew {
-                        circuit_id,
-                        counter,
-                        public_key,
-                        signature,
-                    }
-                } else {
-                    Self::CircuitRenewAck {
-                        circuit_id,
-                        counter,
-                        public_key,
-                        signature,
-                    }
-                }
-            }
-            24 => Self::CircuitBroken {
+            ControlKind::CircuitRenew => Self::CircuitRenew {
+                circuit_id: CircuitId(input.raw()?),
+                counter: input.u64()?,
+                signed_by: SignedBy::read(&mut input)?,
+            },
+            ControlKind::CircuitRenewAck => Self::CircuitRenewAck {
+                circuit_id: CircuitId(input.raw()?),
+                counter: input.u64()?,
+                signed_by: SignedBy::read(&mut input)?,
+            },
+            ControlKind::CircuitBroken => Self::CircuitBroken {
                 circuit_id: CircuitId(input.raw()?),
                 reason_code: input.u16()?,
-                public_key: STANDARD_NO_PAD.encode(input.raw::<32>()?),
-                signature: STANDARD_NO_PAD.encode(input.raw::<64>()?),
+                signed_by: SignedBy::read(&mut input)?,
             },
-            _ => return Err(wire::Error::UnknownKind(kind)),
         };
-        if kind != 16 {
-            input.finish()?;
-        }
+        input.finish()?;
         Ok(message)
     }
 
-    pub fn open_ack(identity: &ed25519_dalek::SigningKey, circuit_id: CircuitId) -> Self {
-        let public_key = encode_public(&identity.verifying_key());
-        let signature = sign_result(identity, 17, circuit_id, false, 0, &public_key);
-        Self::OpenAck {
-            circuit_id,
-            public_key,
-            signature,
+    /// The signer of a signed message and the bytes it signs: the kind, the
+    /// signed fields and the signer key. OPEN_ACK signs the OPEN_REJECT field
+    /// layout as a non-retryable rejection with reason 0.
+    fn transcript(&self) -> Option<(&SignedBy, Vec<u8>)> {
+        let mut out = Writer::new();
+        out.u8(self.kind() as u8);
+        let signed_by = self.write_fields(&mut out).ok()??;
+        if let Self::OpenAck { .. } = self {
+            out.u8(0);
+            out.u16(0);
         }
+        out.raw(signed_by.public_key.as_bytes());
+        Some((signed_by, out.finish()))
+    }
+
+    /// Whether this is a signed message whose signature covers its transcript.
+    pub fn verify(&self) -> bool {
+        self.transcript().is_some_and(|(signed_by, transcript)| {
+            identity::verify(&signed_by.public_key, &transcript, &signed_by.signature).is_ok()
+        })
+    }
+
+    /// Builds a signed message: `message` is called once with a placeholder
+    /// signature to derive the transcript, then with the real signature.
+    fn signed(identity: &SigningKey, message: impl Fn(SignedBy) -> Self) -> Self {
+        let unsigned = SignedBy {
+            public_key: identity.verifying_key(),
+            signature: Signature::from_bytes(&[0; 64]),
+        };
+        let (_, transcript) = message(unsigned)
+            .transcript()
+            .expect("lifecycle constructors build signed messages");
+        message(SignedBy {
+            signature: identity.sign(&transcript),
+            ..unsigned
+        })
+    }
+
+    pub fn open_ack(identity: &SigningKey, circuit_id: CircuitId) -> Self {
+        Self::signed(identity, |signed_by| Self::OpenAck {
+            circuit_id,
+            signed_by,
+        })
     }
 
     pub fn open_reject(
-        identity: &ed25519_dalek::SigningKey,
+        identity: &SigningKey,
         circuit_id: CircuitId,
         retryable: bool,
         reason_code: u16,
     ) -> Self {
-        let public_key = encode_public(&identity.verifying_key());
-        let signature = sign_result(
-            identity,
-            18,
+        Self::signed(identity, |signed_by| Self::OpenReject {
             circuit_id,
             retryable,
             reason_code,
-            &public_key,
-        );
-        Self::OpenReject {
-            circuit_id,
-            retryable,
-            reason_code,
-            public_key,
-            signature,
-        }
-    }
-
-    pub fn verify_result(&self) -> bool {
-        let (kind, circuit_id, retryable, reason_code, public_key, signature) = match self {
-            Self::OpenAck {
-                circuit_id,
-                public_key,
-                signature,
-            } => (17, *circuit_id, false, 0, public_key, signature),
-            Self::OpenReject {
-                circuit_id,
-                retryable,
-                reason_code,
-                public_key,
-                signature,
-            } => (
-                18,
-                *circuit_id,
-                *retryable,
-                *reason_code,
-                public_key,
-                signature,
-            ),
-            _ => return false,
-        };
-        let Ok(key) = decode_public(public_key) else {
-            return false;
-        };
-        let Ok(signature) = STANDARD_NO_PAD.decode(signature) else {
-            return false;
-        };
-        let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
-            return false;
-        };
-        key.verify(
-            &result_bytes(kind, circuit_id, retryable, reason_code, public_key),
-            &signature,
-        )
-        .is_ok()
+            signed_by,
+        })
     }
 
     pub fn circuit_close(
-        identity: &ed25519_dalek::SigningKey,
+        identity: &SigningKey,
         circuit_id: CircuitId,
         counter: u64,
         reason_code: u16,
     ) -> Self {
-        let public_key = encode_public(&identity.verifying_key());
-        let signature = STANDARD_NO_PAD.encode(
-            identity
-                .sign(&close_bytes(
-                    21,
-                    circuit_id,
-                    counter,
-                    reason_code,
-                    &public_key,
-                ))
-                .to_bytes(),
-        );
-        Self::CircuitClose {
+        Self::signed(identity, |signed_by| Self::CircuitClose {
             circuit_id,
             counter,
             reason_code,
-            public_key,
-            signature,
-        }
+            signed_by,
+        })
     }
 
-    pub fn verify_close(&self) -> bool {
-        let Self::CircuitClose {
+    pub fn circuit_renew(identity: &SigningKey, circuit_id: CircuitId, counter: u64) -> Self {
+        Self::signed(identity, |signed_by| Self::CircuitRenew {
             circuit_id,
             counter,
-            reason_code,
-            public_key,
-            signature,
-        } = self
-        else {
-            return false;
-        };
-        let Ok(key) = decode_public(public_key) else {
-            return false;
-        };
-        let Ok(signature) = STANDARD_NO_PAD.decode(signature) else {
-            return false;
-        };
-        let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
-            return false;
-        };
-        key.verify(
-            &close_bytes(21, *circuit_id, *counter, *reason_code, public_key),
-            &signature,
-        )
-        .is_ok()
+            signed_by,
+        })
     }
 
-    pub fn circuit_renew(
-        identity: &ed25519_dalek::SigningKey,
-        circuit_id: CircuitId,
-        counter: u64,
-    ) -> Self {
-        let public_key = encode_public(&identity.verifying_key());
-        let signature = STANDARD_NO_PAD.encode(
-            identity
-                .sign(&renew_bytes(22, circuit_id, counter, &public_key))
-                .to_bytes(),
-        );
-        Self::CircuitRenew {
+    pub fn circuit_renew_ack(identity: &SigningKey, circuit_id: CircuitId, counter: u64) -> Self {
+        Self::signed(identity, |signed_by| Self::CircuitRenewAck {
             circuit_id,
             counter,
-            public_key,
-            signature,
-        }
+            signed_by,
+        })
     }
-    pub fn circuit_renew_ack(
-        identity: &ed25519_dalek::SigningKey,
-        circuit_id: CircuitId,
-        counter: u64,
-    ) -> Self {
-        let public_key = encode_public(&identity.verifying_key());
-        let signature = STANDARD_NO_PAD.encode(
-            identity
-                .sign(&renew_bytes(23, circuit_id, counter, &public_key))
-                .to_bytes(),
-        );
-        Self::CircuitRenewAck {
-            circuit_id,
-            counter,
-            public_key,
-            signature,
-        }
-    }
-    pub fn verify_renew(&self) -> bool {
-        let (kind, circuit_id, counter, public_key, signature) = match self {
-            Self::CircuitRenew {
-                circuit_id,
-                counter,
-                public_key,
-                signature,
-            } => (22, *circuit_id, *counter, public_key, signature),
-            Self::CircuitRenewAck {
-                circuit_id,
-                counter,
-                public_key,
-                signature,
-            } => (23, *circuit_id, *counter, public_key, signature),
-            _ => return false,
-        };
-        let Ok(key) = decode_public(public_key) else {
-            return false;
-        };
-        let Ok(signature) = STANDARD_NO_PAD.decode(signature) else {
-            return false;
-        };
-        let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
-            return false;
-        };
-        key.verify(
-            &renew_bytes(kind, circuit_id, counter, public_key),
-            &signature,
-        )
-        .is_ok()
-    }
-    pub fn circuit_broken(
-        identity: &ed25519_dalek::SigningKey,
-        circuit_id: CircuitId,
-        reason_code: u16,
-    ) -> Self {
-        let public_key = encode_public(&identity.verifying_key());
-        let signature = STANDARD_NO_PAD.encode(
-            identity
-                .sign(&broken_bytes(24, circuit_id, reason_code, &public_key))
-                .to_bytes(),
-        );
-        Self::CircuitBroken {
-            circuit_id,
-            reason_code,
-            public_key,
-            signature,
-        }
-    }
-    pub fn verify_broken(&self) -> bool {
-        let Self::CircuitBroken {
-            circuit_id,
-            reason_code,
-            public_key,
-            signature,
-        } = self
-        else {
-            return false;
-        };
-        let Ok(key) = decode_public(public_key) else {
-            return false;
-        };
-        let Ok(signature) = STANDARD_NO_PAD.decode(signature) else {
-            return false;
-        };
-        let Ok(signature) = ed25519_dalek::Signature::from_slice(&signature) else {
-            return false;
-        };
-        key.verify(
-            &broken_bytes(24, *circuit_id, *reason_code, public_key),
-            &signature,
-        )
-        .is_ok()
-    }
-}
 
-fn result_bytes(
-    kind: u8,
-    circuit_id: CircuitId,
-    retryable: bool,
-    reason_code: u16,
-    public_key: &str,
-) -> Vec<u8> {
-    let mut out = Writer::new();
-    out.u8(kind);
-    out.raw(&circuit_id.0);
-    out.u8(retryable as u8);
-    out.u16(reason_code);
-    out.raw(
-        &STANDARD_NO_PAD
-            .decode(public_key)
-            .expect("valid result public key"),
-    );
-    out.finish()
-}
-fn sign_result(
-    identity: &ed25519_dalek::SigningKey,
-    kind: u8,
-    circuit_id: CircuitId,
-    retryable: bool,
-    reason_code: u16,
-    public_key: &str,
-) -> String {
-    STANDARD_NO_PAD.encode(
-        identity
-            .sign(&result_bytes(
-                kind,
-                circuit_id,
-                retryable,
-                reason_code,
-                public_key,
-            ))
-            .to_bytes(),
-    )
-}
-fn close_bytes(
-    kind: u8,
-    circuit_id: CircuitId,
-    counter: u64,
-    reason_code: u16,
-    public_key: &str,
-) -> Vec<u8> {
-    let mut out = Writer::new();
-    out.u8(kind);
-    out.raw(&circuit_id.0);
-    out.u64(counter);
-    out.u16(reason_code);
-    out.raw(
-        &STANDARD_NO_PAD
-            .decode(public_key)
-            .expect("valid close public key"),
-    );
-    out.finish()
-}
-fn renew_bytes(kind: u8, circuit_id: CircuitId, counter: u64, public_key: &str) -> Vec<u8> {
-    let mut out = Writer::new();
-    out.u8(kind);
-    out.raw(&circuit_id.0);
-    out.u64(counter);
-    out.raw(
-        &STANDARD_NO_PAD
-            .decode(public_key)
-            .expect("valid renew public key"),
-    );
-    out.finish()
-}
-fn broken_bytes(kind: u8, circuit_id: CircuitId, reason_code: u16, public_key: &str) -> Vec<u8> {
-    let mut out = Writer::new();
-    out.u8(kind);
-    out.raw(&circuit_id.0);
-    out.u16(reason_code);
-    out.raw(
-        &STANDARD_NO_PAD
-            .decode(public_key)
-            .expect("valid broken public key"),
-    );
-    out.finish()
+    pub fn circuit_broken(identity: &SigningKey, circuit_id: CircuitId, reason_code: u16) -> Self {
+        Self::signed(identity, |signed_by| Self::CircuitBroken {
+            circuit_id,
+            reason_code,
+            signed_by,
+        })
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -748,7 +526,7 @@ mod tests {
         assert_eq!(circuit_id, id);
         assert!(retryable);
         assert_eq!(reason_code, 7);
-        assert!(ControlMessage::decode(&encoded).unwrap().verify_result());
+        assert!(ControlMessage::decode(&encoded).unwrap().verify());
         let mut trailing = encoded;
         trailing.push(0);
         assert!(matches!(
@@ -761,16 +539,16 @@ mod tests {
     fn renew_and_close_are_signed_and_tampering_is_rejected() {
         let identity = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
         let renew = ControlMessage::circuit_renew(&identity, CircuitId([2; 16]), 1);
-        assert!(renew.verify_renew());
+        assert!(renew.verify());
         let mut wire = renew.encode().unwrap();
         *wire.last_mut().unwrap() ^= 1;
-        assert!(!ControlMessage::decode(&wire).unwrap().verify_renew());
+        assert!(!ControlMessage::decode(&wire).unwrap().verify());
         let close = ControlMessage::circuit_close(&identity, CircuitId([2; 16]), 1, 9);
-        assert!(close.verify_close());
+        assert!(close.verify());
         let broken = ControlMessage::circuit_broken(&identity, CircuitId([2; 16]), 9);
-        assert!(broken.verify_broken());
+        assert!(broken.verify());
         let invalidation = ControlMessage::circuit_broken(&identity, CircuitId([2; 16]), 2);
-        assert!(invalidation.verify_broken());
+        assert!(invalidation.verify());
         let decoded = ControlMessage::decode(&invalidation.encode().unwrap()).unwrap();
         let ControlMessage::CircuitBroken {
             circuit_id: decoded_id,
@@ -784,11 +562,7 @@ mod tests {
         assert_eq!(decoded_reason, 2);
         let mut invalidation_wire = invalidation.encode().unwrap();
         *invalidation_wire.last_mut().unwrap() ^= 1;
-        assert!(
-            !ControlMessage::decode(&invalidation_wire)
-                .unwrap()
-                .verify_broken()
-        );
+        assert!(!ControlMessage::decode(&invalidation_wire).unwrap().verify());
     }
 
     #[test]
@@ -796,12 +570,7 @@ mod tests {
         let identity = ed25519_dalek::SigningKey::from_bytes(&[12; 32]);
         let circuit_id = CircuitId([44; 16]);
         let ack = ControlMessage::open_ack(&identity, circuit_id);
-        let ControlMessage::OpenAck {
-            public_key,
-            signature,
-            ..
-        } = ack
-        else {
+        let ControlMessage::OpenAck { signed_by, .. } = ack else {
             unreachable!();
         };
         assert!(
@@ -809,29 +578,22 @@ mod tests {
                 circuit_id,
                 retryable: false,
                 reason_code: 0,
-                public_key,
-                signature,
+                signed_by,
             }
-            .verify_result()
+            .verify()
         );
 
         let renew = ControlMessage::circuit_renew(&identity, circuit_id, 1);
-        let ControlMessage::CircuitRenew {
-            public_key,
-            signature,
-            ..
-        } = renew
-        else {
+        let ControlMessage::CircuitRenew { signed_by, .. } = renew else {
             unreachable!();
         };
         assert!(
             !ControlMessage::CircuitRenewAck {
                 circuit_id,
                 counter: 1,
-                public_key,
-                signature,
+                signed_by,
             }
-            .verify_renew()
+            .verify()
         );
     }
 
@@ -966,121 +728,46 @@ mod tests {
         );
 
         let id = CircuitId([19; 16]);
-        assert!(!ControlMessage::Ping.verify_result());
-        assert!(
-            !ControlMessage::OpenAck {
+        assert!(!ControlMessage::Ping.verify());
+        let forged = SignedBy {
+            public_key: key.verifying_key(),
+            signature: Signature::from_bytes(&[0; 64]),
+        };
+        for message in [
+            ControlMessage::OpenAck {
                 circuit_id: id,
-                public_key: "!".into(),
-                signature: "!".into(),
-            }
-            .verify_result()
-        );
-        let public_key = crate::identity::encode_public(&key.verifying_key());
-        assert!(
-            !ControlMessage::OpenAck {
+                signed_by: forged,
+            },
+            ControlMessage::CircuitClose {
                 circuit_id: id,
-                public_key: public_key.clone(),
-                signature: "!".into(),
-            }
-            .verify_result()
-        );
-        assert!(
-            !ControlMessage::OpenAck {
+                counter: 1,
+                reason_code: 1,
+                signed_by: forged,
+            },
+            ControlMessage::CircuitRenew {
                 circuit_id: id,
-                public_key: public_key.clone(),
-                signature: "AA".into(),
-            }
-            .verify_result()
-        );
+                counter: 1,
+                signed_by: forged,
+            },
+            ControlMessage::CircuitBroken {
+                circuit_id: id,
+                reason_code: 1,
+                signed_by: forged,
+            },
+        ] {
+            assert!(!message.verify(), "{message:?}");
+        }
 
-        assert!(!ControlMessage::Ping.verify_close());
-        assert!(
-            !ControlMessage::CircuitClose {
-                circuit_id: id,
-                counter: 1,
-                reason_code: 1,
-                public_key: "!".into(),
-                signature: "!".into(),
-            }
-            .verify_close()
-        );
-        assert!(
-            !ControlMessage::CircuitClose {
-                circuit_id: id,
-                counter: 1,
-                reason_code: 1,
-                public_key: public_key.clone(),
-                signature: "!".into(),
-            }
-            .verify_close()
-        );
-        assert!(
-            !ControlMessage::CircuitClose {
-                circuit_id: id,
-                counter: 1,
-                reason_code: 1,
-                public_key: public_key.clone(),
-                signature: "AA".into(),
-            }
-            .verify_close()
-        );
-
-        assert!(!ControlMessage::Ping.verify_renew());
-        assert!(
-            !ControlMessage::CircuitRenew {
-                circuit_id: id,
-                counter: 1,
-                public_key: "!".into(),
-                signature: "!".into(),
-            }
-            .verify_renew()
-        );
-        assert!(
-            !ControlMessage::CircuitRenew {
-                circuit_id: id,
-                counter: 1,
-                public_key: public_key.clone(),
-                signature: "!".into(),
-            }
-            .verify_renew()
-        );
-        assert!(
-            !ControlMessage::CircuitRenew {
-                circuit_id: id,
-                counter: 1,
-                public_key: public_key.clone(),
-                signature: "AA".into(),
-            }
-            .verify_renew()
-        );
-
-        assert!(!ControlMessage::Ping.verify_broken());
-        assert!(
-            !ControlMessage::CircuitBroken {
-                circuit_id: id,
-                reason_code: 1,
-                public_key: "!".into(),
-                signature: "!".into(),
-            }
-            .verify_broken()
-        );
-        assert!(
-            !ControlMessage::CircuitBroken {
-                circuit_id: id,
-                reason_code: 1,
-                public_key,
-                signature: "!".into(),
-            }
-            .verify_broken()
-        );
-        assert!(
-            !ControlMessage::CircuitBroken {
-                circuit_id: id,
-                reason_code: 1,
-                public_key: crate::identity::encode_public(&key.verifying_key()),
-                signature: "AA".into(),
-            }
-            .verify_broken()
+        // A signer key that is not a curve point is malformed input.
+        let mut invalid_key = ControlMessage::open_ack(&key, id).encode().unwrap();
+        invalid_key[3 + 16..3 + 16 + 32].copy_from_slice(&{
+            let mut point = [0; 32];
+            point[0] = 2;
+            point
+        });
+        assert_eq!(
+            ControlMessage::decode(&invalid_key).unwrap_err(),
+            wire::Error::Invalid("Ed25519 public key")
         );
     }
 

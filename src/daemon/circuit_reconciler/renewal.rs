@@ -49,7 +49,11 @@ pub(crate) async fn renew_active_circuit_once(
     let Some(active) = circuit_opens.active_for_destination(destination).await else {
         return false;
     };
-    let Some(peer) = config.peers.get(destination) else {
+    let Some(destination_key) = config
+        .peers
+        .get(destination)
+        .and_then(|peer| identity::decode_public(&peer.public_key).ok())
+    else {
         return false;
     };
     let Some(link) = registered_link_by_instance(links, active.link_instance) else {
@@ -67,12 +71,12 @@ pub(crate) async fn renew_active_circuit_once(
             .register(
                 active.link_instance,
                 active.circuit_id,
-                peer.public_key.clone(),
+                destination_key,
                 active
                     .path
                     .iter()
                     .filter_map(|node| config.peer_by_identity(node))
-                    .map(|peer| peer.public_key.clone())
+                    .filter_map(|peer| identity::decode_public(&peer.public_key).ok())
                     .collect(),
                 Some(counter),
                 link.lifecycle_token(),

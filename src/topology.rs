@@ -1,9 +1,11 @@
 //! Signed link-state advertisements and deterministic constrained path search.
 //! The topology database is intentionally independent from the carrier so it
 //! can be tested without sockets and reused by future management APIs.
-use crate::identity::{NodeId, decode_public, encode_public};
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use ed25519_dalek::{Signer, Verifier};
+use crate::{
+    identity::{self, NodeId},
+    wire::{self, Reader, Writer},
+};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
@@ -41,14 +43,14 @@ pub struct LinkStateAdvertisement {
     pub sequence: u64,
     pub expires_at: u64,
     pub neighbors: Vec<LinkMetric>,
-    pub public_key: String,
-    pub signature: String,
+    pub public_key: VerifyingKey,
+    pub signature: Signature,
 }
 
 impl LinkStateAdvertisement {
     pub fn new(
         origin: NodeId,
-        key: &ed25519_dalek::SigningKey,
+        key: &SigningKey,
         sequence: u64,
         expires_at: u64,
         neighbors: Vec<LinkMetric>,
@@ -58,16 +60,15 @@ impl LinkStateAdvertisement {
             sequence,
             expires_at,
             neighbors,
-            public_key: encode_public(&key.verifying_key()),
-            signature: String::new(),
+            public_key: key.verifying_key(),
+            signature: Signature::from_bytes(&[0; 64]),
         };
-        advertisement.signature =
-            STANDARD_NO_PAD.encode(key.sign(&advertisement.signing_bytes()).to_bytes());
+        advertisement.signature = key.sign(&advertisement.signing_bytes());
         advertisement
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        let mut out = crate::wire::Writer::new();
+        let mut out = Writer::new();
         out.raw(self.origin.as_bytes());
         out.u64(self.sequence);
         out.u64(self.expires_at);
@@ -77,23 +78,12 @@ impl LinkStateAdvertisement {
             out.u32(neighbor.cost);
             out.u16(neighbor.inner_mtu);
         }
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.public_key)
-                .expect("public key"),
-        );
+        out.raw(self.public_key.as_bytes());
         out.finish()
     }
 
     pub fn verify(&self) -> Result<(), TopologyError> {
-        let key = decode_public(&self.public_key)
-            .map_err(|error| TopologyError::Signature(error.to_string()))?;
-        let raw = STANDARD_NO_PAD
-            .decode(&self.signature)
-            .map_err(|error| TopologyError::Signature(error.to_string()))?;
-        let signature = ed25519_dalek::Signature::from_slice(&raw)
-            .map_err(|error| TopologyError::Signature(error.to_string()))?;
-        key.verify(&self.signing_bytes(), &signature)
+        identity::verify(&self.public_key, &self.signing_bytes(), &self.signature)
             .map_err(|error| TopologyError::Signature(error.to_string()))
     }
     /// Exact LSA wire length: the 66-byte signing header and 64-byte signature,
@@ -101,22 +91,17 @@ impl LinkStateAdvertisement {
     pub fn wire_len(&self) -> usize {
         self.neighbors.len().saturating_mul(22).saturating_add(130)
     }
-    pub fn encode_wire(&self, out: &mut crate::wire::Writer) -> Result<(), crate::wire::Error> {
+    pub fn encode_wire(&self, out: &mut Writer) {
         out.raw(&self.signing_bytes());
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.signature)
-                .map_err(|_| crate::wire::Error::Invalid("base64 key material"))?,
-        );
-        Ok(())
+        out.raw(&self.signature.to_bytes());
     }
-    pub fn decode_wire(input: &mut crate::wire::Reader<'_>) -> Result<Self, crate::wire::Error> {
+    pub fn decode_wire(input: &mut Reader<'_>) -> Result<Self, wire::Error> {
         let origin = NodeId::from_bytes(input.raw()?);
         let sequence = input.u64()?;
         let expires_at = input.u64()?;
         let count = usize::from(input.u16()?);
         if count > MAX_NEIGHBORS_PER_LSA {
-            return Err(crate::wire::Error::Length);
+            return Err(wire::Error::Length);
         }
         let mut neighbors = Vec::with_capacity(count);
         for _ in 0..count {
@@ -126,8 +111,8 @@ impl LinkStateAdvertisement {
                 inner_mtu: input.u16()?,
             });
         }
-        let public_key = STANDARD_NO_PAD.encode(input.raw::<32>()?);
-        let signature = STANDARD_NO_PAD.encode(input.raw::<64>()?);
+        let public_key = identity::read_public_key(input)?;
+        let signature = Signature::from_bytes(&input.raw()?);
         Ok(Self {
             origin,
             sequence,
@@ -481,9 +466,7 @@ impl Topology {
         now: u64,
     ) -> Result<bool, TopologyError> {
         advertisement.verify()?;
-        let key = decode_public(&advertisement.public_key)
-            .map_err(|error| TopologyError::Signature(error.to_string()))?;
-        if advertisement.origin != NodeId::of(&key) {
+        if advertisement.origin != NodeId::of(&advertisement.public_key) {
             return Err(TopologyError::Signature(
                 "topology origin does not match public key".into(),
             ));

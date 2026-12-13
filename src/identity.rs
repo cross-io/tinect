@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, SignatureError, SigningKey, Verifier, VerifyingKey};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use sha2::{Digest, Sha256};
 use std::{fmt, fs, path::Path, str::FromStr};
@@ -95,6 +95,26 @@ pub fn decode_public(s: &str) -> Result<VerifyingKey, IdentityError> {
         .map_err(|_| IdentityError::InvalidKey("public key must be 32 bytes".into()))?;
     VerifyingKey::from_bytes(&raw).map_err(|e| IdentityError::InvalidKey(e.to_string()))
 }
+/// Reads a raw 32-byte Ed25519 public key. Bytes that are not a valid curve
+/// point are rejected here rather than when a signature is checked.
+pub fn read_public_key(
+    input: &mut crate::wire::Reader<'_>,
+) -> Result<VerifyingKey, crate::wire::Error> {
+    VerifyingKey::from_bytes(&input.raw()?)
+        .map_err(|_| crate::wire::Error::Invalid("Ed25519 public key"))
+}
+
+/// Verifies a signature over a protocol transcript. Every signed Tinect
+/// message goes through this one function, so all share one verification
+/// policy.
+pub fn verify(
+    key: &VerifyingKey,
+    transcript: &[u8],
+    signature: &Signature,
+) -> Result<(), SignatureError> {
+    key.verify(transcript, signature)
+}
+
 pub fn load_secret(path: impl AsRef<Path>) -> Result<SigningKey, IdentityError> {
     decode_secret(&fs::read_to_string(path)?)
 }

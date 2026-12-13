@@ -207,10 +207,10 @@ pub(crate) async fn open_configured_circuit(
             let waiter = circuit_opens
                 .register_for_attempt(
                     &attempt,
-                    c.peers[destination].public_key.clone(),
+                    destination_key,
                     path.iter()
                         .filter_map(|node| c.peer_by_identity(node))
-                        .map(|peer| peer.public_key.clone())
+                        .filter_map(|peer| identity::decode_public(&peer.public_key).ok())
                         .collect(),
                     link.lifecycle_token(),
                 )
@@ -323,13 +323,7 @@ pub(crate) async fn open_configured_circuit(
                             .install_return(
                                 link.instance(),
                                 request.circuit_id,
-                                identity::decode_public(
-                                    &c.peers
-                                        .get(destination)
-                                        .expect("configured circuit destination")
-                                        .public_key,
-                                )
-                                .expect("validated circuit destination key"),
+                                destination_key,
                                 data_key,
                             )
                             .await;

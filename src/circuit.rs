@@ -1,10 +1,11 @@
 use crate::{
-    identity::{NodeId, encode_public},
+    control::ControlKind,
+    identity::NodeId,
     link::{LinkDirectory, LinkDirectoryRef, LinkHandle, LinkRef},
     policy::TransitPolicy,
+    wire::{self, Reader, Writer},
 };
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use ed25519_dalek::{Signer, Verifier};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     Arc,
@@ -179,14 +180,13 @@ pub struct OpenRequest {
     /// Opaque, end-to-end circuit identifier used by relays for forwarding.
     pub circuit_id: CircuitId,
     pub ephemeral_public_key: [u8; 32],
-    pub public_key: String,
-    pub signature: String,
+    pub public_key: VerifyingKey,
+    pub signature: Signature,
 }
 impl OpenRequest {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         source: NodeId,
-        source_key: &ed25519_dalek::SigningKey,
+        source_key: &SigningKey,
         destination: NodeId,
         path: Vec<NodeId>,
         circuit_id: CircuitId,
@@ -198,74 +198,58 @@ impl OpenRequest {
             path,
             circuit_id,
             ephemeral_public_key,
-            public_key: encode_public(&source_key.verifying_key()),
-            signature: String::new(),
+            public_key: source_key.verifying_key(),
+            signature: Signature::from_bytes(&[0; 64]),
         };
-        request.signature =
-            STANDARD_NO_PAD.encode(source_key.sign(&request.signing_bytes()).to_bytes());
+        request.signature = source_key.sign(&request.signing_bytes());
         request
     }
     pub fn signing_bytes(&self) -> Vec<u8> {
-        use crate::wire::Writer;
         let mut out = Writer::new();
         // The wire kind is part of the OPEN transcript. Source and
         // destination are derived from the authenticated key and path; local
         // routing policy is intentionally kept out of the signed wire object.
-        out.u8(16);
+        out.u8(ControlKind::Open as u8);
         out.raw(&self.circuit_id.0);
         out.raw(&self.ephemeral_public_key);
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.public_key)
-                .expect("public key"),
-        );
+        out.raw(self.public_key.as_bytes());
         out.u16(u16::try_from(self.path.len()).expect("path fits wire"));
         for node in &self.path {
             out.raw(node.as_bytes());
         }
         out.finish()
     }
-    pub fn encode_body(&self) -> Result<Vec<u8>, crate::wire::Error> {
-        use crate::wire::Writer;
+    pub fn encode_body(&self) -> Vec<u8> {
         let mut out = Writer::new();
         out.raw(&self.signing_bytes());
-        out.raw(
-            &STANDARD_NO_PAD
-                .decode(&self.signature)
-                .map_err(|_| crate::wire::Error::Invalid("base64 key material"))?,
-        );
-        Ok(out.finish())
+        out.raw(&self.signature.to_bytes());
+        out.finish()
     }
-    pub fn decode_body(bytes: &[u8]) -> Result<Self, crate::wire::Error> {
-        use crate::wire::Reader;
-        let mut in_ = Reader::new(bytes);
-        if in_.u8()? != 16 {
-            return Err(crate::wire::Error::Invalid("OPEN domain"));
+    pub fn decode_body(bytes: &[u8]) -> Result<Self, wire::Error> {
+        let mut input = Reader::new(bytes);
+        if input.u8()? != ControlKind::Open as u8 {
+            return Err(wire::Error::Invalid("OPEN domain"));
         }
-        let circuit_id = CircuitId(in_.raw()?);
-        let ephemeral_public_key = in_.raw()?;
-        let public_key_bytes = in_.raw::<32>()?;
-        let public_key = STANDARD_NO_PAD.encode(public_key_bytes);
-        let count = usize::from(in_.u16()?);
+        let circuit_id = CircuitId(input.raw()?);
+        let ephemeral_public_key = input.raw()?;
+        let public_key = crate::identity::read_public_key(&mut input)?;
+        let count = usize::from(input.u16()?);
         if count == 0 || count > MAX_OPEN_PATH_HOPS {
             // Fail closed at wire-parse time; the `verify`/`validate_open`
             // bounds report `InvalidPath`.
-            return Err(crate::wire::Error::Invalid("OPEN path length"));
+            return Err(wire::Error::Invalid("OPEN path length"));
         }
         let mut path = Vec::with_capacity(count);
         for _ in 0..count {
-            path.push(NodeId::from_bytes(in_.raw()?));
+            path.push(NodeId::from_bytes(input.raw()?));
         }
-        let signature = STANDARD_NO_PAD.encode(in_.raw::<64>()?);
-        in_.finish()?;
-        let source = crate::identity::decode_public(&public_key)
-            .map(|key| NodeId::of(&key))
-            .map_err(|_| crate::wire::Error::Invalid("OPEN public key"))?;
+        let signature = Signature::from_bytes(&input.raw()?);
+        input.finish()?;
         let destination = *path
             .last()
-            .ok_or(crate::wire::Error::Invalid("OPEN path length"))?;
+            .ok_or(wire::Error::Invalid("OPEN path length"))?;
         Ok(Self {
-            source,
+            source: NodeId::of(&public_key),
             destination,
             path,
             circuit_id,
@@ -275,16 +259,9 @@ impl OpenRequest {
         })
     }
     pub fn verify(&self) -> Result<(), CircuitError> {
-        let key = crate::identity::decode_public(&self.public_key)
+        crate::identity::verify(&self.public_key, &self.signing_bytes(), &self.signature)
             .map_err(|e| CircuitError::Signature(e.to_string()))?;
-        let signature = STANDARD_NO_PAD
-            .decode(&self.signature)
-            .map_err(|e| CircuitError::Signature(e.to_string()))?;
-        let signature = ed25519_dalek::Signature::from_slice(&signature)
-            .map_err(|e| CircuitError::Signature(e.to_string()))?;
-        key.verify(&self.signing_bytes(), &signature)
-            .map_err(|e| CircuitError::Signature(e.to_string()))?;
-        if self.source != NodeId::of(&key) {
+        if self.source != NodeId::of(&self.public_key) {
             return Err(CircuitError::Signature(
                 "source identity does not match public key".into(),
             ));
@@ -393,7 +370,7 @@ const MAX_LABEL_BINDINGS: usize = 4096;
 /// from injecting a frame directly into an exit without a circuit.
 #[derive(Clone, Default)]
 pub struct CircuitAuthorizations {
-    allowed: Arc<RwLock<HashMap<(u64, CircuitId), String>>>,
+    allowed: Arc<RwLock<HashMap<(u64, CircuitId), VerifyingKey>>>,
 }
 
 impl CircuitAuthorizations {
@@ -401,7 +378,7 @@ impl CircuitAuthorizations {
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
-        source_key: String,
+        source_key: VerifyingKey,
     ) -> Result<(), CircuitError> {
         let mut allowed = self.allowed.write().await;
         if !allowed.contains_key(&(link_instance, circuit_id))
@@ -417,7 +394,7 @@ impl CircuitAuthorizations {
         &self,
         link_instance: u64,
         circuit_id: CircuitId,
-        source_key: &str,
+        source_key: &VerifyingKey,
     ) -> bool {
         self.allowed
             .read()
@@ -444,7 +421,7 @@ struct CircuitBinding {
     source: NodeId,
     destination: NodeId,
     path: Vec<NodeId>,
-    public_key: String,
+    public_key: VerifyingKey,
     ephemeral_public_key: [u8; 32],
     outgoing: Option<LinkRef>,
     renewal_counter: u64,
@@ -465,7 +442,7 @@ impl Clone for CircuitBinding {
             source: self.source,
             destination: self.destination,
             path: self.path.clone(),
-            public_key: self.public_key.clone(),
+            public_key: self.public_key,
             ephemeral_public_key: self.ephemeral_public_key,
             outgoing: self.outgoing.clone(),
             renewal_counter: self.renewal_counter,
@@ -788,11 +765,9 @@ impl Router {
         &self,
         outgoing_instance: u64,
         circuit_id: CircuitId,
-        public_key: &str,
+        public_key: &VerifyingKey,
     ) -> Result<Option<RejectedRelay>, CircuitError> {
-        let signer = crate::identity::decode_public(public_key)
-            .map(|key| NodeId::of(&key))
-            .map_err(|_| CircuitError::Denied)?;
+        let signer = NodeId::of(public_key);
         let rejected = {
             let _commit = self.relay_commit.write();
             let state = self.binding_state.read();
@@ -1090,13 +1065,13 @@ impl Router {
         &self,
         incoming_instance: u64,
         circuit_id: CircuitId,
-        source_public_key: &str,
+        source_public_key: &VerifyingKey,
         counter: u64,
     ) -> Option<ClosedBinding> {
         let binding = {
             let mut state = self.binding_state.write();
             let binding = state.bindings.get(&(incoming_instance, circuit_id))?;
-            if binding.public_key != source_public_key || counter <= binding.close_counter {
+            if binding.public_key != *source_public_key || counter <= binding.close_counter {
                 return None;
             }
             let binding = state
@@ -1134,7 +1109,7 @@ impl Router {
         &self,
         incoming_instance: u64,
         circuit_id: CircuitId,
-        source_public_key: &str,
+        source_public_key: &VerifyingKey,
         counter: u64,
     ) -> Result<Option<LinkRef>, CircuitError> {
         let mut state = self.binding_state.write();
@@ -1142,7 +1117,7 @@ impl Router {
             .bindings
             .get_mut(&(incoming_instance, circuit_id))
             .ok_or(CircuitError::InvalidPath)?;
-        if binding.public_key != source_public_key {
+        if binding.public_key != *source_public_key {
             return Err(CircuitError::Rebinding);
         }
         // RFC-0046: a Renew with an older counter is idempotently ignored. It
@@ -1271,11 +1246,7 @@ impl Router {
         }
         if request.destination == self.local {
             self.authorizations
-                .install(
-                    incoming.instance(),
-                    request.circuit_id,
-                    request.public_key.clone(),
-                )
+                .install(incoming.instance(), request.circuit_id, request.public_key)
                 .await?;
             let deadline = Instant::now() + circuit_lease();
             {
@@ -1286,7 +1257,7 @@ impl Router {
                         source: request.source,
                         destination: request.destination,
                         path: request.path.clone(),
-                        public_key: request.public_key.clone(),
+                        public_key: request.public_key,
                         ephemeral_public_key: request.ephemeral_public_key,
                         outgoing: None,
                         renewal_counter: 0,
@@ -1325,7 +1296,7 @@ impl Router {
                     source: request.source,
                     destination: request.destination,
                     path: request.path.clone(),
-                    public_key: request.public_key.clone(),
+                    public_key: request.public_key,
                     ephemeral_public_key: request.ephemeral_public_key,
                     outgoing: Some(outgoing.clone()),
                     renewal_counter: 0,
@@ -1381,7 +1352,7 @@ impl LabelTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::node;
+    use crate::test_support::{node, verifying_key};
     use parking_lot::Mutex;
 
     fn test_link(peer: impl Into<String>, identity: NodeId, instance: u64) -> LinkRef {
@@ -1422,7 +1393,7 @@ mod tests {
                 source: node("source"),
                 destination: node("exit"),
                 path: vec![node("source"), node("exit")],
-                public_key: "source-key".into(),
+                public_key: verifying_key("source-key"),
                 ephemeral_public_key: [0; 32],
                 outgoing: None,
                 renewal_counter: 0,
@@ -1475,19 +1446,35 @@ mod tests {
         let id = CircuitId([7; 16]);
         let authorizations = CircuitAuthorizations::default();
         authorizations
-            .install(11, id, "source-key".into())
+            .install(11, id, verifying_key("source-key"))
             .await
             .unwrap();
-        assert!(authorizations.permits(11, id, "source-key").await);
-        assert!(!authorizations.permits(12, id, "source-key").await);
         assert!(
-            !authorizations
-                .permits(11, CircuitId([8; 16]), "source-key")
+            authorizations
+                .permits(11, id, &verifying_key("source-key"))
                 .await
         );
-        assert!(!authorizations.permits(11, id, "other-key").await);
+        assert!(
+            !authorizations
+                .permits(12, id, &verifying_key("source-key"))
+                .await
+        );
+        assert!(
+            !authorizations
+                .permits(11, CircuitId([8; 16]), &verifying_key("source-key"))
+                .await
+        );
+        assert!(
+            !authorizations
+                .permits(11, id, &verifying_key("other-key"))
+                .await
+        );
         authorizations.remove_link(11).await;
-        assert!(!authorizations.permits(11, id, "source-key").await);
+        assert!(
+            !authorizations
+                .permits(11, id, &verifying_key("source-key"))
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1501,23 +1488,33 @@ mod tests {
         install_test_binding(&router, 11, id, Instant::now() + circuit_lease(), 1);
         router
             .authorizations()
-            .install(11, id, "source-key".into())
+            .install(11, id, verifying_key("source-key"))
             .await
             .unwrap();
 
-        assert!(router.close_binding(11, id, "wrong-key", 1).await.is_none());
+        assert!(
+            router
+                .close_binding(11, id, &verifying_key("wrong-key"), 1)
+                .await
+                .is_none()
+        );
         assert_eq!(router.binding_state.read().deadlines.heap.len(), 1);
 
         let closed = router
-            .close_binding(11, id, "source-key", 1)
+            .close_binding(11, id, &verifying_key("source-key"), 1)
             .await
             .expect("first valid close removes the binding");
         assert!(closed.outgoing.is_none());
-        assert!(!router.authorizations().permits(11, id, "source-key").await);
+        assert!(
+            !router
+                .authorizations()
+                .permits(11, id, &verifying_key("source-key"))
+                .await
+        );
         assert!(router.next_lease_deadline().is_none());
         assert!(
             router
-                .close_binding(11, id, "source-key", 2)
+                .close_binding(11, id, &verifying_key("source-key"), 2)
                 .await
                 .is_none()
         );
@@ -1551,23 +1548,23 @@ mod tests {
         install_test_binding(&router, 14, id, Instant::now() + circuit_lease(), 1);
 
         assert!(matches!(
-            router.renew_binding(14, id, "wrong-source-key", 1),
+            router.renew_binding(14, id, &verifying_key("wrong-source-key"), 1),
             Err(CircuitError::Rebinding)
         ));
         assert!(
             router
-                .renew_binding(14, id, "source-key", 1)
+                .renew_binding(14, id, &verifying_key("source-key"), 1)
                 .expect("first authenticated renewal is accepted")
                 .is_none()
         );
         assert!(
             router
-                .renew_binding(14, id, "source-key", 1)
+                .renew_binding(14, id, &verifying_key("source-key"), 1)
                 .expect("duplicate renewal is idempotent")
                 .is_none()
         );
         assert!(matches!(
-            router.renew_binding(14, id, "source-key", 0),
+            router.renew_binding(14, id, &verifying_key("source-key"), 0),
             Err(CircuitError::StaleRenewal)
         ));
         let state = router.binding_state.read();
@@ -1623,13 +1620,22 @@ mod tests {
         install_test_binding(&router, 12, id, now - Duration::from_secs(1), 3);
         router
             .authorizations()
-            .install(12, id, "source-key".into())
+            .install(12, id, verifying_key("source-key"))
             .await
             .unwrap();
 
         assert_eq!(router.expire_due_bindings(now).await, vec![(12, id)]);
-        assert!(!router.authorizations().permits(12, id, "source-key").await);
-        assert!(router.renew_binding(12, id, "source-key", 1).is_err());
+        assert!(
+            !router
+                .authorizations()
+                .permits(12, id, &verifying_key("source-key"))
+                .await
+        );
+        assert!(
+            router
+                .renew_binding(12, id, &verifying_key("source-key"), 1)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1789,7 +1795,7 @@ mod tests {
             CircuitId([4; 16]),
             [5; 32],
         );
-        let encoded = request.encode_body().unwrap();
+        let encoded = request.encode_body();
         assert_eq!(encoded.len(), 1 + 16 + 32 + 32 + 2 + 2 * 16 + 64);
         let decoded = OpenRequest::decode_body(&encoded).unwrap();
         assert_eq!(decoded.source, request.source);
@@ -1805,11 +1811,22 @@ mod tests {
         trailing.push(0);
         assert!(OpenRequest::decode_body(&trailing).is_err());
 
+        let mut invalid_point = encoded.clone();
+        invalid_point[1 + 16 + 32..1 + 16 + 32 + 32].copy_from_slice(&{
+            let mut point = [0; 32];
+            point[0] = 2;
+            point
+        });
+        assert_eq!(
+            OpenRequest::decode_body(&invalid_point).unwrap_err(),
+            crate::wire::Error::Invalid("Ed25519 public key")
+        );
+
         let mut bad_signature = request.clone();
-        bad_signature.signature = "!".into();
-        assert!(bad_signature.encode_body().is_err());
+        bad_signature.signature = Signature::from_bytes(&[0; 64]);
+        assert!(bad_signature.verify().is_err());
         let mut bad_key = request.clone();
-        bad_key.public_key = "!".into();
+        bad_key.public_key = verifying_key("other");
         assert!(bad_key.verify().is_err());
         assert!(request.forwarded().is_ok());
     }
@@ -1907,8 +1924,7 @@ mod tests {
 
         let mut rebound = request.clone();
         rebound.ephemeral_public_key = [23; 32];
-        rebound.signature =
-            STANDARD_NO_PAD.encode(source_key.sign(&rebound.signing_bytes()).to_bytes());
+        rebound.signature = source_key.sign(&rebound.signing_bytes());
         assert!(matches!(
             router.handle_open(incoming.as_ref(), &rebound).await,
             Err(RouterError::Circuit(CircuitError::Rebinding))
@@ -1936,8 +1952,7 @@ mod tests {
         let aborted_id = CircuitId([24; 16]);
         let mut aborted = request.clone();
         aborted.circuit_id = aborted_id;
-        aborted.signature =
-            STANDARD_NO_PAD.encode(source_key.sign(&aborted.signing_bytes()).to_bytes());
+        aborted.signature = source_key.sign(&aborted.signing_bytes());
         router
             .handle_open(incoming.as_ref(), &aborted)
             .await
@@ -1947,8 +1962,7 @@ mod tests {
         let replaced_id = CircuitId([25; 16]);
         let mut replaced = request.clone();
         replaced.circuit_id = replaced_id;
-        replaced.signature =
-            STANDARD_NO_PAD.encode(source_key.sign(&replaced.signing_bytes()).to_bytes());
+        replaced.signature = source_key.sign(&replaced.signing_bytes());
         router
             .handle_open(incoming.as_ref(), &replaced)
             .await
@@ -1963,8 +1977,7 @@ mod tests {
         let removed_id = CircuitId([26; 16]);
         let mut removed = request;
         removed.circuit_id = removed_id;
-        removed.signature =
-            STANDARD_NO_PAD.encode(source_key.sign(&removed.signing_bytes()).to_bytes());
+        removed.signature = source_key.sign(&removed.signing_bytes());
         router
             .handle_open(incoming.as_ref(), &removed)
             .await
@@ -2043,7 +2056,7 @@ mod tests {
         let id = CircuitId([31; 16]);
         assert!(!router.refresh_binding(1, id));
         assert!(matches!(
-            router.renew_binding(1, id, "source-key", 1),
+            router.renew_binding(1, id, &verifying_key("source-key"), 1),
             Err(CircuitError::InvalidPath)
         ));
         assert!(router.reverse_relay(2, id).await.is_none());
@@ -2234,7 +2247,7 @@ mod tests {
         assert_eq!(path.len(), MAX_OPEN_PATH_HOPS + 1);
         let request = OpenRequest::new(source, &key, node(0xff), path, CircuitId([1; 16]), [2; 32]);
         assert_eq!(request.verify().unwrap_err(), CircuitError::InvalidPath);
-        let body = request.encode_body().unwrap();
+        let body = request.encode_body();
         assert_eq!(
             OpenRequest::decode_body(&body).unwrap_err(),
             crate::wire::Error::Invalid("OPEN path length")
@@ -2309,7 +2322,7 @@ mod tests {
                 .install(
                     index as u64,
                     CircuitId([index as u8; 16]),
-                    "source-key".into(),
+                    verifying_key("source-key"),
                 )
                 .await
                 .unwrap();
@@ -2319,7 +2332,7 @@ mod tests {
                 .install(
                     MAX_CIRCUIT_AUTHORIZATIONS as u64,
                     CircuitId([255; 16]),
-                    "source-key".into(),
+                    verifying_key("source-key"),
                 )
                 .await,
             Err(CircuitError::Capacity)
@@ -2327,7 +2340,7 @@ mod tests {
         // Re-installing an existing key does not hit the capacity limit.
         assert!(
             authorizations
-                .install(0, CircuitId([0; 16]), "source-key".into())
+                .install(0, CircuitId([0; 16]), verifying_key("source-key"))
                 .await
                 .is_ok()
         );
@@ -2452,7 +2465,7 @@ mod tests {
                 .store(now.saturating_sub(throttle + 1), Ordering::Relaxed);
         }
         router
-            .renew_binding(19, id, "source-key", 1)
+            .renew_binding(19, id, &verifying_key("source-key"), 1)
             .expect("renewal after throttle extends the lease");
         let state = router.binding_state.read();
         assert_eq!(state.bindings[&(19, id)].lease_generation, 2);
@@ -2586,7 +2599,7 @@ mod tests {
             table.read().forward(id).unwrap().outgoing.instance(),
             first.instance()
         );
-        let exit_public = crate::identity::encode_public(&exit_key.verifying_key());
+        let exit_public = exit_key.verifying_key();
 
         // The losing OPEN's abort must not reclaim the winning source's
         // reverse path just because it shares the outgoing label key.
@@ -2783,7 +2796,7 @@ mod tests {
             .install_relay_open(incoming.clone(), &binding)
             .unwrap();
         let unrelated = crate::identity::generate();
-        let wrong = crate::identity::encode_public(&unrelated.verifying_key());
+        let wrong = unrelated.verifying_key();
         assert!(matches!(
             router
                 .abort_relay_reject(outgoing.instance(), request.circuit_id, &wrong)
@@ -2797,7 +2810,7 @@ mod tests {
                 .bindings
                 .contains_key(&(incoming.instance(), request.circuit_id))
         );
-        let exit_public = crate::identity::encode_public(&exit_key.verifying_key());
+        let exit_public = exit_key.verifying_key();
         let rejected = router
             .abort_relay_reject(outgoing.instance(), request.circuit_id, &exit_public)
             .await

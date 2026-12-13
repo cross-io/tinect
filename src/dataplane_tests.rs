@@ -135,7 +135,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
     });
 
     let source_key = identity::generate();
-    let source_public = identity::encode_public(&source_key.verifying_key());
+    let source_public = source_key.verifying_key();
     let circuit_id = CircuitId([201; 16]);
     let circuit_key = chacha20poly1305::Key::from([202; 32]);
     let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -154,7 +154,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
     });
     let authorizations = crate::circuit::CircuitAuthorizations::default();
     authorizations
-        .install(server_link.instance(), circuit_id, source_public.clone())
+        .install(server_link.instance(), circuit_id, source_public)
         .await
         .unwrap();
     let sessions = SessionManager::default();
@@ -180,7 +180,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         .register(
             server_link.instance(),
             circuit_id,
-            source_public.clone(),
+            source_public,
             Vec::new(),
             None,
             token,
@@ -1403,7 +1403,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     let dispatcher = spawn_forward_dispatcher(server_link.clone());
 
     let source_key = identity::generate();
-    let source_public = identity::encode_public(&source_key.verifying_key());
+    let source_public = source_key.verifying_key();
     let metrics = Arc::new(Observability::new(0));
     let supervisor = DaemonSupervisor::default();
     let sessions = SessionManager::default();
@@ -1450,7 +1450,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         )
         .await;
     authorizations
-        .install(server_link.instance(), track_circuit, source_public.clone())
+        .install(server_link.instance(), track_circuit, source_public)
         .await
         .unwrap();
     let mut track_sender = crypto::SenderSession::from_key(track_circuit, track_key);
@@ -1496,7 +1496,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         )
         .await;
     authorizations
-        .install(server_link.instance(), dns_circuit, source_public.clone())
+        .install(server_link.instance(), dns_circuit, source_public)
         .await
         .unwrap();
     return_flows.install_circuit(server_link.instance(), dns_circuit, dns_key);
@@ -1537,11 +1537,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         )
         .await;
     authorizations
-        .install(
-            server_link.instance(),
-            keyless_circuit,
-            source_public.clone(),
-        )
+        .install(server_link.instance(), keyless_circuit, source_public)
         .await
         .unwrap();
     let mut keyless_sender = crypto::SenderSession::dns_from_key(keyless_circuit, keyless_key);
@@ -1578,11 +1574,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         )
         .await;
     authorizations
-        .install(
-            server_link.instance(),
-            closed_circuit,
-            source_public.clone(),
-        )
+        .install(server_link.instance(), closed_circuit, source_public)
         .await
         .unwrap();
     return_flows.install_circuit(server_link.instance(), closed_circuit, closed_key);
@@ -2225,7 +2217,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     let dispatcher_b = spawn_forward_dispatcher(server_link.clone());
 
     let source_key = identity::generate();
-    let source_public = identity::encode_public(&source_key.verifying_key());
+    let source_public = source_key.verifying_key();
     let circuit_id = CircuitId([171; 16]);
     let data_key = chacha20poly1305::Key::from([172; 32]);
 
@@ -2244,7 +2236,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         .await;
     let authorizations_b = CircuitAuthorizations::default();
     authorizations_b
-        .install(server_link.instance(), circuit_id, source_public.clone())
+        .install(server_link.instance(), circuit_id, source_public)
         .await
         .unwrap();
     let return_flows_b = crate::return_path::ReturnFlowTable::default();
@@ -2335,7 +2327,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         .register(
             client_link.instance(),
             circuit_id,
-            source_public.clone(),
+            source_public,
             Vec::new(),
             None,
             crate::link::LinkToken::default(),

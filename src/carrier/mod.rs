@@ -1036,8 +1036,8 @@ mod topology_outbox_tests {
             sequence,
             expires_at: 1,
             neighbors: Vec::new(),
-            public_key: String::new(),
-            signature: String::new(),
+            public_key: crate::test_support::verifying_key("unsigned"),
+            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
         }
     }
 
@@ -4499,8 +4499,8 @@ mod tests {
             sequence: 1,
             expires_at: 1,
             neighbors: Vec::new(),
-            public_key: String::new(),
-            signature: String::new(),
+            public_key: crate::test_support::verifying_key("unsigned"),
+            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
         };
         assert!(link.queue_topology_deltas(vec![advertisement]).await);
         assert_eq!(link.take_topology_deltas().await.len(), 1);
@@ -4891,9 +4891,9 @@ mod tests {
             [5; 32],
         );
         assert!(request.verify().is_ok());
-        let encoded = request.encode_body().unwrap();
+        let encoded = request.encode_body();
         let decoded = OpenRequest::decode_body(&encoded).unwrap();
-        assert_eq!(decoded.encode_body().unwrap(), encoded);
+        assert_eq!(decoded.encode_body(), encoded);
         let forwarded = decoded.forwarded().unwrap();
         assert_eq!(forwarded.path, request.path);
         assert!(forwarded.verify().is_ok());

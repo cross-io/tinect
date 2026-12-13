@@ -1,6 +1,7 @@
 use super::*;
 use crate::control::CircuitBrokenReason;
 use crate::daemon::circuit_reconciler::open_configured_circuit;
+use crate::daemon::runtime::LinkRegistry;
 use crate::daemon::support::{
     MAX_TOPOLOGY_SNAPSHOT_RECOVERY_ATTEMPTS, RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS,
     RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS, topology_snapshot_ack_timeout,
@@ -75,10 +76,7 @@ impl LiveControlHarness {
             },
         );
         let runtime = Runtime::new(config).unwrap();
-        runtime
-            .links
-            .lock()
-            .insert("client".into(), server_link.clone());
+        runtime.links.insert(server_link.clone());
         let policy = if relay {
             crate::circuit::RouterPolicy {
                 relay_permissions: HashMap::from([(client_identity, true)]),
@@ -171,7 +169,7 @@ impl LiveControlHarness {
     async fn wait_until_client_unregistered(&self, timeout: std::time::Duration) {
         tokio::time::timeout(timeout, async {
             loop {
-                if self.runtime.links.lock().get("client").is_none() {
+                if self.runtime.links.get("client").is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -371,12 +369,6 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
     assert_eq!(failed.controls().len(), 1);
 }
 
-#[test]
-fn registered_link_lookup_handles_empty_registry() {
-    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    assert!(registered_link_by_instance(&links, 42).is_none());
-}
-
 #[tokio::test]
 async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let client_key = identity::generate();
@@ -412,10 +404,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let client_identity = identity::NodeId::of(&client_key.verifying_key());
 
     let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), server_link.clone());
+    runtime.links.insert(server_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
         crate::circuit::RouterPolicy {
@@ -1393,7 +1382,7 @@ async fn wait_for_any_link_returns_registered_link_or_times_out() {
     .expect("registered link is returned immediately");
     assert_eq!(found.instance(), harness.server_link.instance());
 
-    let empty: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let empty = LinkRegistry::default();
     assert!(
         wait_for_any_link(&empty, &opens, std::time::Duration::ZERO)
             .await
@@ -1963,11 +1952,8 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .peers
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
-    {
-        let mut registered = runtime.links.lock();
-        registered.insert("client".into(), server_client_link.clone());
-        registered.insert("downstream".into(), server_downstream_link.clone());
-    }
+    runtime.links.insert(server_client_link.clone());
+    runtime.links.insert(server_downstream_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
         crate::circuit::RouterPolicy {
@@ -2284,14 +2270,14 @@ async fn control_admission_retry_surfaces_error_after_exhausting_attempts() {
 async fn wait_for_any_link_wakes_when_a_link_registers() {
     let harness = LiveControlHarness::new_without_handler(0).await;
     let opens = harness.runtime.circuits.opens.clone();
-    let registry: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let registry = LinkRegistry::default();
     let registering = tokio::spawn({
         let registry = registry.clone();
         let opens = opens.clone();
         let link = harness.server_link.clone();
         async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            registry.lock().insert("client".into(), link);
+            registry.insert(link);
             opens.request_reconcile();
         }
     });
@@ -2488,13 +2474,10 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
     harness.server_link.set_healthy(true);
     mark_link(&harness.runtime.state, "client", true, None).await;
 
-    // Replace the registry entry with a different Link instance: FEC
-    // health transitions from the stale instance must not touch status.
-    harness
-        .runtime
-        .links
-        .lock()
-        .insert("client".into(), harness.client_link.clone());
+    // Once the Link is no longer its peer's current Link, for example
+    // because a reconnect replaced it, its FEC health transitions must not
+    // touch status.
+    assert!(harness.runtime.links.remove(&harness.server_link));
     for report_id in 1..=3u64 {
         harness
             .client_link
@@ -2508,7 +2491,7 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
             .unwrap();
     }
     // The Link itself still degrades (proof the reports were processed),
-    // but the status entry keeps the replacement's health untouched.
+    // but the status entry is left untouched.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while harness.server_link.is_healthy() {
             tokio::task::yield_now().await;
@@ -2609,11 +2592,8 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
         .peers
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
-    {
-        let mut registered = runtime.links.lock();
-        registered.insert("client".into(), server_client_link.clone());
-        registered.insert("downstream".into(), server_downstream_link.clone());
-    }
+    runtime.links.insert(server_client_link.clone());
+    runtime.links.insert(server_downstream_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
         crate::circuit::RouterPolicy {
@@ -3260,11 +3240,8 @@ impl ThreeNodeHarness {
             .peers
             .insert("downstream".into(), peer("downstream", &downstream_key).1);
         let runtime = Runtime::new(config).unwrap();
-        {
-            let mut registered = runtime.links.lock();
-            registered.insert("client".into(), server_client_link.clone());
-            registered.insert("downstream".into(), server_downstream_link.clone());
-        }
+        runtime.links.insert(server_client_link.clone());
+        runtime.links.insert(server_downstream_link.clone());
         let router = Arc::new(Router::new(
             server_identity,
             crate::circuit::RouterPolicy {
@@ -3639,7 +3616,7 @@ fn snapshot_reassembly_uses_the_earliest_deadline() {
 
 #[tokio::test]
 async fn single_link_startup_wait_honors_an_expired_deadline_without_polling() {
-    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let links = LinkRegistry::default();
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     assert!(
         wait_for_any_link(&links, &opens, std::time::Duration::ZERO)
@@ -3668,10 +3645,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         .peers
         .insert("client".into(), crate::test_support::peer(client_public));
     let runtime = Runtime::new(config.clone()).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), server_link.clone());
+    runtime.links.insert(server_link.clone());
     let LinkPair {
         client_link: next_link,
         server_link: next_server_link,
@@ -3687,10 +3661,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     }
     .connect()
     .await;
-    runtime
-        .links
-        .lock()
-        .insert("next".into(), next_link.clone());
+    runtime.links.insert(next_link.clone());
     let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
     let router = Arc::new(Router::new(
         identity::NodeId::of(&server_key.verifying_key()),
@@ -4283,10 +4254,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         },
     );
     let source_runtime = Runtime::new(source_config).unwrap();
-    source_runtime
-        .links
-        .lock()
-        .insert("server".into(), client_link.clone());
+    source_runtime.links.insert(client_link.clone());
     let source_supervisor = DaemonSupervisor::default();
     let source_context = Arc::new(
         crate::daemon::circuit_reconciler::CircuitReconcileContext::new(

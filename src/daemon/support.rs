@@ -191,7 +191,7 @@ pub(crate) async fn mark_current_link(
     error: Option<String>,
     opens: &crate::circuit::lease::CircuitOpenManager,
 ) {
-    let current = links.lock().get(peer).cloned();
+    let current = links.get(peer);
     if current
         .as_ref()
         .is_some_and(|current| current.instance() != instance)
@@ -219,7 +219,7 @@ pub(crate) async fn mark_unbound_link(
     peer: &str,
     error: Option<String>,
 ) {
-    if links.lock().contains_key(peer) {
+    if links.get(peer).is_some() {
         tracing::debug!(%peer, "discarding link-attempt failure for a currently registered Link");
         return;
     }
@@ -230,12 +230,9 @@ pub(crate) async fn mark_unbound_link(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{
-        control_handler::registered_link_by_instance, link_helpers::remove_link_if_current,
-        runtime::Runtime,
-    };
+    use crate::daemon::runtime::Runtime;
     use crate::{identity, observability::Observability, status};
-    use std::{collections::HashMap, sync::Arc};
+    use std::sync::Arc;
 
     #[test]
     fn physical_idle_deadline_allows_in_flight_keepalive_to_be_received() {
@@ -323,18 +320,16 @@ mod tests {
             last_error: None,
             metrics: None,
         });
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let opens = crate::circuit::lease::CircuitOpenManager::default();
         mark_link(&state, "exit", false, Some("down".into())).await;
         mark_current_link(&state, &links, "exit", 99, true, None, &opens).await;
         mark_unbound_link(&state, &links, "exit", Some("unbound".into())).await;
-        remove_link_if_current(&links, &state, "exit", 99, &opens).await;
         assert!(!state.read().await.status.links[0].healthy);
         assert_eq!(
             state.read().await.status.links[0].last_error.as_deref(),
             Some("unbound")
         );
-        assert!(registered_link_by_instance(&links, 99).is_none());
     }
 
     #[tokio::test]

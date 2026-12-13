@@ -1,8 +1,8 @@
 use super::circuit_reconciler::secure_dataplane_required;
-use super::control_handler::{ControlHandlerContext, notify_broken, spawn_control_handler};
+use super::control_handler::{ControlHandlerContext, spawn_control_handler};
 use super::link_helpers::{
     outbound_attempt_timeout, outbound_bind_address, reconnect_delay_with_jitter,
-    reconnect_jitter_seed, register_link, remove_link_if_current,
+    reconnect_jitter_seed,
 };
 use super::support::{mark_current_link, mark_unbound_link, wire_paths};
 use crate::{
@@ -23,11 +23,7 @@ pub(crate) async fn start_links(
     key: &Arc<ed25519_dalek::SigningKey>,
     directory: &NodeDirectory,
 ) -> Result<(Arc<Router>, std::net::SocketAddr)> {
-    let links = runtime.links.clone();
-    let state = runtime.state.clone();
-    let control_plane = runtime.circuits.clone();
     let dns = runtime.dns.clone();
-    let key = key.clone();
     let (carrier_protocol, listen_addr) = c.listen_endpoint()?;
     let underlay = carrier::UnderlayOptions {
         fwmark: c.fwmark,
@@ -40,10 +36,6 @@ pub(crate) async fn start_links(
     let peers = c.peers.clone();
     let accept_connections = c.accept_connections;
     let accept_repair_rate = crate::config::repair_rate_milli(c.repair_rate);
-    let accept_key = key.clone();
-    let accept_state = state.clone();
-    let accept_links = links.clone();
-    let accept_supervisor = supervisor.clone();
     let transit = crate::policy::TransitPolicy::new(
         c.allow_transit,
         directory
@@ -65,20 +57,25 @@ pub(crate) async fn start_links(
         known_sources: directory.peers().map(|(_, identity, _)| identity).collect(),
         paths: wire_paths(c, directory),
     };
-    let mut router = Router::new(directory.local(), policy, links.clone());
+    let mut router = Router::new(directory.local(), policy, runtime.links.clone());
     router.set_secure_dataplane(secure_dataplane_required(c));
     let router = Arc::new(router);
-    let accept_router = router.clone();
-    let accept_runtime = runtime.clone();
-    let accept_control_plane = control_plane.clone();
+    let context = ControlHandlerContext {
+        router: router.clone(),
+        runtime: runtime.clone(),
+        identity: key.clone(),
+        supervisor: supervisor.clone(),
+    };
+    let accept_context = context.clone();
     supervisor.spawn(async move {
+        let context = accept_context;
         loop {
             let accepted = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 accept_endpoint.accept(
                     &peers,
                     accept_connections,
-                    accept_key.as_ref(),
+                    context.identity.as_ref(),
                     accept_repair_rate,
                 ),
             )
@@ -88,33 +85,8 @@ pub(crate) async fn start_links(
                     tracing::debug!("inbound QUIC handshake timed out; continuing accept loop");
                 }
                 Ok(Ok(link)) => {
-                    let link = Arc::new(link);
-                    if !register_link(&accept_links, link.clone()).await {
-                        tracing::info!(peer_name = %link.peer, peer_identity = %link.peer_identity, "duplicate inbound QUIC link discarded");
-                        link.close("duplicate QUIC link");
-                        continue;
-                    }
                     tracing::info!(peer_name = %link.peer, peer_identity = %link.peer_identity, "inbound QUIC link authenticated");
-                    mark_current_link(
-                        &accept_state,
-                        &accept_links,
-                        &link.peer,
-                        link.instance(),
-                        true,
-                        None,
-                        &accept_control_plane.opens,
-                    )
-                    .await;
-                    accept_control_plane.opens.request_reconcile();
-                    spawn_control_handler(
-                        link.clone(),
-                        ControlHandlerContext {
-                            router: accept_router.clone(),
-                            runtime: accept_runtime.clone(),
-                            identity: accept_key.clone(),
-                            supervisor: accept_supervisor.clone(),
-                        },
-                    );
+                    establish_link(Arc::new(link), &context).await;
                 }
                 // `Endpoint::accept` returns `None` once the local endpoint
                 // is closed during shutdown. This is terminal, not an
@@ -139,40 +111,24 @@ pub(crate) async fn start_links(
         let public_key = directory
             .peer_key(&peer_name)
             .with_context(|| format!("peer {peer_name} has no valid public key"))?;
-        let outbound_key = key.clone();
-        let outbound_state = state.clone();
-        let outbound_links = links.clone();
-        let outbound_router = router.clone();
-        let outbound_runtime = runtime.clone();
-        let outbound_control_plane = control_plane.clone();
+        let context = context.clone();
         let link_health = c.link_health.clone();
         let underlay = underlay.clone();
         let dns = dns.clone();
-        let outbound_supervisor = supervisor.clone();
         supervisor.spawn(async move {
+            let runtime = &context.runtime;
             let mut failure_streak = 0u32;
             loop {
                 // Either endpoint may proactively dial. Once an inbound or
                 // outbound connection is registered, stop dialing until it
-                // closes; simultaneous dials are reconciled below. A closed
-                // Link can briefly remain in the registry while its handler
-                // unwinds, so reclaim it here instead of suppressing retries
-                // forever.
-                let registered_link = outbound_links
-                    .lock()
-                    .get(&peer_name)
-                    .cloned();
-                if let Some(link) = registered_link {
+                // closes; simultaneous dials are reconciled by the registry.
+                // A closed Link can briefly remain in the registry while its
+                // handler unwinds, so reclaim it here instead of suppressing
+                // retries forever.
+                if let Some(link) = runtime.links.get(&peer_name) {
                     if link.close_reason().is_some() {
                         failure_streak = failure_streak.saturating_add(1);
-                        remove_link_if_current(
-                            &outbound_links,
-                            &outbound_state,
-                            &peer_name,
-                            link.instance(),
-                            &outbound_control_plane.opens,
-                        )
-                        .await;
+                        unregister_link(runtime, &link).await;
                         let retry_delay = reconnect_delay_with_jitter(
                             link_health.reconnect_interval_secs,
                             failure_streak,
@@ -214,7 +170,7 @@ pub(crate) async fn start_links(
                                     addr,
                                     &peer_name,
                                     &public_key,
-                                    outbound_key.as_ref(),
+                                    context.identity.as_ref(),
                                     active_repair_rate,
                                 )
                                 .await
@@ -244,49 +200,9 @@ pub(crate) async fn start_links(
                         let _dial_endpoint_guard = dial_endpoint_guard;
                         failure_streak = 0;
                         let link = Arc::new(link);
-                        if !register_link(&outbound_links, link.clone()).await {
-                            tracing::info!(peer_name = %peer_name, peer_identity = %link.peer_identity, "duplicate outbound QUIC link discarded");
-                            link.close("duplicate QUIC link");
-                            continue;
-                        }
                         tracing::info!(peer_name = %peer_name, peer_identity = %link.peer_identity, endpoint = %endpoint_url, "outbound QUIC link authenticated");
-                        mark_current_link(
-                            &outbound_state,
-                            &outbound_links,
-                            &peer_name,
-                            link.instance(),
-                            true,
-                            None,
-                            &outbound_control_plane.opens,
-                        )
-                        .await;
-                        outbound_control_plane.opens.request_reconcile();
-                        spawn_control_handler(
-                            link.clone(),
-                            ControlHandlerContext {
-                                router: outbound_router.clone(),
-                                runtime: outbound_runtime.clone(),
-                                identity: outbound_key.clone(),
-                                supervisor: outbound_supervisor.clone(),
-                            },
-                        );
+                        establish_link(link.clone(), &context).await;
                         link.wait_closed().await;
-                        // The control handler normally performs this cleanup,
-                        // but a replaced outbound Link can be observed here
-                        // before its stream task has unwound.  Remove all
-                        // state that points at this Link immediately so old
-                        // relay labels cannot forward DATAGRAMs into a
-                        // closed connection after reconnect.
-                        let broken = outbound_control_plane.release_link(&outbound_router, &link);
-                        notify_broken(&outbound_links, outbound_key.as_ref(), broken).await;
-                        remove_link_if_current(
-                            &outbound_links,
-                            &outbound_state,
-                            &peer_name,
-                            link.instance(),
-                            &outbound_control_plane.opens,
-                        )
-                        .await;
                     }
                     Err(error) => {
                         failure_streak = failure_streak.saturating_add(1);
@@ -298,8 +214,8 @@ pub(crate) async fn start_links(
                             );
                         tracing::warn!(peer = %peer_name, endpoint = %endpoint_url, error = %error, retry_secs = retry_delay.as_secs(), failure_streak, "outbound QUIC link attempt failed");
                         mark_unbound_link(
-                            &outbound_state,
-                            &outbound_links,
+                            &runtime.state,
+                            &runtime.links,
                             &peer_name,
                             Some(error.to_string()),
                         )
@@ -318,6 +234,46 @@ pub(crate) async fn start_links(
         }).await;
     }
     Ok((router, listen_addr))
+}
+
+/// Register an authenticated Link, report its peer up and start the Link's
+/// control handler. The handler owns the Link's teardown: once the control
+/// stream stops it releases the Link's circuit state exactly once and
+/// [unregisters](unregister_link) it.
+async fn establish_link(link: Arc<carrier::Link>, context: &ControlHandlerContext) {
+    let runtime = &context.runtime;
+    runtime.links.insert(link.clone());
+    mark_current_link(
+        &runtime.state,
+        &runtime.links,
+        &link.peer,
+        link.instance(),
+        true,
+        None,
+        &runtime.circuits.opens,
+    )
+    .await;
+    runtime.circuits.opens.request_reconcile();
+    spawn_control_handler(link, context.clone());
+}
+
+/// Remove `link` from the registry if it is still its peer's current Link and
+/// report the peer down. Returns whether it was current.
+pub(crate) async fn unregister_link(runtime: &Runtime, link: &carrier::Link) -> bool {
+    let removed = runtime.links.remove(link);
+    if removed {
+        mark_current_link(
+            &runtime.state,
+            &runtime.links,
+            &link.peer,
+            link.instance(),
+            false,
+            Some("QUIC connection closed".into()),
+            &runtime.circuits.opens,
+        )
+        .await;
+    }
+    removed
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -352,8 +308,18 @@ mod tests {
         config
     }
 
+    /// A Link pair whose client side names its peer `b`.
+    async fn b_link_pair() -> LinkPair {
+        LinkPairSpec {
+            server_name: "b",
+            ..Default::default()
+        }
+        .connect()
+        .await
+    }
+
     fn registered_link(runtime: &Runtime, peer: &str) -> Option<Arc<carrier::Link>> {
-        runtime.links.lock().get(peer).cloned()
+        runtime.links.get(peer)
     }
 
     async fn link_last_error(runtime: &Runtime, peer: &str) -> Option<String> {
@@ -548,12 +514,9 @@ mod tests {
         let runtime = Runtime::new(config.clone()).unwrap();
         // A link that closed while still registered must be reclaimed by the
         // dialer instead of suppressing retries forever.
-        let pair = crate::test_support::link_pair().await;
+        let pair = b_link_pair().await;
         pair.client_link.close("superseded test link");
-        runtime
-            .links
-            .lock()
-            .insert("b".into(), pair.client_link.clone());
+        runtime.links.insert(pair.client_link.clone());
         let supervisor = DaemonSupervisor::default();
         start_links(
             &config,
@@ -598,11 +561,8 @@ mod tests {
         let runtime = Runtime::new(config.clone()).unwrap();
         // A healthy link registered before the dialer starts suppresses
         // dialing until the link closes.
-        let pair = crate::test_support::link_pair().await;
-        runtime
-            .links
-            .lock()
-            .insert("b".into(), pair.client_link.clone());
+        let pair = b_link_pair().await;
+        runtime.links.insert(pair.client_link.clone());
         let supervisor = DaemonSupervisor::default();
         start_links(
             &config,
@@ -866,7 +826,7 @@ mod tests {
 
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
-                if let Some(link) = runtime.links.lock().get("client").cloned() {
+                if let Some(link) = runtime.links.get("client") {
                     break link;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -927,7 +887,7 @@ mod tests {
             client_endpoint,
             ..
         } = LinkPairSpec {
-            client_name: "source",
+            client_name: "exit",
             ..Default::default()
         }
         .connect()
@@ -940,10 +900,7 @@ mod tests {
         config.identity_key = Some(identity::encode_secret(&server_key));
         config.identity_key_path = None;
         let runtime = Runtime::new(config.clone()).unwrap();
-        runtime
-            .links
-            .lock()
-            .insert("exit".into(), server_link.clone());
+        runtime.links.insert(server_link.clone());
         server_link.set_healthy(true);
         let circuit_id = crate::circuit::CircuitId([7; 16]);
         runtime.circuits.opens.activate(

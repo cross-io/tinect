@@ -22,9 +22,8 @@ pub(crate) async fn active_path_proof_valid_until(
 ) -> Option<u64> {
     let first_hop = active.path.get(1)?;
     let first_link_valid = links
-        .lock()
-        .values()
-        .any(|link| link.instance() == active.link_instance && link.peer_identity == *first_hop);
+        .by_instance(active.link_instance)
+        .is_some_and(|link| link.peer_identity == *first_hop);
     if !first_link_valid {
         return None;
     }
@@ -88,7 +87,7 @@ async fn resolve_candidates(
     topology: &SharedTopology,
 ) -> Vec<ResolvedCandidate> {
     let paths = resolve_paths(c, directory, destination, topology).await;
-    let connected = links.lock().values().cloned().collect::<Vec<_>>();
+    let connected = links.snapshot();
     let mut candidates = Vec::new();
     for (candidate_rank, path) in paths.into_iter().enumerate() {
         let Some(next_hop) = path.get(1) else {
@@ -202,7 +201,6 @@ pub(crate) mod tests {
     use crate::test_support::{directory, link_pair, node};
     use crate::topology::Topology;
     use ed25519_dalek::SigningKey;
-    use std::collections::HashMap;
 
     pub(crate) fn active_circuit(
         path: Vec<NodeId>,
@@ -286,7 +284,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn empty_resolution_is_temporarily_unavailable_without_an_active_lease() {
         let config = crate::test_support::minimal_config();
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let result = resolve_destination(
             &config,
@@ -313,10 +311,8 @@ pub(crate) mod tests {
         let config = config_with_client_peer(&pair.client_key, Vec::new());
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
 
         let active = active_circuit(vec![local, exit], pair.server_link.instance());
@@ -364,7 +360,7 @@ pub(crate) mod tests {
             "relay".into(),
             crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),
         );
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let result = resolve_destination(
             &config,
@@ -408,10 +404,8 @@ pub(crate) mod tests {
         assert_eq!(pair.server_link.peer_identity, relay);
         pair.server_link.mark_topology_snapshot_received();
         pair.server_link.mark_topology_snapshot_acknowledged();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let result = resolve_destination(
             &config,
@@ -433,10 +427,8 @@ pub(crate) mod tests {
         let config = config_with_client_peer(&pair.client_key, Vec::new());
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let active = active_circuit(vec![local, exit], pair.server_link.instance());
         let resolution = resolve_destination(

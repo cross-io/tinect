@@ -114,7 +114,7 @@ impl RouteRefresh {
                 }
             }
             self.router.replace_routes(snapshot).await;
-            let connected = self.links.lock().values().cloned().collect::<Vec<_>>();
+            let connected = self.links.snapshot();
             for link in connected {
                 self.router.attach_link(link);
             }

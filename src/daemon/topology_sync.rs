@@ -162,7 +162,7 @@ pub(crate) async fn fanout_topology_delta(
     if advertisements.is_empty() {
         return;
     }
-    let peers = links.lock().values().cloned().collect::<Vec<_>>();
+    let peers = links.snapshot();
     let mut last_snapshot_request = None;
     for peer in peers {
         if peer.instance() == incoming_instance {
@@ -750,7 +750,7 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_skips_empty_deltas_without_touching_links() {
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         fanout_topology_delta(0, Vec::new(), &links).await;
     }
 
@@ -767,10 +767,8 @@ mod tests {
             .map(unsigned_lsa)
             .collect::<Vec<_>>();
         assert!(pair.server_link.queue_topology_deltas(filled).await);
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         fanout_topology_delta(0, vec![unsigned_lsa(u64::MAX)], &links).await;
         assert!(!pair.server_link.topology_ready());
         assert!(pair.server_link.take_topology_deltas().await.is_empty());
@@ -866,10 +864,7 @@ mod tests {
             .peers
             .insert("client".into(), crate::test_support::peer(client_public));
         let runtime = Runtime::new(config.clone()).unwrap();
-        runtime
-            .links
-            .lock()
-            .insert("client".into(), server_link.clone());
+        runtime.links.insert(server_link.clone());
         let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
         let router = Arc::new(Router::new(
             identity::NodeId::of(&server_key.verifying_key()),
@@ -1069,10 +1064,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(server_link.queue_topology_deltas(full).await);
-        let registry: crate::daemon::runtime::LinkRegistry =
-            Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
-                ("peer".into(), server_link.clone()),
-            ])));
+        let registry = LinkRegistry::default();
+        registry.insert(server_link.clone());
         let extra = LinkStateAdvertisement {
             origin: NodeId::from_bytes([0xff; 16]),
             sequence: 1,

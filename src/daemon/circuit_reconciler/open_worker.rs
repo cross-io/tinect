@@ -328,7 +328,7 @@ pub(crate) async fn open_configured_circuit(
                             c.path_migration.drain_timeout_secs,
                         ))
                         .await;
-                        let old_link = registered_link_by_instance(links, old.link_instance);
+                        let old_link = links.by_instance(old.link_instance);
                         if let Some(old_link) = old_link {
                             let close = ControlMessage::circuit_close(&key, old.circuit_id, 1, 1);
                             match tokio::time::timeout(

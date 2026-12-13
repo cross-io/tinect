@@ -1,14 +1,11 @@
 //! Runtime-owned assembly facade for the independent Circuit managers.
 
-use super::LinkRegistry;
 use crate::{
     carrier::Link,
     circuit::{
         BindingKey, CircuitId, Router,
         lease::{CircuitOpenManager, SessionManager},
     },
-    identity::NodeId,
-    link::{LinkDirectory, LinkRef},
     return_path::ReturnFlowTable,
 };
 use tokio_util::sync::CancellationToken;
@@ -70,23 +67,5 @@ impl CircuitRuntime {
                 }
             }
         }
-    }
-}
-
-impl LinkDirectory for LinkRegistry {
-    fn by_peer(&self, peer_identity: NodeId) -> Option<LinkRef> {
-        self.lock()
-            .values()
-            .find(|link| link.peer_identity == peer_identity)
-            .cloned()
-            .map(|link| link as LinkRef)
-    }
-
-    fn by_instance(&self, instance: u64) -> Option<LinkRef> {
-        self.lock()
-            .values()
-            .find(|link| link.instance() == instance)
-            .cloned()
-            .map(|link| link as LinkRef)
     }
 }

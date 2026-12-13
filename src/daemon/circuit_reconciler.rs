@@ -5,8 +5,7 @@ use super::circuit_resolution::{
 };
 use super::control_handler::{
     CONTROL_ADMISSION_RETRY_ATTEMPTS, is_local_control_admission,
-    is_local_control_admission_rejection, registered_link_by_instance,
-    send_control_with_admission_retry,
+    is_local_control_admission_rejection, send_control_with_admission_retry,
 };
 use super::link_helpers::reconnect_jitter_seed;
 use super::support::unix_now;
@@ -56,9 +55,9 @@ pub(crate) async fn start(
                 topology_notified.as_mut().enable();
                 let current_links: HashSet<String> = context
                     .links
-                    .lock()
-                    .keys()
-                    .cloned()
+                    .snapshot()
+                    .into_iter()
+                    .map(|link| link.peer.clone())
                     .collect();
                 let topology_generation = context.topology.read().await.generation();
                 let open_generation = opens.active_generation();

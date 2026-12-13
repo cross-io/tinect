@@ -55,7 +55,7 @@ pub(crate) async fn renew_active_circuit_once(
     let Some(destination_key) = directory.peer_key(destination) else {
         return false;
     };
-    let Some(link) = registered_link_by_instance(links, active.link_instance) else {
+    let Some(link) = links.by_instance(active.link_instance) else {
         circuit_opens.deactivate(destination, active.circuit_id);
         return false;
     };

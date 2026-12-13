@@ -12,7 +12,7 @@ pub(crate) async fn hard_revoke_active_circuit(
     supervisor: &DaemonSupervisor,
     reason: &'static str,
 ) {
-    let link = registered_link_by_instance(links, active.link_instance);
+    let link = links.by_instance(active.link_instance);
     let close = link
         .as_ref()
         .map(|_| ControlMessage::circuit_close(source_key, active.circuit_id, 1, 1));

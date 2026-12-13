@@ -30,11 +30,7 @@ pub(crate) async fn start_topology_advertisements(
             loop {
                 interval.tick().await;
                 sequence = sequence.wrapping_add(1);
-                let peers = links
-                    .lock()
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let peers = links.snapshot();
                 let advertisement = LinkStateAdvertisement::new(
                     node_identity,
                     &key,
@@ -100,14 +96,13 @@ pub(crate) async fn start_topology_advertisements(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{identity, observability::Observability};
-    use std::collections::HashMap;
+    use crate::{daemon::runtime::LinkRegistry, identity, observability::Observability};
 
     #[tokio::test]
     async fn advertisement_worker_publishes_an_empty_local_snapshot() {
         let config = crate::test_support::minimal_config();
         let key = Arc::new(identity::generate());
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
@@ -144,10 +139,8 @@ mod tests {
         config.link_health.keepalive_secs = 1;
         config.link_health.idle_timeout_secs = 5;
         let key = Arc::new(identity::generate());
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".into(),
-            link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(link.clone());
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),

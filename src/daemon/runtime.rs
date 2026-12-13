@@ -5,27 +5,20 @@
 //! the running process and gives orchestration code a single dependency rather
 //! than several unrelated `Arc<RwLock<_>>` parameters.
 use crate::{
-    carrier::Link,
     config::Config,
     dns::DnsResolver,
     observability::Observability,
     status::{CircuitStatus, DaemonState, LinkStatus, MigrationState, RouteStatus, Status},
     topology::Topology,
 };
-use parking_lot::Mutex;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 mod circuit_runtime;
+mod link_registry;
 pub use circuit_runtime::CircuitRuntime;
+pub use link_registry::LinkRegistry;
 
-// The link registry is touched from the accept loop, dialers, control
-// handlers and health/topology tasks. All critical sections are short
-// HashMap operations without any await point. A synchronous Mutex makes that boundary
-// explicit: accidentally retaining its guard across an await makes a
-// supervised Tokio task non-Send and fails compilation instead of stalling
-// Link registration at runtime.
-pub type LinkRegistry = Arc<Mutex<HashMap<String, Arc<Link>>>>;
 pub type SharedTopology = Arc<RwLock<Topology>>;
 pub type SharedDaemonState = Arc<RwLock<DaemonState>>;
 
@@ -60,7 +53,7 @@ impl Runtime {
         Ok(Self {
             config,
             dns,
-            links: Arc::new(Mutex::new(HashMap::new())),
+            links: LinkRegistry::default(),
             topology: Arc::new(RwLock::new(Topology::default())),
             state,
             observability,
@@ -215,7 +208,7 @@ mod tests {
         let config = crate::test_support::minimal_config();
         let runtime = Runtime::new(config).unwrap();
         assert_eq!(runtime.state.blocking_read().status.node, "a");
-        assert!(runtime.links.lock().is_empty());
+        assert!(runtime.links.snapshot().is_empty());
         assert_eq!(runtime.circuits.opens.active_generation(), 0);
     }
 

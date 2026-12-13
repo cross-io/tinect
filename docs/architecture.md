@@ -88,6 +88,10 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   configuration, the DNS resolver, Link registry, topology, status and observation handles, and
   `CircuitRuntime`. `CircuitRuntime` is a facade; it does not merge internal managers, locks, or
   packet-processing paths.
+  `LinkRegistry` holds the current Link of each peer; a newly authenticated Link supersedes and
+  closes the registered one. Each Link's control handler owns its teardown: once the control stream
+  stops it releases the Link's circuit state through `CircuitRuntime::release_link` and removes the
+  Link from the registry only while it is still current.
   `NetworkResources` retains the TUN handle until all workers stop, tracks residual route deletion
   and predecessor-restoration work, and collects detached operation results when the logical worker
   is cancelled. Partial route operations update the shared token before logical reconciliation

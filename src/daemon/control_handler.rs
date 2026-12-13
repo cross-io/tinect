@@ -6,16 +6,17 @@
 //! reconciliation are imported through the daemon boundary, while wire formats
 //! remain defined by `control`.
 
+use super::link_lifecycle::unregister_link;
 use super::physical_dispatch::{
     spawn_capacity_event_listener, spawn_physical_dispatcher, spawn_relay_worker,
 };
-use super::support::{mark_current_link, mark_link};
+use super::support::mark_link;
 use crate::link::LinkHandle;
 use crate::{
     carrier,
     circuit::Router,
     control::{ControlMessage, OpenRejectReason, SignedBy, TopologySyncMode},
-    daemon::runtime::{LinkRegistry, Runtime},
+    daemon::runtime::Runtime,
     task::DaemonSupervisor,
 };
 use std::{ops::ControlFlow, sync::Arc, time::Instant};
@@ -236,47 +237,22 @@ impl ControlHandler {
             peer_identity = %link.peer_identity,
             "{message}"
         );
-        let current = self
-            .runtime
-            .links
-            .lock()
-            .get(&link.peer)
-            .is_some_and(|current| current.instance() == link.instance());
-        if current {
+        if self.runtime.links.is_current(link) {
             mark_link(&self.runtime.state, &link.peer, link.is_healthy(), error).await;
             self.runtime.circuits.opens.request_reconcile();
         }
     }
 
     /// Release every resource tied to this Link once its control stream
-    /// stopped.
+    /// stopped. This is the Link's only teardown; the registry removal is
+    /// instance-scoped, so a reconnect that already replaced this Link keeps
+    /// its registration.
     async fn release(self) {
         let link = &self.link;
-        let links = &self.runtime.links;
         let broken = self.runtime.circuits.release_link(&self.router, link);
-        notify_broken(links, self.identity.as_ref(), broken).await;
-        // Inbound Links do not have the outbound connector's `wait_closed`
-        // task. Remove only this instance: a reconnect may already have
-        // replaced it in the registry while this old handler was unwinding.
-        let removed = {
-            let mut registered = links.lock();
-            registered
-                .get(&link.peer)
-                .is_some_and(|current| current.instance() == link.instance())
-                && registered.remove(&link.peer).is_some()
-        };
-        if removed {
-            mark_current_link(
-                &self.runtime.state,
-                links,
-                &link.peer,
-                link.instance(),
-                false,
-                Some("QUIC connection closed".into()),
-                &self.runtime.circuits.opens,
-            )
-            .await;
-            tracing::info!(peer_name = %link.peer, peer_identity = %link.peer_identity, instance = link.instance(), "inbound QUIC link removed after close");
+        notify_broken(&self.runtime.links, self.identity.as_ref(), broken).await;
+        if unregister_link(&self.runtime, link).await {
+            tracing::info!(peer_name = %link.peer, peer_identity = %link.peer_identity, instance = link.instance(), "QUIC link removed after close");
         }
     }
 }

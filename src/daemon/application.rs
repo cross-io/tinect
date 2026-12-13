@@ -383,7 +383,7 @@ impl RunningDaemon {
         let router = dataplane::spawn_tun_router_secure(
             device,
             route_snapshot,
-            runtime.links.lock().values().cloned().collect::<Vec<_>>(),
+            runtime.links.snapshot(),
             services.identity.clone(),
             egress,
             runtime.observability.clone(),
@@ -494,14 +494,7 @@ impl RunningDaemon {
         // Closing Links first wakes protocol readers and prevents a
         // still-open connection from outliving the network resources that
         // shutdown releases.
-        let registered_links = self
-            .runtime
-            .links
-            .lock()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for link in registered_links {
+        for link in self.runtime.links.snapshot() {
             link.close("daemon shutdown");
         }
         if let Err(error) = self

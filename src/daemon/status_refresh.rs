@@ -19,9 +19,9 @@ pub(crate) async fn refresh_status_snapshot(
     supervisor: &DaemonSupervisor,
 ) {
     let metrics = links
-        .lock()
-        .iter()
-        .map(|(peer, link)| (peer.clone(), link.metrics()))
+        .snapshot()
+        .into_iter()
+        .map(|link| (link.peer.clone(), link.metrics()))
         .collect::<HashMap<_, _>>();
     let (dot, nodes, generation) = {
         let graph = topology.read().await;
@@ -125,7 +125,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let directory = crate::test_support::directory(&config);
@@ -196,7 +196,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let directory = crate::test_support::directory(&config);
@@ -282,10 +282,8 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let directory = crate::test_support::directory(&config);
@@ -318,7 +316,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let observability = Arc::new(Observability::new(0));
         let supervisor = DaemonSupervisor::default();

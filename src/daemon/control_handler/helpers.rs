@@ -2,7 +2,7 @@
 //! reconciliation: admission, send and lookup helpers.
 
 use super::*;
-use crate::control::CircuitBrokenReason;
+use crate::{control::CircuitBrokenReason, daemon::runtime::LinkRegistry};
 
 pub(crate) async fn notify_broken(
     links: &LinkRegistry,
@@ -18,8 +18,9 @@ pub(crate) async fn notify_broken(
         // admission.  A saturated control stream must not block link
         // replacement/cleanup, and a single failed notification must not
         // strand the remaining circuits behind it.
-        let link = registered_link_by_instance(links, incoming);
-        let Some(link) = link else { continue };
+        let Some(link) = links.by_instance(incoming) else {
+            continue;
+        };
         let message = ControlMessage::circuit_broken(
             identity,
             circuit_id,
@@ -63,17 +64,6 @@ pub(crate) async fn notify_broken(
             }
         }
     }
-}
-
-pub(crate) fn registered_link_by_instance(
-    links: &LinkRegistry,
-    instance: u64,
-) -> Option<Arc<carrier::Link>> {
-    links
-        .lock()
-        .values()
-        .find(|link| link.instance() == instance)
-        .cloned()
 }
 
 pub(crate) fn is_local_control_admission(error: &carrier::CarrierError) -> bool {
@@ -170,7 +160,7 @@ pub(crate) async fn wait_for_any_link(
         // registers concurrently, either this read sees it or the subsequent
         // waiter sees the changed generation; neither outcome loses wakeup.
         let generation = opens.active_generation();
-        if let Some(link) = links.lock().values().next().cloned() {
+        if let Some(link) = links.snapshot().into_iter().next() {
             return Some(link);
         }
         if Instant::now() >= deadline {

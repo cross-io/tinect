@@ -2,7 +2,6 @@
 //! owned-table protocol, rule-building helpers, and the expressions nftnl
 //! does not expose.
 
-use super::netlink_error;
 use crate::platform::PlatformError;
 use ipnet::IpNet;
 use nftnl::expr::{Bitwise, Cmp, CmpOp, Expression, Masquerade, Meta, Payload, ToSlice};
@@ -15,21 +14,25 @@ use std::ptr::NonNull;
 /// Send a finalized libnftnl transaction to NETLINK_NETFILTER and validate
 /// every ACK.  No `nft` executable or textual ruleset parser is involved.
 pub(super) fn send_nft_batch(batch: nftnl::FinalizedBatch) -> Result<(), PlatformError> {
-    let socket = mnl::Socket::new(mnl::Bus::Netfilter).map_err(netlink_error)?;
+    let socket = mnl::Socket::new(mnl::Bus::Netfilter).map_err(nft_error)?;
     let port_id = socket.portid();
-    socket.send_all(&batch).map_err(netlink_error)?;
+    socket.send_all(&batch).map_err(nft_error)?;
     let mut buffer = vec![0; nftnl::nft_nlmsg_maxsize() as usize];
     let mut sequences = batch.sequence_numbers();
     while !sequences.is_empty() {
-        for message in socket.recv(&mut buffer).map_err(netlink_error)? {
-            let message = message.map_err(netlink_error)?;
+        for message in socket.recv(&mut buffer).map_err(nft_error)? {
+            let message = message.map_err(nft_error)?;
             let sequence = sequences
                 .next()
                 .ok_or_else(|| PlatformError::Command("unexpected nf_tables ACK".into()))?;
-            mnl::cb_run(message, sequence, port_id).map_err(netlink_error)?;
+            mnl::cb_run(message, sequence, port_id).map_err(nft_error)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn nft_error(error: impl std::fmt::Display) -> PlatformError {
+    PlatformError::Command(format!("nftables: {error}"))
 }
 
 /// Families of a table owned once per IP family.

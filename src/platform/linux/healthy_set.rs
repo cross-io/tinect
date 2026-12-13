@@ -1,308 +1,354 @@
 //! Operator-provided nftables interval sets that mirror the healthy overlay
 //! route prefixes.
 
-use super::{
-    netlink_error,
-    nft::{delete_nft_tables, send_nft_batch},
-};
+use super::netlink::{NetfilterSocket, NetlinkMessage, Reply, invalid};
+use super::nft::{INET, IpFamily, c_string, delete_nft_tables, nft_error, send_nft_batch};
 use crate::config::{NftHealthySetTarget, NftHealthySetTargets};
 use crate::platform::PlatformError;
 use ipnet::IpNet;
-use std::collections::HashSet;
+use nftnl::nftnl_sys::{self as sys, libc};
+use nftnl::{Batch, MsgType, ProtoFamily, Table};
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{CStr, c_int, c_void};
+use std::io;
+use std::ops::ControlFlow;
+use std::ptr::NonNull;
 
-struct RawNftSet {
-    set: std::ptr::NonNull<nftnl::nftnl_sys::nftnl_set>,
-    family: nftnl::ProtoFamily,
-    exclusive: bool,
-}
-
-impl RawNftSet {
-    fn identity(
-        target: &NftHealthySetTarget,
-        table_family: nftnl::ProtoFamily,
-    ) -> Result<Self, PlatformError> {
-        use std::ffi::CString;
-        let table = CString::new(target.table.as_str())
-            .map_err(|_| PlatformError::Command("nft table contains NUL".into()))?;
-        let name = CString::new(target.name.as_str())
-            .map_err(|_| PlatformError::Command("nft set contains NUL".into()))?;
-        let set = std::ptr::NonNull::new(unsafe { nftnl::nftnl_sys::nftnl_set_alloc() })
-            .ok_or_else(|| PlatformError::Command("libnftnl failed to allocate set".into()))?;
-        unsafe {
-            let ptr = set.as_ptr();
-            nftnl::nftnl_sys::nftnl_set_set_u32(
-                ptr,
-                nftnl::nftnl_sys::NFTNL_SET_FAMILY as u16,
-                table_family as u32,
-            );
-            nftnl::nftnl_sys::nftnl_set_set_str(
-                ptr,
-                nftnl::nftnl_sys::NFTNL_SET_TABLE as u16,
-                table.as_ptr(),
-            );
-            nftnl::nftnl_sys::nftnl_set_set_str(
-                ptr,
-                nftnl::nftnl_sys::NFTNL_SET_NAME as u16,
-                name.as_ptr(),
-            );
-        }
-        Ok(Self {
-            set,
-            family: table_family,
-            exclusive: true,
-        })
-    }
-
-    fn new(
-        target: &NftHealthySetTarget,
-        table_family: nftnl::ProtoFamily,
-        key_family: nftnl::ProtoFamily,
-    ) -> Result<Self, PlatformError> {
-        let set = Self::identity(target, table_family)?;
-        let (key_type, key_len) = match key_family {
-            nftnl::ProtoFamily::Ipv4 => (7, 4),
-            nftnl::ProtoFamily::Ipv6 => (8, 16),
-            _ => {
-                return Err(PlatformError::Command(
-                    "healthy set has invalid family".into(),
-                ));
-            }
-        };
-        unsafe {
-            let ptr = set.set.as_ptr();
-            // Match nftnl's named-set builder. The kernel accepts a zero
-            // identifier for a named set, but requires the attribute to be
-            // present in this netlink creation path. Keep it off identity
-            // objects used for element updates: those messages identify the
-            // set by table and name and reject an NFTA_SET_ID attribute.
-            nftnl::nftnl_sys::nftnl_set_set_u32(ptr, nftnl::nftnl_sys::NFTNL_SET_ID as u16, 0);
-            nftnl::nftnl_sys::nftnl_set_set_u32(
-                ptr,
-                nftnl::nftnl_sys::NFTNL_SET_FLAGS as u16,
-                nftnl::nftnl_sys::libc::NFT_SET_INTERVAL as u32,
-            );
-            nftnl::nftnl_sys::nftnl_set_set_u32(
-                ptr,
-                nftnl::nftnl_sys::NFTNL_SET_KEY_TYPE as u16,
-                key_type,
-            );
-            nftnl::nftnl_sys::nftnl_set_set_u32(
-                ptr,
-                nftnl::nftnl_sys::NFTNL_SET_KEY_LEN as u16,
-                key_len,
-            );
-        }
-        Ok(set)
-    }
-
-    fn for_elements(
-        target: &NftHealthySetTarget,
-        table_family: nftnl::ProtoFamily,
-        key_family: nftnl::ProtoFamily,
-    ) -> Result<Self, PlatformError> {
-        let set = Self::identity(target, table_family)?;
-        let key_type = match key_family {
-            nftnl::ProtoFamily::Ipv4 => 7,
-            nftnl::ProtoFamily::Ipv6 => 8,
-            _ => {
-                return Err(PlatformError::Command(
-                    "healthy set has invalid family".into(),
-                ));
-            }
-        };
-        unsafe {
-            nftnl::nftnl_sys::nftnl_set_set_u32(
-                set.set.as_ptr(),
-                nftnl::nftnl_sys::NFTNL_SET_KEY_TYPE as u16,
-                key_type,
-            );
-            nftnl::nftnl_sys::nftnl_set_set_u32(
-                set.set.as_ptr(),
-                nftnl::nftnl_sys::NFTNL_SET_KEY_LEN as u16,
-                match key_family {
-                    nftnl::ProtoFamily::Ipv4 => 4,
-                    nftnl::ProtoFamily::Ipv6 => 16,
-                    _ => unreachable!(),
-                },
-            );
-            nftnl::nftnl_sys::nftnl_set_set_u32(
-                set.set.as_ptr(),
-                nftnl::nftnl_sys::NFTNL_SET_FLAGS as u16,
-                nftnl::nftnl_sys::libc::NFT_SET_INTERVAL as u32,
-            );
-        }
-        Ok(set)
+/// The nftables key of a set of `family` addresses: nftables' TYPE_IPADDR
+/// (7) or TYPE_IP6ADDR (8) datatype and the address length in bytes.
+fn set_key(family: IpFamily) -> (u32, u32) {
+    match family {
+        IpFamily::V4 => (7, 4),
+        IpFamily::V6 => (8, 16),
     }
 }
 
-impl Drop for RawNftSet {
+/// A libnftnl object type that kernel replies can be parsed into.
+trait LibnftnlObject {
+    const ALLOC: unsafe extern "C" fn() -> *mut Self;
+    const FREE: unsafe extern "C" fn(*const Self);
+    const PARSE: unsafe extern "C" fn(*const libc::nlmsghdr, *mut Self) -> c_int;
+}
+
+impl LibnftnlObject for sys::nftnl_table {
+    const ALLOC: unsafe extern "C" fn() -> *mut Self = sys::nftnl_table_alloc;
+    const FREE: unsafe extern "C" fn(*const Self) = sys::nftnl_table_free;
+    const PARSE: unsafe extern "C" fn(*const libc::nlmsghdr, *mut Self) -> c_int =
+        sys::nftnl_table_nlmsg_parse;
+}
+
+impl LibnftnlObject for sys::nftnl_set {
+    const ALLOC: unsafe extern "C" fn() -> *mut Self = sys::nftnl_set_alloc;
+    const FREE: unsafe extern "C" fn(*const Self) = sys::nftnl_set_free;
+    const PARSE: unsafe extern "C" fn(*const libc::nlmsghdr, *mut Self) -> c_int =
+        sys::nftnl_set_nlmsg_parse;
+}
+
+/// An owned libnftnl object, freed on drop.
+struct NftObject<T: LibnftnlObject>(NonNull<T>);
+
+type NftTable = NftObject<sys::nftnl_table>;
+type NftSet = NftObject<sys::nftnl_set>;
+
+impl<T: LibnftnlObject> NftObject<T> {
+    fn new() -> io::Result<Self> {
+        NonNull::new(unsafe { (T::ALLOC)() })
+            .map(Self)
+            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+    }
+
+    fn parse(message: &NetlinkMessage<'_>) -> io::Result<Self> {
+        let object = Self::new()?;
+        if unsafe { (T::PARSE)(message.header(), object.as_ptr()) } < 0 {
+            return Err(invalid("libnftnl rejected an nftables reply"));
+        }
+        Ok(object)
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+
+impl<T: LibnftnlObject> Drop for NftObject<T> {
     fn drop(&mut self) {
-        unsafe { nftnl::nftnl_sys::nftnl_set_free(self.set.as_ptr()) };
+        unsafe { (T::FREE)(self.as_ptr()) };
     }
 }
 
-unsafe impl nftnl::NlMsg for RawNftSet {
-    unsafe fn write(&self, buf: *mut std::ffi::c_void, seq: u32, msg_type: nftnl::MsgType) {
-        use nftnl::nftnl_sys::{self as sys, libc};
-        let (message, flags) = match msg_type {
-            nftnl::MsgType::Add => (
+impl NftTable {
+    fn is_inet(&self, name: &CStr) -> bool {
+        unsafe {
+            let family = sys::nftnl_table_get_u32(self.as_ptr(), sys::NFTNL_TABLE_FAMILY as u16);
+            let found = sys::nftnl_table_get_str(self.as_ptr(), sys::NFTNL_TABLE_NAME as u16);
+            family == ProtoFamily::Inet as u32 && !found.is_null() && CStr::from_ptr(found) == name
+        }
+    }
+}
+
+impl NftSet {
+    /// The table and name that identify the set to queries and element
+    /// messages.
+    fn identity(target: &NftHealthySetTarget) -> Result<Self, PlatformError> {
+        let table = c_string(&target.table, "nft table")?;
+        let name = c_string(&target.name, "nft set")?;
+        let set = Self::new().map_err(nft_error)?;
+        unsafe {
+            sys::nftnl_set_set_u32(
+                set.as_ptr(),
+                sys::NFTNL_SET_FAMILY as u16,
+                ProtoFamily::Inet as u32,
+            );
+            sys::nftnl_set_set_str(set.as_ptr(), sys::NFTNL_SET_TABLE as u16, table.as_ptr());
+            sys::nftnl_set_set_str(set.as_ptr(), sys::NFTNL_SET_NAME as u16, name.as_ptr());
+        }
+        Ok(set)
+    }
+
+    /// The full definition of an interval set of `family` addresses.
+    fn definition(target: &NftHealthySetTarget, family: IpFamily) -> Result<Self, PlatformError> {
+        let set = Self::identity(target)?;
+        let (key_type, key_len) = set_key(family);
+        // Match nftnl's named-set builder. The kernel accepts a zero
+        // identifier for a named set, but requires the attribute to be
+        // present in this netlink creation path. Element messages identify
+        // the set by table and name and reject an NFTA_SET_ID attribute, so
+        // they use the bare identity.
+        for (attribute, value) in [
+            (sys::NFTNL_SET_ID, 0),
+            (sys::NFTNL_SET_FLAGS, libc::NFT_SET_INTERVAL as u32),
+            (sys::NFTNL_SET_KEY_TYPE, key_type),
+            (sys::NFTNL_SET_KEY_LEN, key_len),
+        ] {
+            unsafe { sys::nftnl_set_set_u32(set.as_ptr(), attribute as u16, value) };
+        }
+        Ok(set)
+    }
+
+    fn holds_intervals_of(&self, family: IpFamily) -> bool {
+        let get = |attribute: sys::nftnl_set_attr| unsafe {
+            sys::nftnl_set_get_u32(self.as_ptr(), attribute as u16)
+        };
+        (get(sys::NFTNL_SET_KEY_TYPE), get(sys::NFTNL_SET_KEY_LEN)) == set_key(family)
+            && get(sys::NFTNL_SET_FLAGS) & libc::NFT_SET_INTERVAL as u32 != 0
+    }
+
+    fn add_element(&mut self, key: &[u8], interval_end: bool) -> Result<(), PlatformError> {
+        let element = NonNull::new(unsafe { sys::nftnl_set_elem_alloc() })
+            .ok_or_else(|| nft_error("libnftnl failed to allocate a set element"))?;
+        unsafe {
+            sys::nftnl_set_elem_set(
+                element.as_ptr(),
+                sys::NFTNL_SET_ELEM_KEY as u16,
+                key.as_ptr().cast(),
+                key.len() as u32,
+            );
+            if interval_end {
+                sys::nftnl_set_elem_set_u32(
+                    element.as_ptr(),
+                    sys::NFTNL_SET_ELEM_FLAGS as u16,
+                    libc::NFT_SET_ELEM_INTERVAL_END as u32,
+                );
+            }
+            // The set takes ownership of the element.
+            sys::nftnl_set_elem_add(self.as_ptr(), element.as_ptr());
+        }
+        Ok(())
+    }
+}
+
+/// Writes the header of an nftables message about the inet family.
+unsafe fn nft_header(
+    buffer: *mut c_void,
+    sequence: u32,
+    kind: c_int,
+    flags: c_int,
+) -> *mut libc::nlmsghdr {
+    unsafe {
+        sys::nftnl_nlmsg_build_hdr(
+            buffer.cast(),
+            kind as u16,
+            ProtoFamily::Inet as u16,
+            flags as u16,
+            sequence,
+        )
+    }
+}
+
+unsafe impl nftnl::NlMsg for NftSet {
+    unsafe fn write(&self, buffer: *mut c_void, sequence: u32, message: MsgType) {
+        let (kind, flags) = match message {
+            // libnftnl uses APPEND for NEWSET.  EXCL is rejected by some
+            // kernels for named nft set updates even when the set does not
+            // exist yet.
+            MsgType::Add => (
                 libc::NFT_MSG_NEWSET,
-                libc::NLM_F_CREATE
-                    // libnftnl uses APPEND for NEWSET.  EXCL is rejected by
-                    // some kernels for named nft set updates even when the
-                    // set does not exist yet.
-                    | if self.exclusive { libc::NLM_F_APPEND } else { 0 }
-                    | libc::NLM_F_ACK,
+                libc::NLM_F_CREATE | libc::NLM_F_APPEND | libc::NLM_F_ACK,
             ),
-            nftnl::MsgType::Del => (libc::NFT_MSG_DELSET, libc::NLM_F_ACK),
+            MsgType::Del => (libc::NFT_MSG_DELSET, libc::NLM_F_ACK),
         };
         unsafe {
-            let header = sys::nftnl_nlmsg_build_hdr(
-                buf.cast(),
-                message as u16,
-                self.family as u16,
-                flags as u16,
-                seq,
-            );
-            sys::nftnl_set_nlmsg_build_payload(header, self.set.as_ptr());
+            let header = nft_header(buffer, sequence, kind, flags);
+            sys::nftnl_set_nlmsg_build_payload(header, self.as_ptr());
         }
     }
 }
 
-struct RawNftElements {
-    set: RawNftSet,
-    clear_all: bool,
+/// Interval elements of a healthy set, or a flush of all of them.
+struct NftElements {
+    set: NftSet,
+    flush: bool,
 }
 
-impl RawNftElements {
-    fn new(
-        target: &NftHealthySetTarget,
-        family: nftnl::ProtoFamily,
-        prefixes: &[IpNet],
-    ) -> Result<Self, PlatformError> {
-        use std::ffi::c_void;
-        let set = RawNftSet::for_elements(target, nftnl::ProtoFamily::Inet, family)?;
+impl NftElements {
+    fn new(target: &NftHealthySetTarget, prefixes: &[IpNet]) -> Result<Self, PlatformError> {
+        let mut set = NftSet::identity(target)?;
         for prefix in prefixes {
-            let family_matches = matches!(
-                (family, prefix),
-                (nftnl::ProtoFamily::Ipv4, IpNet::V4(_)) | (nftnl::ProtoFamily::Ipv6, IpNet::V6(_))
-            );
-            if !family_matches {
-                return Err(PlatformError::Command(format!(
-                    "{prefix} does not match nft set family"
-                )));
-            }
-            let (start, end) = interval_bounds(prefix).ok_or_else(|| {
-                PlatformError::Command(format!("{prefix} does not match nft set family"))
-            })?;
-            let element =
-                std::ptr::NonNull::new(unsafe { nftnl::nftnl_sys::nftnl_set_elem_alloc() })
-                    .ok_or_else(|| {
-                        PlatformError::Command("libnftnl failed to allocate element".into())
-                    })?;
-            let interval_end = if start == end {
-                None
-            } else {
-                Some(
-                    std::ptr::NonNull::new(unsafe { nftnl::nftnl_sys::nftnl_set_elem_alloc() })
-                        .ok_or_else(|| {
-                            PlatformError::Command("libnftnl failed to allocate element".into())
-                        })?,
-                )
-            };
-            unsafe {
-                nftnl::nftnl_sys::nftnl_set_elem_set(
-                    element.as_ptr(),
-                    nftnl::nftnl_sys::NFTNL_SET_ELEM_KEY as u16,
-                    start.as_ptr().cast::<c_void>(),
-                    start.len() as u32,
-                );
-                nftnl::nftnl_sys::nftnl_set_elem_add(set.set.as_ptr(), element.as_ptr());
-                if let Some(interval_end) = interval_end {
-                    nftnl::nftnl_sys::nftnl_set_elem_set(
-                        interval_end.as_ptr(),
-                        nftnl::nftnl_sys::NFTNL_SET_ELEM_KEY as u16,
-                        end.as_ptr().cast::<c_void>(),
-                        end.len() as u32,
-                    );
-                    nftnl::nftnl_sys::nftnl_set_elem_set_u32(
-                        interval_end.as_ptr(),
-                        nftnl::nftnl_sys::NFTNL_SET_ELEM_FLAGS as u16,
-                        nftnl::nftnl_sys::libc::NFT_SET_ELEM_INTERVAL_END as u32,
-                    );
-                    nftnl::nftnl_sys::nftnl_set_elem_add(set.set.as_ptr(), interval_end.as_ptr());
-                }
+            let (start, end) = interval_bounds(prefix);
+            set.add_element(&start, false)?;
+            // A whole-family interval wraps its end around to its start, and
+            // the start element alone then covers the address space.
+            if start != end {
+                set.add_element(&end, true)?;
             }
         }
-        Ok(Self {
-            set,
-            clear_all: false,
-        })
+        Ok(Self { set, flush: false })
     }
 
-    fn clear(target: &NftHealthySetTarget) -> Result<Self, PlatformError> {
+    fn flush(target: &NftHealthySetTarget) -> Result<Self, PlatformError> {
         Ok(Self {
-            set: RawNftSet::identity(target, nftnl::ProtoFamily::Inet)?,
-            clear_all: true,
+            set: NftSet::identity(target)?,
+            flush: true,
         })
     }
 }
 
-unsafe impl nftnl::NlMsg for RawNftElements {
-    unsafe fn write(&self, buf: *mut std::ffi::c_void, seq: u32, msg_type: nftnl::MsgType) {
-        use nftnl::nftnl_sys::{self as sys, libc};
-        let (message, flags) = match msg_type {
-            nftnl::MsgType::Add => (
+unsafe impl nftnl::NlMsg for NftElements {
+    unsafe fn write(&self, buffer: *mut c_void, sequence: u32, message: MsgType) {
+        let (kind, flags) = match message {
+            MsgType::Add => (
                 libc::NFT_MSG_NEWSETELEM,
                 libc::NLM_F_CREATE | libc::NLM_F_EXCL | libc::NLM_F_ACK,
             ),
-            nftnl::MsgType::Del if self.clear_all => (
+            MsgType::Del if self.flush => (
                 libc::NFT_MSG_DELSETELEM,
                 libc::NLM_F_ROOT | libc::NLM_F_MATCH | libc::NLM_F_ACK,
             ),
-            nftnl::MsgType::Del => (libc::NFT_MSG_DELSETELEM, libc::NLM_F_ACK),
+            MsgType::Del => (libc::NFT_MSG_DELSETELEM, libc::NLM_F_ACK),
         };
         unsafe {
-            let header = sys::nftnl_nlmsg_build_hdr(
-                buf.cast(),
-                message as u16,
-                self.set.family as u16,
-                flags as u16,
-                seq,
-            );
-            sys::nftnl_set_elems_nlmsg_build_payload(header, self.set.set.as_ptr());
+            let header = nft_header(buffer, sequence, kind, flags);
+            sys::nftnl_set_elems_nlmsg_build_payload(header, self.set.as_ptr());
         }
     }
 }
 
-fn interval_bounds(prefix: &IpNet) -> Option<(Vec<u8>, Vec<u8>)> {
+/// The `[start, end)` interval of `prefix` as nft set keys. The exclusive
+/// end of an interval reaching the top of the address space wraps to zero.
+fn interval_bounds(prefix: &IpNet) -> (Vec<u8>, Vec<u8>) {
     match prefix {
-        IpNet::V4(prefix) => {
-            let start = u32::from(prefix.network());
-            let host_bits = 32 - u32::from(prefix.prefix_len());
-            // nft interval end markers use an exclusive upper bound. A
-            // full-address-space interval wraps its upper bound to zero.
-            let size = if host_bits == 32 {
-                0
-            } else {
-                1_u32 << host_bits
-            };
-            let end = start.wrapping_add(size);
-            let start = start.to_be_bytes().to_vec();
-            let end = end.to_be_bytes().to_vec();
-            Some((start, end))
+        IpNet::V4(prefix) => (
+            prefix.network().octets().to_vec(),
+            u32::from(prefix.broadcast())
+                .wrapping_add(1)
+                .to_be_bytes()
+                .to_vec(),
+        ),
+        IpNet::V6(prefix) => (
+            prefix.network().octets().to_vec(),
+            u128::from(prefix.broadcast())
+                .wrapping_add(1)
+                .to_be_bytes()
+                .to_vec(),
+        ),
+    }
+}
+
+/// Sends one inet-family nftables GET request, about `set` if given, and
+/// passes each `reply_kind` message of the answer to `on_reply`.
+fn nft_query<T>(
+    kind: c_int,
+    flags: c_int,
+    set: Option<&NftSet>,
+    reply_kind: c_int,
+    mut on_reply: impl FnMut(&NetlinkMessage<'_>) -> io::Result<ControlFlow<T>>,
+) -> Result<Reply<T>, PlatformError> {
+    let mut socket = NetfilterSocket::open().map_err(nft_error)?;
+    // `u32` storage keeps the header aligned for libmnl.
+    let mut buffer = vec![0_u32; nftnl::nft_nlmsg_maxsize() as usize / 4];
+    let request = unsafe {
+        let header = nft_header(
+            buffer.as_mut_ptr().cast(),
+            socket.next_sequence(),
+            kind,
+            flags,
+        );
+        if let Some(set) = set {
+            sys::nftnl_set_nlmsg_build_payload(header, set.as_ptr());
         }
-        IpNet::V6(prefix) => {
-            let start = u128::from(prefix.network());
-            let host_bits = 128 - u32::from(prefix.prefix_len());
-            let size = if host_bits == 128 {
-                0
+        std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), (*header).nlmsg_len as usize)
+    };
+    let reply_kind = ((libc::NFNL_SUBSYS_NFTABLES << 8) | reply_kind) as u16;
+    socket
+        .exchange(request, |message| {
+            if message.kind() == reply_kind {
+                on_reply(message)
             } else {
-                1_u128 << host_bits
-            };
-            let end = start.wrapping_add(size);
-            Some((start.to_be_bytes().to_vec(), end.to_be_bytes().to_vec()))
+                Ok(ControlFlow::Continue(()))
+            }
+        })
+        .map_err(nft_error)
+}
+
+/// Creates the inet table of `target` unless it exists. The operator owns
+/// it, so an existing table is used as it is.
+fn ensure_table(target: &NftHealthySetTarget) -> Result<(), PlatformError> {
+    let name = c_string(&target.table, "nft table")?;
+    let reply = nft_query(
+        libc::NFT_MSG_GETTABLE,
+        libc::NLM_F_DUMP | libc::NLM_F_ACK,
+        None,
+        libc::NFT_MSG_NEWTABLE,
+        |message| {
+            Ok(if NftTable::parse(message)?.is_inet(&name) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    )?;
+    match reply {
+        Reply::Stopped(()) => Ok(()),
+        Reply::Ended(0 | libc::ENOENT) => {
+            let mut batch = Batch::new();
+            batch.add(&Table::new(&name, ProtoFamily::Inet), MsgType::Add);
+            send_nft_batch(batch.finalize()).map_err(|error| {
+                PlatformError::Command(format!("creating nft table {}: {error}", target.table))
+            })
         }
+        Reply::Ended(errno) => Err(PlatformError::Command(format!(
+            "querying nft table {} failed with errno {errno}",
+            target.table
+        ))),
+    }
+}
+
+/// The kernel's definition of the set `target`, if it exists.
+fn query_set(target: &NftHealthySetTarget) -> Result<Option<NftSet>, PlatformError> {
+    let reply = nft_query(
+        libc::NFT_MSG_GETSET,
+        libc::NLM_F_ACK,
+        Some(&NftSet::identity(target)?),
+        libc::NFT_MSG_NEWSET,
+        |message| NftSet::parse(message).map(ControlFlow::Break),
+    )?;
+    match reply {
+        Reply::Stopped(set) => Ok(Some(set)),
+        Reply::Ended(0 | libc::ENOENT) => Ok(None),
+        Reply::Ended(errno) => Err(PlatformError::Command(format!(
+            "querying nft set {}:{} failed with errno {errno}",
+            target.table, target.name
+        ))),
     }
 }
 
@@ -337,235 +383,28 @@ fn prefix_set_delta(committed: &HashSet<IpNet>, desired: &HashSet<IpNet>) -> Pre
 }
 
 pub struct HealthyRouteSetManager {
-    targets: NftHealthySetTargets,
-    committed_v4: HashSet<IpNet>,
-    committed_v6: HashSet<IpNet>,
+    sets: Vec<HealthySet>,
+    destroy_set: bool,
+    destroy_table: bool,
 }
 
-struct SetMetadata {
-    flags: u32,
-    key_type: u32,
-    key_len: u32,
+/// A configured healthy set and the prefixes last committed to it.
+struct HealthySet {
+    target: NftHealthySetTarget,
+    family: IpFamily,
+    committed: HashSet<IpNet>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum NftMessageAction {
-    Ignore,
-    Create,
-    Parse,
-    Complete,
-    Error(i32),
-}
-
-fn classify_nft_table_message(message_type: u16, error: Option<i32>) -> NftMessageAction {
-    if message_type == nftnl::nftnl_sys::libc::NLMSG_ERROR as u16 {
-        return match error {
-            Some(0) => NftMessageAction::Ignore,
-            Some(error) if error == -nftnl::nftnl_sys::libc::ENOENT => NftMessageAction::Create,
-            Some(error) => NftMessageAction::Error(error),
-            None => NftMessageAction::Ignore,
-        };
-    }
-    if message_type == nftnl::nftnl_sys::libc::NLMSG_DONE as u16 {
-        return NftMessageAction::Create;
-    }
-    if message_type == nftnl::nftnl_sys::libc::NFT_MSG_NEWTABLE as u16 {
-        return NftMessageAction::Parse;
-    }
-    NftMessageAction::Ignore
-}
-
-fn classify_nft_set_message(message_type: u16, error: Option<i32>) -> NftMessageAction {
-    if message_type == nftnl::nftnl_sys::libc::NLMSG_ERROR as u16 {
-        return match error {
-            Some(0) => NftMessageAction::Complete,
-            Some(value) if value == -nftnl::nftnl_sys::libc::ENOENT => NftMessageAction::Complete,
-            Some(value) => NftMessageAction::Error(value),
-            None => NftMessageAction::Ignore,
-        };
-    }
-    if message_type == nftnl::nftnl_sys::libc::NLMSG_DONE as u16 {
-        return NftMessageAction::Complete;
-    }
-    if message_type == nftnl::nftnl_sys::libc::NFT_MSG_NEWSET as u16 {
-        return NftMessageAction::Parse;
-    }
-    NftMessageAction::Ignore
-}
-
-fn ensure_nft_table(target: &NftHealthySetTarget) -> Result<(), PlatformError> {
-    use std::ffi::{CStr, CString, c_char};
-    use std::mem::size_of;
-
-    let expected_name = CString::new(target.table.as_str())
-        .map_err(|_| PlatformError::Command("nft table contains NUL".into()))?;
-    let mut request = vec![0_u8; nftnl::nft_nlmsg_maxsize() as usize];
-    let header = unsafe {
-        nftnl::nftnl_sys::nftnl_nlmsg_build_hdr(
-            request.as_mut_ptr().cast::<c_char>(),
-            nftnl::nftnl_sys::libc::NFT_MSG_GETTABLE as u16,
-            nftnl::ProtoFamily::Inet as u16,
-            (nftnl::nftnl_sys::libc::NLM_F_ROOT
-                | nftnl::nftnl_sys::libc::NLM_F_MATCH
-                | nftnl::nftnl_sys::libc::NLM_F_ACK) as u16,
-            1,
-        )
-    };
-    let length = unsafe { (*header).nlmsg_len as usize };
-    let socket = mnl::Socket::new(mnl::Bus::Netfilter).map_err(netlink_error)?;
-    socket.send(&request[..length]).map_err(netlink_error)?;
-    let mut buffer = vec![0_u8; nftnl::nft_nlmsg_maxsize() as usize];
-    loop {
-        for message in socket.recv(&mut buffer).map_err(netlink_error)? {
-            let message = message.map_err(netlink_error)?;
-            let header = message.as_ptr().cast::<nftnl::nftnl_sys::libc::nlmsghdr>();
-            let message_type = unsafe { (*header).nlmsg_type & 0xff };
-            let error =
-                (message_type == nftnl::nftnl_sys::libc::NLMSG_ERROR as u16).then(|| unsafe {
-                    std::ptr::read_unaligned(
-                        message
-                            .as_ptr()
-                            .add(size_of::<nftnl::nftnl_sys::libc::nlmsghdr>())
-                            .cast::<i32>(),
-                    )
-                });
-            match classify_nft_table_message(message_type, error) {
-                NftMessageAction::Ignore => continue,
-                NftMessageAction::Create => {
-                    return create_nft_table(target, expected_name.as_c_str());
-                }
-                NftMessageAction::Error(error) => {
-                    return Err(PlatformError::Command(format!(
-                        "querying nft table {} failed with errno {}",
-                        target.table, -error
-                    )));
-                }
-                NftMessageAction::Parse => {}
-                NftMessageAction::Complete => unreachable!(),
-            }
-            let parsed = std::ptr::NonNull::new(unsafe { nftnl::nftnl_sys::nftnl_table_alloc() })
-                .ok_or_else(|| {
-                PlatformError::Command("libnftnl failed to allocate table".into())
-            })?;
-            let matches = unsafe {
-                let rc = nftnl::nftnl_sys::nftnl_table_nlmsg_parse(header, parsed.as_ptr());
-                if rc < 0 {
-                    nftnl::nftnl_sys::nftnl_table_free(parsed.as_ptr());
-                    return Err(PlatformError::Command(format!(
-                        "parsing nft table {} failed with code {rc}",
-                        target.table
-                    )));
-                }
-                let family = nftnl::nftnl_sys::nftnl_table_get_u32(
-                    parsed.as_ptr(),
-                    nftnl::nftnl_sys::NFTNL_TABLE_FAMILY as u16,
-                );
-                let name = nftnl::nftnl_sys::nftnl_table_get_str(
-                    parsed.as_ptr(),
-                    nftnl::nftnl_sys::NFTNL_TABLE_NAME as u16,
-                );
-                family == nftnl::ProtoFamily::Inet as u32
-                    && !name.is_null()
-                    && CStr::from_ptr(name) == expected_name.as_c_str()
-            };
-            unsafe { nftnl::nftnl_sys::nftnl_table_free(parsed.as_ptr()) };
-            if matches {
-                return Ok(());
-            }
-        }
-    }
-}
-
-fn create_nft_table(
-    target: &NftHealthySetTarget,
-    table_name: &std::ffi::CStr,
-) -> Result<(), PlatformError> {
-    let table = nftnl::Table::new(table_name, nftnl::ProtoFamily::Inet);
-    let mut batch = nftnl::Batch::new();
-    batch.add(&table, nftnl::MsgType::Add);
-    send_nft_batch(batch.finalize()).map_err(|error| {
-        PlatformError::Command(format!("creating nft table {}: {error}", target.table))
-    })
-}
-
-fn query_healthy_set(target: &NftHealthySetTarget) -> Result<Option<SetMetadata>, PlatformError> {
-    use std::{mem::size_of, os::raw::c_char, ptr};
-
-    let set = RawNftSet::identity(target, nftnl::ProtoFamily::Inet)?;
-    let mut request = vec![0_u8; nftnl::nft_nlmsg_maxsize() as usize];
-    let header = unsafe {
-        nftnl::nftnl_sys::nftnl_nlmsg_build_hdr(
-            request.as_mut_ptr().cast::<c_char>(),
-            nftnl::nftnl_sys::libc::NFT_MSG_GETSET as u16,
-            nftnl::ProtoFamily::Inet as u16,
-            (nftnl::nftnl_sys::libc::NLM_F_REQUEST | nftnl::nftnl_sys::libc::NLM_F_ACK) as u16,
-            1,
-        )
-    };
-    unsafe { nftnl::nftnl_sys::nftnl_set_nlmsg_build_payload(header, set.set.as_ptr()) };
-    let length = unsafe { (*header).nlmsg_len as usize };
-    let socket = mnl::Socket::new(mnl::Bus::Netfilter).map_err(netlink_error)?;
-    socket.send(&request[..length]).map_err(netlink_error)?;
-    let mut buffer = vec![0_u8; nftnl::nft_nlmsg_maxsize() as usize];
-    loop {
-        for message in socket.recv(&mut buffer).map_err(netlink_error)? {
-            let message = message.map_err(netlink_error)?;
-            let header = message.as_ptr().cast::<nftnl::nftnl_sys::libc::nlmsghdr>();
-            let message_type = unsafe { (*header).nlmsg_type & 0xff };
-            let error =
-                (message_type == nftnl::nftnl_sys::libc::NLMSG_ERROR as u16).then(|| unsafe {
-                    ptr::read_unaligned(
-                        message
-                            .as_ptr()
-                            .add(size_of::<nftnl::nftnl_sys::libc::nlmsghdr>())
-                            .cast::<i32>(),
-                    )
-                });
-            match classify_nft_set_message(message_type, error) {
-                NftMessageAction::Ignore => continue,
-                NftMessageAction::Complete => return Ok(None),
-                NftMessageAction::Error(error) => {
-                    return Err(PlatformError::Command(format!(
-                        "querying nft set {}:{} failed with errno {}",
-                        target.table, target.name, -error
-                    )));
-                }
-                NftMessageAction::Parse => {}
-                NftMessageAction::Create => unreachable!(),
-            }
-            if message_type == nftnl::nftnl_sys::libc::NFT_MSG_NEWSET as u16 {
-                let parsed = std::ptr::NonNull::new(unsafe { nftnl::nftnl_sys::nftnl_set_alloc() })
-                    .ok_or_else(|| {
-                        PlatformError::Command("libnftnl failed to allocate set".into())
-                    })?;
-                let result = unsafe {
-                    let rc = nftnl::nftnl_sys::nftnl_set_nlmsg_parse(header, parsed.as_ptr());
-                    if rc < 0 {
-                        Err(PlatformError::Command(format!(
-                            "parsing nft set {}:{} failed with code {rc}",
-                            target.table, target.name
-                        )))
-                    } else {
-                        Ok(SetMetadata {
-                            flags: nftnl::nftnl_sys::nftnl_set_get_u32(
-                                parsed.as_ptr(),
-                                nftnl::nftnl_sys::NFTNL_SET_FLAGS as u16,
-                            ),
-                            key_type: nftnl::nftnl_sys::nftnl_set_get_u32(
-                                parsed.as_ptr(),
-                                nftnl::nftnl_sys::NFTNL_SET_KEY_TYPE as u16,
-                            ),
-                            key_len: nftnl::nftnl_sys::nftnl_set_get_u32(
-                                parsed.as_ptr(),
-                                nftnl::nftnl_sys::NFTNL_SET_KEY_LEN as u16,
-                            ),
-                        })
-                    }
-                };
-                unsafe { nftnl::nftnl_sys::nftnl_set_free(parsed.as_ptr()) };
-                return result.map(Some);
-            }
-        }
+impl HealthySet {
+    /// The change that brings this set to the `desired` prefixes of its
+    /// family.
+    fn delta(&self, desired: &HashSet<IpNet>) -> PrefixSetDelta {
+        let desired = desired
+            .iter()
+            .copied()
+            .filter(|prefix| IpFamily::of(prefix.addr()) == self.family)
+            .collect();
+        prefix_set_delta(&self.committed, &desired)
     }
 }
 
@@ -574,71 +413,67 @@ impl HealthyRouteSetManager {
         if targets.v4.is_none() && targets.v6.is_none() {
             return Ok(None);
         }
-        let mut manager = Self {
-            targets,
-            committed_v4: HashSet::new(),
-            committed_v6: HashSet::new(),
-        };
+        let mut manager = Self::new(targets);
         manager.initialize()?;
         Ok(Some(manager))
     }
 
-    fn clear_all_elements(&mut self) -> Result<(), PlatformError> {
-        let mut batch = nftnl::Batch::new();
-        for target in [self.targets.v4.as_ref(), self.targets.v6.as_ref()]
+    fn new(targets: NftHealthySetTargets) -> Self {
+        let NftHealthySetTargets {
+            v4,
+            v6,
+            destroy_set,
+            destroy_table,
+        } = targets;
+        let sets = [(v4, IpFamily::V4), (v6, IpFamily::V6)]
             .into_iter()
-            .flatten()
-        {
-            batch.add(&RawNftElements::clear(target)?, nftnl::MsgType::Del);
+            .filter_map(|(target, family)| {
+                Some(HealthySet {
+                    target: target?,
+                    family,
+                    committed: HashSet::new(),
+                })
+            })
+            .collect();
+        Self {
+            sets,
+            destroy_set,
+            destroy_table,
+        }
+    }
+
+    fn clear_all_elements(&mut self) -> Result<(), PlatformError> {
+        let mut batch = Batch::new();
+        for set in &self.sets {
+            batch.add(&NftElements::flush(&set.target)?, MsgType::Del);
         }
         send_nft_batch(batch.finalize())?;
-        self.committed_v4.clear();
-        self.committed_v6.clear();
+        for set in &mut self.sets {
+            set.committed.clear();
+        }
         Ok(())
     }
 
     fn initialize(&mut self) -> Result<(), PlatformError> {
-        let mut batch = nftnl::Batch::new();
-        let mut changed = false;
-        for (target, family) in [
-            (self.targets.v4.as_ref(), nftnl::ProtoFamily::Ipv4),
-            (self.targets.v6.as_ref(), nftnl::ProtoFamily::Ipv6),
-        ] {
-            if let Some(target) = target {
-                ensure_nft_table(target)?;
-                match query_healthy_set(target)? {
-                    None => {
-                        batch.add(
-                            &RawNftSet::new(target, nftnl::ProtoFamily::Inet, family)?,
-                            nftnl::MsgType::Add,
-                        );
-                        changed = true;
-                    }
-                    Some(metadata) => {
-                        let expected_type = if family == nftnl::ProtoFamily::Ipv4 {
-                            7
-                        } else {
-                            8
-                        };
-                        let expected_len = if family == nftnl::ProtoFamily::Ipv4 {
-                            4
-                        } else {
-                            16
-                        };
-                        if metadata.key_type != expected_type
-                            || metadata.key_len != expected_len
-                            || metadata.flags & nftnl::nftnl_sys::libc::NFT_SET_INTERVAL as u32 == 0
-                        {
-                            return Err(PlatformError::Command(format!(
-                                "nft set {}:{} has incompatible type or flags",
-                                target.table, target.name
-                            )));
-                        }
-                    }
+        let mut missing = Vec::new();
+        for set in &self.sets {
+            ensure_table(&set.target)?;
+            match query_set(&set.target)? {
+                None => missing.push(NftSet::definition(&set.target, set.family)?),
+                Some(existing) if existing.holds_intervals_of(set.family) => {}
+                Some(_) => {
+                    return Err(PlatformError::Command(format!(
+                        "nft set {}:{} has incompatible type or flags",
+                        set.target.table, set.target.name
+                    )));
                 }
             }
         }
-        if changed {
+        if !missing.is_empty() {
+            let mut batch = Batch::new();
+            for set in &missing {
+                batch.add(set, MsgType::Add);
+            }
             send_nft_batch(batch.finalize()).map_err(|error| {
                 PlatformError::Command(format!("creating healthy nft set: {error}"))
             })?;
@@ -646,62 +481,32 @@ impl HealthyRouteSetManager {
         // Startup is a full refresh boundary: do not carry stale elements
         // across daemon lifetimes. The current health snapshot is reconciled
         // by the caller after initialization completes.
-        self.clear_all_elements()?;
-        Ok(())
+        self.clear_all_elements()
     }
 
     pub fn reconcile(&mut self, desired: &HashSet<IpNet>) -> Result<(), PlatformError> {
-        let desired_v4 = desired
-            .iter()
-            .filter(|prefix| prefix.addr().is_ipv4())
-            .copied()
-            .collect::<HashSet<_>>();
-        let desired_v6 = desired
-            .iter()
-            .filter(|prefix| prefix.addr().is_ipv6())
-            .copied()
-            .collect::<HashSet<_>>();
-        let delta_v4 = prefix_set_delta(&self.committed_v4, &desired_v4);
-        let delta_v6 = prefix_set_delta(&self.committed_v6, &desired_v6);
-        let mut batch = nftnl::Batch::new();
-        if let Some(target) = self.targets.v4.as_ref() {
-            if !delta_v4.remove.is_empty() {
-                batch.add(
-                    &RawNftElements::new(target, nftnl::ProtoFamily::Ipv4, &delta_v4.remove)?,
-                    nftnl::MsgType::Del,
-                );
+        let mut batch = Batch::new();
+        let mut deltas = Vec::with_capacity(self.sets.len());
+        for set in &self.sets {
+            let delta = set.delta(desired);
+            if !delta.remove.is_empty() {
+                batch.add(&NftElements::new(&set.target, &delta.remove)?, MsgType::Del);
             }
-            if !delta_v4.add.is_empty() {
-                batch.add(
-                    &RawNftElements::new(target, nftnl::ProtoFamily::Ipv4, &delta_v4.add)?,
-                    nftnl::MsgType::Add,
-                );
+            if !delta.add.is_empty() {
+                batch.add(&NftElements::new(&set.target, &delta.add)?, MsgType::Add);
             }
+            deltas.push(delta);
         }
-        if let Some(target) = self.targets.v6.as_ref() {
-            if !delta_v6.remove.is_empty() {
-                batch.add(
-                    &RawNftElements::new(target, nftnl::ProtoFamily::Ipv6, &delta_v6.remove)?,
-                    nftnl::MsgType::Del,
-                );
-            }
-            if !delta_v6.add.is_empty() {
-                batch.add(
-                    &RawNftElements::new(target, nftnl::ProtoFamily::Ipv6, &delta_v6.add)?,
-                    nftnl::MsgType::Add,
-                );
-            }
-        }
-        if delta_v4.add.is_empty()
-            && delta_v4.remove.is_empty()
-            && delta_v6.add.is_empty()
-            && delta_v6.remove.is_empty()
+        if deltas
+            .iter()
+            .all(|delta| delta.add.is_empty() && delta.remove.is_empty())
         {
             return Ok(());
         }
         send_nft_batch(batch.finalize())?;
-        self.committed_v4 = delta_v4.desired;
-        self.committed_v6 = delta_v6.desired;
+        for (set, delta) in self.sets.iter_mut().zip(deltas) {
+            set.committed = delta.desired;
+        }
         Ok(())
     }
 }
@@ -712,36 +517,25 @@ impl Drop for HealthyRouteSetManager {
             tracing::warn!("failed to clear healthy nft set elements during shutdown");
             return;
         }
-        let mut batch = nftnl::Batch::new();
-        if self.targets.destroy_set
-            && let Some(target) = self.targets.v4.as_ref()
-            && let Ok(set) =
-                RawNftSet::new(target, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Ipv4)
-        {
-            batch.add(&set, nftnl::MsgType::Del);
-        }
-        if self.targets.destroy_set
-            && let Some(target) = self.targets.v6.as_ref()
-            && let Ok(set) =
-                RawNftSet::new(target, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Ipv6)
-        {
-            batch.add(&set, nftnl::MsgType::Del);
-        }
-        if self.targets.destroy_set
-            && let Err(error) = send_nft_batch(batch.finalize())
-        {
-            tracing::warn!(error = %error, "failed to delete configured healthy nft set");
-        }
-        if self.targets.destroy_table {
-            let mut table_names = HashSet::new();
-            for target in [self.targets.v4.as_ref(), self.targets.v6.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                table_names.insert(target.table.clone());
+        if self.destroy_set {
+            let mut batch = Batch::new();
+            for set in &self.sets {
+                if let Ok(definition) = NftSet::definition(&set.target, set.family) {
+                    batch.add(&definition, MsgType::Del);
+                }
             }
-            for table_name in table_names {
-                if let Err(error) = delete_nft_tables(&table_name, &[nftnl::ProtoFamily::Inet]) {
+            if let Err(error) = send_nft_batch(batch.finalize()) {
+                tracing::warn!(error = %error, "failed to delete configured healthy nft set");
+            }
+        }
+        if self.destroy_table {
+            let tables = self
+                .sets
+                .iter()
+                .map(|set| set.target.table.as_str())
+                .collect::<BTreeSet<_>>();
+            for table in tables {
+                if let Err(error) = delete_nft_tables(table, &INET) {
                     tracing::warn!(error = %error, "failed to delete configured nft table");
                 }
             }
@@ -752,29 +546,31 @@ impl Drop for HealthyRouteSetManager {
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod tests {
+    use super::super::nft::{RuleExt, add_base_chain, batch_digest};
     use super::*;
     use crate::platform::effective_uid;
-    use std::ffi::CString;
+    use nftnl::{ChainType, Hook, Rule};
+    use std::net::Ipv4Addr;
 
     #[test]
     fn interval_bounds_use_exclusive_endpoints_and_wrap_at_the_limit() {
         let v4: IpNet = "192.168.191.1/32".parse().unwrap();
-        let (v4_start, v4_end) = interval_bounds(&v4).unwrap();
+        let (v4_start, v4_end) = interval_bounds(&v4);
         assert_eq!(v4_start, [192, 168, 191, 1]);
         assert_eq!(v4_end, [192, 168, 191, 2]);
 
         let v4_max: IpNet = "255.255.255.255/32".parse().unwrap();
-        let (v4_max_start, v4_max_end) = interval_bounds(&v4_max).unwrap();
+        let (v4_max_start, v4_max_end) = interval_bounds(&v4_max);
         assert_eq!(v4_max_start, [255, 255, 255, 255]);
         assert_eq!(v4_max_end, [0, 0, 0, 0]);
 
         let v4_all: IpNet = "0.0.0.0/0".parse().unwrap();
-        let (v4_all_start, v4_all_end) = interval_bounds(&v4_all).unwrap();
+        let (v4_all_start, v4_all_end) = interval_bounds(&v4_all);
         assert_eq!(v4_all_start, [0, 0, 0, 0]);
         assert_eq!(v4_all_end, [0, 0, 0, 0]);
 
         let v6: IpNet = "2001:db8::1/128".parse().unwrap();
-        let (v6_start, v6_end) = interval_bounds(&v6).unwrap();
+        let (v6_start, v6_end) = interval_bounds(&v6);
         assert_eq!(
             v6_start,
             [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,]
@@ -785,14 +581,14 @@ mod tests {
         );
 
         let v6_all: IpNet = "::/0".parse().unwrap();
-        let (v6_all_start, v6_all_end) = interval_bounds(&v6_all).unwrap();
+        let (v6_all_start, v6_all_end) = interval_bounds(&v6_all);
         assert_eq!(v6_all_start, [0; 16]);
         assert_eq!(v6_all_end, [0; 16]);
 
         let v6_max: IpNet = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"
             .parse()
             .unwrap();
-        let (v6_max_start, v6_max_end) = interval_bounds(&v6_max).unwrap();
+        let (v6_max_start, v6_max_end) = interval_bounds(&v6_max);
         assert_eq!(v6_max_start, [0xff; 16]);
         assert_eq!(v6_max_end, [0; 16]);
     }
@@ -874,186 +670,69 @@ mod tests {
     }
 
     #[test]
-    fn nft_netlink_message_classifiers_cover_terminal_and_ignored_messages() {
-        let error = nftnl::nftnl_sys::libc::NLMSG_ERROR as u16;
-        let done = nftnl::nftnl_sys::libc::NLMSG_DONE as u16;
-        assert_eq!(
-            classify_nft_table_message(error, Some(0)),
-            NftMessageAction::Ignore
-        );
-        assert_eq!(
-            classify_nft_table_message(error, Some(-nftnl::nftnl_sys::libc::ENOENT)),
-            NftMessageAction::Create
-        );
-        assert_eq!(
-            classify_nft_table_message(error, Some(-libc::EPERM)),
-            NftMessageAction::Error(-libc::EPERM)
-        );
-        assert_eq!(
-            classify_nft_table_message(error, None),
-            NftMessageAction::Ignore
-        );
-        assert_eq!(
-            classify_nft_table_message(done, None),
-            NftMessageAction::Create
-        );
-        assert_eq!(
-            classify_nft_table_message(nftnl::nftnl_sys::libc::NFT_MSG_NEWTABLE as u16, None),
-            NftMessageAction::Parse
-        );
-        assert_eq!(
-            classify_nft_table_message(0xffff, None),
-            NftMessageAction::Ignore
-        );
-
-        let classify = classify_nft_set_message;
-        assert_eq!(classify(error, Some(0)), NftMessageAction::Complete);
-        assert_eq!(
-            classify(error, Some(-nftnl::nftnl_sys::libc::ENOENT)),
-            NftMessageAction::Complete
-        );
-        assert_eq!(
-            classify(error, Some(-libc::EINVAL)),
-            NftMessageAction::Error(-libc::EINVAL)
-        );
-        assert_eq!(classify(error, None), NftMessageAction::Ignore);
-        assert_eq!(classify(done, None), NftMessageAction::Complete);
-        assert_eq!(
-            classify_nft_set_message(nftnl::nftnl_sys::libc::NFT_MSG_NEWSET as u16, None),
-            NftMessageAction::Parse
-        );
-        assert_eq!(
-            classify_nft_set_message(0xffff, None),
-            NftMessageAction::Ignore
-        );
+    fn healthy_set_messages_reject_nul_in_identifiers_before_kernel_io() {
+        for target in [("bad\0table", "healthy"), ("router", "bad\0name")] {
+            let target = NftHealthySetTarget {
+                table: target.0.into(),
+                name: target.1.into(),
+            };
+            assert!(NftSet::definition(&target, IpFamily::V4).is_err());
+            assert!(NftElements::new(&target, &[]).is_err());
+            assert!(NftElements::flush(&target).is_err());
+        }
     }
 
     #[test]
-    fn healthy_set_netlink_builders_cover_families_and_invalid_identifiers() {
+    fn healthy_set_messages_are_pinned_to_their_netlink_transactions() {
         let v4 = NftHealthySetTarget {
-            table: "tinect".into(),
+            table: "router".into(),
             name: "healthy_v4".into(),
         };
         let v6 = NftHealthySetTarget {
-            table: "tinect".into(),
+            table: "router".into(),
             name: "healthy_v6".into(),
         };
-        RawNftSet::identity(&v4, nftnl::ProtoFamily::Inet).unwrap();
-        RawNftSet::new(&v4, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Ipv4).unwrap();
-        RawNftSet::for_elements(&v4, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Ipv4).unwrap();
-        RawNftSet::new(&v6, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Ipv6).unwrap();
-        RawNftSet::for_elements(&v6, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Ipv6).unwrap();
-        assert!(RawNftSet::new(&v4, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Inet).is_err());
-        assert!(
-            RawNftSet::for_elements(&v4, nftnl::ProtoFamily::Inet, nftnl::ProtoFamily::Inet)
-                .is_err()
+        let mut sets = Batch::new();
+        for message in [MsgType::Add, MsgType::Del] {
+            sets.add(&NftSet::definition(&v4, IpFamily::V4).unwrap(), message);
+            sets.add(&NftSet::definition(&v6, IpFamily::V6).unwrap(), message);
+        }
+        assert_eq!(
+            batch_digest(sets),
+            "9293095b01ae99755f7625000ed2666e81a0868b22f8295ae11b6e7dba74bb37"
         );
 
-        RawNftElements::new(
-            &v4,
-            nftnl::ProtoFamily::Ipv4,
-            &["192.0.2.0/24".parse().unwrap()],
-        )
-        .unwrap();
-        RawNftElements::new(
-            &v6,
-            nftnl::ProtoFamily::Ipv6,
-            &["2001:db8::/32".parse().unwrap()],
-        )
-        .unwrap();
-        assert!(
-            RawNftElements::new(
-                &v4,
-                nftnl::ProtoFamily::Ipv4,
-                &["2001:db8::/32".parse().unwrap()],
-            )
-            .is_err()
+        // Whole-family and top-of-space prefixes wrap their interval end, so
+        // the first has no end element and the second ends at zero.
+        let prefixes = |prefixes: &[&str]| {
+            prefixes
+                .iter()
+                .map(|prefix| prefix.parse().unwrap())
+                .collect::<Vec<IpNet>>()
+        };
+        let v4_prefixes = prefixes(&[
+            "192.0.2.0/24",
+            "192.0.2.1/32",
+            "0.0.0.0/0",
+            "255.255.255.255/32",
+        ]);
+        let v6_prefixes = prefixes(&[
+            "2001:db8::/32",
+            "::/0",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+        ]);
+        let mut elements = Batch::new();
+        for (target, prefixes) in [(&v4, &v4_prefixes), (&v6, &v6_prefixes)] {
+            let changes = NftElements::new(target, prefixes).unwrap();
+            elements.add(&changes, MsgType::Del);
+            elements.add(&changes, MsgType::Add);
+        }
+        elements.add(&NftElements::flush(&v4).unwrap(), MsgType::Del);
+        elements.add(&NftElements::flush(&v6).unwrap(), MsgType::Del);
+        assert_eq!(
+            batch_digest(elements),
+            "6119c6d8a6b52e53602125e77217b8b40d7542878a4c362f36d2c2e6d02f258b"
         );
-        RawNftElements::clear(&v4).unwrap();
-        assert!(
-            RawNftSet::identity(
-                &NftHealthySetTarget {
-                    table: "bad\0table".into(),
-                    name: "healthy".into(),
-                },
-                nftnl::ProtoFamily::Inet,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn nft_raw_messages_cover_interval_and_destroy_paths_without_kernel_io() {
-        use nftnl::{Batch, MsgType, ProtoFamily};
-
-        let target = NftHealthySetTarget {
-            table: "tinect".into(),
-            name: "healthy".into(),
-        };
-        let mut identity = RawNftSet::identity(&target, ProtoFamily::Inet).unwrap();
-        identity.exclusive = false;
-        let named_v4 = RawNftSet::new(&target, ProtoFamily::Inet, ProtoFamily::Ipv4).unwrap();
-        let elements_v4 = RawNftElements::new(
-            &target,
-            ProtoFamily::Ipv4,
-            &[
-                "192.0.2.0/24".parse().unwrap(),
-                "192.0.2.1/32".parse().unwrap(),
-            ],
-        )
-        .unwrap();
-        let elements_v6 = RawNftElements::new(
-            &target,
-            ProtoFamily::Ipv6,
-            &["2001:db8::1/128".parse().unwrap()],
-        )
-        .unwrap();
-        let clear = RawNftElements::clear(&target).unwrap();
-
-        let mut batch = Batch::new();
-        batch.add(&identity, MsgType::Add);
-        batch.add(&identity, MsgType::Del);
-        batch.add(&named_v4, MsgType::Add);
-        batch.add(&named_v4, MsgType::Del);
-        batch.add(&elements_v4, MsgType::Add);
-        batch.add(&elements_v4, MsgType::Del);
-        batch.add(&elements_v6, MsgType::Add);
-        batch.add(&clear, MsgType::Del);
-        let finalized = batch.finalize();
-        assert!(!finalized.sequence_numbers().collect::<Vec<_>>().is_empty());
-    }
-
-    #[test]
-    fn nft_set_builders_reject_nul_in_set_names() {
-        let bad_name = NftHealthySetTarget {
-            table: "tinect".into(),
-            name: "bad\0name".into(),
-        };
-        assert!(RawNftSet::identity(&bad_name, nftnl::ProtoFamily::Inet).is_err());
-        assert!(RawNftElements::clear(&bad_name).is_err());
-    }
-
-    #[test]
-    fn nft_elements_builder_encodes_default_route_without_interval_end() {
-        let target = NftHealthySetTarget {
-            table: "tinect".into(),
-            name: "healthy".into(),
-        };
-        // A default-route interval wraps its exclusive upper bound to zero,
-        // so the start marker alone represents the whole address space and no
-        // interval-end element is emitted.
-        RawNftElements::new(
-            &target,
-            nftnl::ProtoFamily::Ipv4,
-            &["0.0.0.0/0".parse().unwrap()],
-        )
-        .unwrap();
-        RawNftElements::new(
-            &target,
-            nftnl::ProtoFamily::Ipv6,
-            &["::/0".parse().unwrap()],
-        )
-        .unwrap();
     }
 
     #[test]
@@ -1063,11 +742,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let mut manager = HealthyRouteSetManager {
-            targets: NftHealthySetTargets::default(),
-            committed_v4: HashSet::new(),
-            committed_v6: HashSet::new(),
-        };
+        let mut manager = HealthyRouteSetManager::new(NftHealthySetTargets::default());
         manager.reconcile(&HashSet::new()).unwrap();
     }
 
@@ -1092,22 +767,18 @@ mod tests {
         // The named table does not exist, so every teardown batch fails; Drop
         // must log and continue instead of panicking. This is safe as root:
         // deleting absent sets and tables changes no host state.
-        let manager = HealthyRouteSetManager {
-            targets: NftHealthySetTargets {
-                v4: Some(NftHealthySetTarget {
-                    table: "tinect_cov_drop".into(),
-                    name: "v4".into(),
-                }),
-                v6: Some(NftHealthySetTarget {
-                    table: "tinect_cov_drop".into(),
-                    name: "v6".into(),
-                }),
-                destroy_set: true,
-                destroy_table: true,
-            },
-            committed_v4: HashSet::new(),
-            committed_v6: HashSet::new(),
-        };
+        let manager = HealthyRouteSetManager::new(NftHealthySetTargets {
+            v4: Some(NftHealthySetTarget {
+                table: "tinect_cov_drop".into(),
+                name: "v4".into(),
+            }),
+            v6: Some(NftHealthySetTarget {
+                table: "tinect_cov_drop".into(),
+                name: "v6".into(),
+            }),
+            destroy_set: true,
+            destroy_table: true,
+        });
         drop(manager);
     }
 
@@ -1120,7 +791,7 @@ mod tests {
             table: "tinect_cov_query".into(),
             name: "v4".into(),
         };
-        match query_healthy_set(&target) {
+        match query_set(&target) {
             Ok(metadata) => assert!(metadata.is_none()),
             Err(error) => assert!(matches!(error, PlatformError::Command(_))),
         }
@@ -1137,7 +808,7 @@ mod tests {
             table: "tinect_cov_ensure".into(),
             name: "v4".into(),
         };
-        let error = ensure_nft_table(&target).unwrap_err();
+        let error = ensure_table(&target).unwrap_err();
         assert!(matches!(error, PlatformError::Command(_)));
     }
 
@@ -1263,18 +934,18 @@ mod tests {
             table: "tinect_cov_exist".into(),
             name: "v4".into(),
         };
-        ensure_nft_table(&first).unwrap();
+        ensure_table(&first).unwrap();
         // The second pass parses the dumped table and matches it by name.
-        ensure_nft_table(&first).unwrap();
+        ensure_table(&first).unwrap();
         // A dumped table with a different name is parsed and skipped before
         // the missing one is created.
         let second = NftHealthySetTarget {
             table: "tinect_cov_other".into(),
             name: "v4".into(),
         };
-        ensure_nft_table(&second).unwrap();
-        delete_nft_tables("tinect_cov_exist", &[nftnl::ProtoFamily::Inet]).unwrap();
-        delete_nft_tables("tinect_cov_other", &[nftnl::ProtoFamily::Inet]).unwrap();
+        ensure_table(&second).unwrap();
+        delete_nft_tables("tinect_cov_exist", &INET).unwrap();
+        delete_nft_tables("tinect_cov_other", &INET).unwrap();
     }
 
     #[test]
@@ -1283,7 +954,7 @@ mod tests {
             return;
         };
         let long = "a".repeat(300);
-        let error = ensure_nft_table(&NftHealthySetTarget {
+        let error = ensure_table(&NftHealthySetTarget {
             table: long.clone(),
             name: "v4".into(),
         })
@@ -1303,7 +974,7 @@ mod tests {
         // queried, before the creation batch is ever sent.
         assert!(error.to_string().contains("querying nft set"));
         // The table created before the failed query must not linger.
-        delete_nft_tables("tinect_cov_long", &[nftnl::ProtoFamily::Inet]).unwrap();
+        delete_nft_tables("tinect_cov_long", &INET).unwrap();
     }
 
     #[test]
@@ -1325,37 +996,27 @@ mod tests {
         drop(manager);
 
         // Reference the set from a rule so the kernel rejects its deletion.
-        let table_name = CString::new(target.table.as_str()).unwrap();
-        let table = nftnl::Table::new(table_name.as_c_str(), nftnl::ProtoFamily::Inet);
-        let mut chain = nftnl::Chain::new(c"input", &table);
-        chain.set_hook(nftnl::Hook::In, 0);
-        chain.set_type(nftnl::ChainType::Filter);
-        chain.set_policy(nftnl::Policy::Accept);
-        let mut rule = nftnl::Rule::new(&chain);
-        rule.add_expr(&nftnl::nft_expr!(payload ipv4 daddr));
-        let set =
-            nftnl::set::Set::<std::net::Ipv4Addr>::new(c"v4", 1, &table, nftnl::ProtoFamily::Inet);
-        rule.add_expr(&nftnl::nft_expr!(lookup & set));
-        let mut batch = nftnl::Batch::new();
-        batch.add(&table, nftnl::MsgType::Add);
-        batch.add(&chain, nftnl::MsgType::Add);
-        batch.add(&rule, nftnl::MsgType::Add);
+        let table = Table::new(c"tinect_cov_busy", ProtoFamily::Inet);
+        let mut batch = Batch::new();
+        batch.add(&table, MsgType::Add);
+        let chain = add_base_chain(&mut batch, &table, c"input", Hook::In, 0, ChainType::Filter);
+        let set = nftnl::set::Set::<Ipv4Addr>::new(c"v4", 1, &table, ProtoFamily::Inet);
+        let rule = Rule::new(&chain)
+            .with(&nftnl::nft_expr!(payload ipv4 daddr))
+            .with(&nftnl::nft_expr!(lookup & set));
+        batch.add(&rule, MsgType::Add);
         send_nft_batch(batch.finalize()).unwrap();
 
         // The element flush succeeds, the busy set deletion fails and is
         // logged, and the table deletion removes the rule, chain and set.
-        let teardown = HealthyRouteSetManager {
-            targets: NftHealthySetTargets {
-                v4: Some(target.clone()),
-                destroy_set: true,
-                destroy_table: true,
-                ..NftHealthySetTargets::default()
-            },
-            committed_v4: HashSet::new(),
-            committed_v6: HashSet::new(),
-        };
+        let teardown = HealthyRouteSetManager::new(NftHealthySetTargets {
+            v4: Some(target.clone()),
+            destroy_set: true,
+            destroy_table: true,
+            ..NftHealthySetTargets::default()
+        });
         drop(teardown);
-        assert!(query_healthy_set(&target).unwrap().is_none());
+        assert!(query_set(&target).unwrap().is_none());
     }
 
     #[test]
@@ -1377,10 +1038,8 @@ mod tests {
         // Adding an element that is already present fails with EEXIST, so
         // this reveals whether the kernel set holds `prefix`.
         let add = || {
-            let mut batch = nftnl::Batch::new();
-            let elements =
-                RawNftElements::new(&target, nftnl::ProtoFamily::Ipv4, &[prefix]).unwrap();
-            batch.add(&elements, nftnl::MsgType::Add);
+            let mut batch = Batch::new();
+            batch.add(&NftElements::new(&target, &[prefix]).unwrap(), MsgType::Add);
             send_nft_batch(batch.finalize())
         };
         let mut manager = HealthyRouteSetManager::open(NftHealthySetTargets {
@@ -1398,6 +1057,6 @@ mod tests {
         let manager = HealthyRouteSetManager::open(targets).unwrap().unwrap();
         add().expect("startup must clear stale elements");
         drop(manager);
-        assert!(query_healthy_set(&target).unwrap().is_none());
+        assert!(query_set(&target).unwrap().is_none());
     }
 }

@@ -5,6 +5,7 @@
 mod conntrack;
 mod firewall;
 mod healthy_set;
+mod netlink;
 mod nft;
 pub mod quicp;
 mod routes;

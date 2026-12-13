@@ -3,6 +3,9 @@
 //! not become an authorization mechanism.
 
 mod error;
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+mod golden_tests;
 mod quicp;
 mod underlay;
 

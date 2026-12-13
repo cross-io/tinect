@@ -721,6 +721,10 @@ fn broken_bytes(kind: u8, circuit_id: CircuitId, reason_code: u16, public_key: &
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
+mod golden_tests;
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

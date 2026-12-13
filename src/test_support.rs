@@ -76,6 +76,15 @@ pub(crate) fn peer(public_key: impl Into<String>) -> Peer {
     }
 }
 
+/// Decodes a lowercase hex test vector.
+pub(crate) fn unhex(text: &str) -> Vec<u8> {
+    assert_eq!(text.len() % 2, 0, "hex test vector has an odd length");
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex test vector"))
+        .collect()
+}
+
 /// Polls `condition` until it holds, panicking once `timeout` elapses.
 pub(crate) async fn wait_until<F, Fut>(mut condition: F, timeout: Duration, description: &str)
 where

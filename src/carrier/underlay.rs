@@ -1,5 +1,5 @@
 //! Shared UDP underlay for Quinn and the RFC-0014 bare Physical carrier.
-use super::{BareDatagram, CarrierError, InboundPacketKind};
+use super::CarrierError;
 use crate::config::CarrierProtocol;
 use parking_lot::Mutex;
 use quinn::{AsyncUdpSocket, Endpoint, ServerConfig, UdpPoller};
@@ -133,7 +133,7 @@ impl MixedUdpSocket {
                     let Some(reader) = reader.upgrade() else {
                         break;
                     };
-                    match super::classify_inbound_packet(&packet[..len]) {
+                    match classify_inbound_packet(&packet[..len]) {
                         InboundPacketKind::Quic => {
                             // Never let an unauthenticated QUIC flood stop the
                             // reader from servicing bare Physical packets.
@@ -233,7 +233,7 @@ pub(super) fn open_endpoint_with_bare(
     fwmark: Option<u32>,
     carrier_interface: Option<&str>,
     fake_tcp_reset_key: Option<&[u8]>,
-) -> Result<(Endpoint, Option<Arc<super::BareEndpoint>>), CarrierError> {
+) -> Result<(Endpoint, Option<Arc<BareEndpoint>>), CarrierError> {
     match protocol {
         CarrierProtocol::Quic | CarrierProtocol::QuicFull => {
             open_udp(bind, server, fwmark, carrier_interface)
@@ -249,7 +249,7 @@ fn open_udp(
     server: ServerConfig,
     fwmark: Option<u32>,
     carrier_interface: Option<&str>,
-) -> Result<(Endpoint, Option<Arc<super::BareEndpoint>>), CarrierError> {
+) -> Result<(Endpoint, Option<Arc<BareEndpoint>>), CarrierError> {
     let socket =
         std::net::UdpSocket::bind(bind).map_err(|e| CarrierError::Certificate(e.to_string()))?;
     set_path_mtu_discovery(&socket).map_err(|e| CarrierError::Certificate(e.to_string()))?;
@@ -274,8 +274,8 @@ fn open_udp(
     .map_err(|e| CarrierError::Certificate(e.to_string()))?;
     Ok((
         endpoint,
-        Some(Arc::new(super::BareEndpoint {
-            inner: super::BareEndpointInner::Udp(mixed),
+        Some(Arc::new(BareEndpoint {
+            inner: BareEndpointInner::Udp(mixed),
         })),
     ))
 }
@@ -319,7 +319,7 @@ fn open_quicp(
     server: ServerConfig,
     fwmark: Option<u32>,
     reset_key: Option<&[u8]>,
-) -> Result<(Endpoint, Option<Arc<super::BareEndpoint>>), CarrierError> {
+) -> Result<(Endpoint, Option<Arc<BareEndpoint>>), CarrierError> {
     #[cfg(target_os = "linux")]
     {
         let socket = super::quicp::QuicpSocket::new(bind, fwmark, reset_key)?;
@@ -336,8 +336,8 @@ fn open_quicp(
         .map_err(|error| CarrierError::Protocol(error.to_string()))?;
         Ok((
             endpoint,
-            Some(Arc::new(super::BareEndpoint {
-                inner: super::BareEndpointInner::FakeTcp(socket),
+            Some(Arc::new(BareEndpoint {
+                inner: BareEndpointInner::FakeTcp(socket),
             })),
         ))
     }
@@ -350,13 +350,99 @@ fn open_quicp(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct BareDatagram {
+    pub(crate) source: SocketAddr,
+    pub(crate) frame: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BareEndpoint {
+    inner: BareEndpointInner,
+}
+#[derive(Debug, Clone)]
+enum BareEndpointInner {
+    Udp(Arc<MixedUdpSocket>),
+    #[cfg(target_os = "linux")]
+    FakeTcp(Arc<super::quicp::QuicpSocket>),
+}
+impl BareEndpoint {
+    pub(super) fn receive_ids(&self) -> &ReceiveIdRoutes {
+        match &self.inner {
+            BareEndpointInner::Udp(socket) => &socket.receive_ids,
+            #[cfg(target_os = "linux")]
+            BareEndpointInner::FakeTcp(socket) => &socket.receive_ids,
+        }
+    }
+    pub(super) fn register_receive_id(
+        &self,
+        id: u32,
+    ) -> Result<mpsc::Receiver<BareDatagram>, CarrierError> {
+        self.receive_ids()
+            .register(id)
+            .map_err(|error| CarrierError::Protocol(error.to_string()))
+    }
+    pub(super) fn unregister_receive_id(&self, id: u32) {
+        self.receive_ids().unregister(id);
+    }
+    pub(super) fn send(&self, remote: SocketAddr, frame: &[u8]) -> Result<usize, CarrierError> {
+        match &self.inner {
+            BareEndpointInner::Udp(socket) => socket.send_bare(remote, frame),
+            #[cfg(target_os = "linux")]
+            BareEndpointInner::FakeTcp(socket) => socket.send_bare(remote, frame),
+        }
+        .map_err(|error| match error.raw_os_error() {
+            Some(errno) => CarrierError::LocalIo(errno),
+            None => CarrierError::Protocol(error.to_string()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboundPacketKind {
+    Quic,
+    BarePhysical,
+    Drop,
+}
+
+/// RFC-0014's deterministic first-byte demultiplexer. Quinn never sees a
+/// packet with a clear fixed bit, and malformed/non-registered forms are
+/// dropped before they can cause a per-link AEAD attempt.
+pub(crate) fn classify_inbound_packet(packet: &[u8]) -> InboundPacketKind {
+    let Some(&first) = packet.first() else {
+        return InboundPacketKind::Drop;
+    };
+    if first & 0x40 != 0 {
+        return InboundPacketKind::Quic;
+    }
+    if first & 0xC0 != 0
+        || !(crate::physical::FORM_FORWARD..=crate::physical::FORM_FEC_REPAIR).contains(&first)
+    {
+        return InboundPacketKind::Drop;
+    }
+    if packet.len() < 1 + 4 + 8 + 16 {
+        return InboundPacketKind::Drop;
+    }
+    if packet[1..5] == [0, 0, 0, 0] {
+        return InboundPacketKind::Drop;
+    }
+    InboundPacketKind::BarePhysical
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
     use super::set_path_mtu_discovery;
-    use super::{CarrierError, MixedUdpSocket, ReceiveIdRoutes, open_endpoint_with_bare};
-    use crate::{config::CarrierProtocol, physical::FORM_FORWARD};
+    use super::{
+        CarrierError, InboundPacketKind, MixedUdpSocket, ReceiveIdRoutes, classify_inbound_packet,
+        open_endpoint_with_bare,
+    };
+    use crate::{
+        carrier::endpoint_with_options_and_bare,
+        config::{CarrierProtocol, LinkHealthConfig},
+        physical::{FORM_FORWARD, FORM_KEEPALIVE},
+    };
     use quinn::AsyncUdpSocket;
     use std::{
         io::{self, IoSliceMut},
@@ -366,7 +452,7 @@ mod tests {
     };
 
     fn test_server_config() -> quinn::ServerConfig {
-        super::super::install_crypto_provider();
+        super::super::endpoint::install_crypto_provider();
         let cert = rcgen::generate_simple_self_signed(vec!["tinect".into()]).unwrap();
         let chain = vec![cert.cert.der().clone()];
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -771,5 +857,115 @@ mod tests {
             .unwrap_err();
             assert!(matches!(error, CarrierError::Protocol(_)));
         }
+    }
+
+    #[tokio::test]
+    async fn bare_endpoint_register_send_and_unregister_paths() {
+        let (_endpoint, bare) = endpoint_with_options_and_bare(
+            CarrierProtocol::Quic,
+            "127.0.0.1:0".parse().unwrap(),
+            &LinkHealthConfig::default(),
+            None,
+            None,
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        )
+        .unwrap();
+        let bare = bare.expect("QUIC endpoints expose the shared bare socket");
+        let _receiver = bare.register_receive_id(77).unwrap();
+        // A duplicate registration fails without replacing the active route.
+        assert!(matches!(
+            bare.register_receive_id(77),
+            Err(CarrierError::Protocol(message)) if message.contains("already registered")
+        ));
+        assert!(matches!(
+            bare.register_receive_id(0),
+            Err(CarrierError::Protocol(message)) if message.contains("zero receive id")
+        ));
+        bare.unregister_receive_id(77);
+        let _receiver = bare.register_receive_id(77).unwrap();
+
+        // The shared socket is nonblocking: a send can transiently report
+        // WouldBlock (without an OS errno) before it is writable. Retry
+        // briefly and also exercise that errno-less mapping.
+        let mut sent = None;
+        for _ in 0..100 {
+            match bare.send("127.0.0.1:9".parse().unwrap(), &[1, 2, 3, 4, 5]) {
+                Ok(bytes) => {
+                    sent = Some(bytes);
+                    break;
+                }
+                Err(CarrierError::Protocol(message)) if message.contains("would block") => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("unexpected bare send error: {error}"),
+            }
+        }
+        assert_eq!(sent, Some(5));
+        // An IPv6 destination on an IPv4 socket fails with the raw errno.
+        assert!(matches!(
+            bare.send("[::1]:9".parse().unwrap(), &[1, 2, 3, 4, 5]),
+            Err(CarrierError::LocalIo(_))
+        ));
+    }
+
+    #[test]
+    fn demux_requires_fixed_bit_or_registered_bare_form() {
+        assert_eq!(classify_inbound_packet(&[]), InboundPacketKind::Drop);
+        assert_eq!(classify_inbound_packet(&[0x40]), InboundPacketKind::Quic);
+        assert_eq!(
+            classify_inbound_packet(&[
+                FORM_FORWARD,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]),
+            InboundPacketKind::Drop
+        );
+        let mut bare = vec![FORM_FORWARD, 0, 0, 0, 1];
+        bare.extend_from_slice(&[0; 8 + 16]);
+        assert_eq!(
+            classify_inbound_packet(&bare),
+            InboundPacketKind::BarePhysical
+        );
+        // RFC-0016's authenticated Physical keepalive keeps bare Links alive
+        // while topology itself moves to reliable control streams.
+        bare[0] = FORM_KEEPALIVE;
+        assert_eq!(
+            classify_inbound_packet(&bare),
+            InboundPacketKind::BarePhysical
+        );
+        bare[0] = 0x07;
+        assert_eq!(classify_inbound_packet(&bare), InboundPacketKind::Drop);
+        bare[0] = FORM_FORWARD;
+        bare[1..5].fill(0);
+        assert_eq!(classify_inbound_packet(&bare), InboundPacketKind::Drop);
+        bare[1..5].copy_from_slice(&1_u32.to_be_bytes());
+        bare.truncate(5);
+        assert_eq!(classify_inbound_packet(&bare), InboundPacketKind::Drop);
     }
 }

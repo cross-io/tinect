@@ -5,8 +5,8 @@
 #![cfg(target_os = "linux")]
 
 use super::{
-    CarrierError, InboundPacketKind,
-    underlay::{ReaderShutdown, ReceiveIdRoutes},
+    CarrierError,
+    underlay::{InboundPacketKind, ReaderShutdown, ReceiveIdRoutes, classify_inbound_packet},
 };
 use crate::platform::quicp::RawTcpSocket;
 use parking_lot::Mutex;
@@ -366,7 +366,7 @@ impl QuicpSocket {
                 self.drain_pending(session)?;
             }
             if let Some(payload) = event.datagram {
-                if super::classify_inbound_packet(&payload) == InboundPacketKind::BarePhysical {
+                if classify_inbound_packet(&payload) == InboundPacketKind::BarePhysical {
                     self.receive_ids.dispatch(remote, &payload);
                 } else {
                     let mut received = self.received.lock();

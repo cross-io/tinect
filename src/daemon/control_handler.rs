@@ -873,15 +873,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                         &public_key,
                         counter,
                     ) {
-                        control_plane
-                            .sessions
-                            .remove_circuit(link.instance(), circuit_id);
-                        control_plane
-                            .return_flows
-                            .remove_circuit(link.instance(), circuit_id);
-                        control_plane
-                            .circuit_dns
-                            .remove_circuit(link.instance(), circuit_id);
+                        control_plane.release_circuit(link.instance(), circuit_id);
                         if let Some(next) = closed.outgoing
                             && let Err(error) =
                                 send_control_with_admission_retry(next.outgoing.as_ref(), message)
@@ -1047,15 +1039,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                         .opens
                         .invalidate_circuit(link.instance(), circuit_id)
                     {
-                        control_plane
-                            .sessions
-                            .remove_circuit(link.instance(), circuit_id);
-                        control_plane
-                            .return_flows
-                            .remove_circuit(link.instance(), circuit_id);
-                        control_plane
-                            .circuit_dns
-                            .remove_circuit(link.instance(), circuit_id);
+                        control_plane.release_circuit(link.instance(), circuit_id);
                         tracing::info!(peer_name = %link.peer, ?circuit_id, "downstream circuit failure invalidated source snapshot");
                     } else {
                         tracing::debug!(peer_name = %link.peer, ?circuit_id, "ignored stale circuit-broken notification");
@@ -1096,13 +1080,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                 }
             }
         }
-        control_plane.sessions.remove_link(link.instance());
-        control_plane.return_flows.remove_link(link.instance());
-        control_plane.circuit_dns.remove_link(link.instance());
-        control_plane
-            .opens
-            .remove_link(link.instance(), link.lifecycle_token());
-        let broken = router.release_link(link.instance());
+        let broken = control_plane.release_link(&router, &link);
         notify_broken(&links, identity.as_ref(), broken).await;
         // Inbound Links do not have the outbound connector's `wait_closed`
         // task.  Remove only this instance: a reconnect may already have

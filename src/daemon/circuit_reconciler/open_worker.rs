@@ -9,9 +9,8 @@ pub(crate) async fn open_configured_circuit(
     let links = &context.links;
     let topology = &context.topology;
     let state = &context.state;
-    let circuit_opens = &context.circuit_opens;
-    let sessions = &context.sessions;
-    let circuit_dns = &context.circuit_dns;
+    let circuit_opens = &context.circuits.opens;
+    let sessions = &context.circuits.sessions;
     let key = context.source_key.clone();
     let mut opened = false;
     let mut retry_attempt = 0u32;
@@ -348,11 +347,9 @@ pub(crate) async fn open_configured_circuit(
                             }
                         }
                         circuit_opens.deactivate(destination, old.circuit_id);
-                        sessions.remove_circuit(old.link_instance, old.circuit_id);
                         context
-                            .return_flows
-                            .remove_circuit(old.link_instance, old.circuit_id);
-                        circuit_dns.remove_circuit(old.link_instance, old.circuit_id);
+                            .circuits
+                            .release_circuit(old.link_instance, old.circuit_id);
                     }
                     circuit_opens.clear_migration(destination);
                     // A committed OPEN always owns a fresh lease epoch. Do

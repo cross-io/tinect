@@ -2,7 +2,11 @@
 
 use super::LinkRegistry;
 use crate::{
-    circuit::lease::{CircuitOpenManager, SessionManager},
+    carrier::Link,
+    circuit::{
+        BindingKey, CircuitId, Router,
+        lease::{CircuitOpenManager, SessionManager},
+    },
     identity::NodeId,
     link::{LinkDirectory, LinkRef},
     return_path::ReturnFlowTable,
@@ -16,6 +20,31 @@ pub struct CircuitRuntime {
     pub opens: CircuitOpenManager,
     pub return_flows: ReturnFlowTable,
     pub circuit_dns: crate::dataplane::CircuitDnsClient,
+}
+
+impl CircuitRuntime {
+    /// Reclaim every circuit resource tied to a closing Link. Router state
+    /// goes first, so no frame is authorized or relayed for the Link while
+    /// the rest is reclaimed. Returns the released relay bindings whose
+    /// previous hop must learn the circuit broke.
+    pub fn release_link(&self, router: &Router, link: &Link) -> Vec<BindingKey> {
+        let broken = router.release_link(link.instance());
+        self.sessions.remove_link(link.instance());
+        self.return_flows.remove_link(link.instance());
+        self.circuit_dns.remove_link(link.instance());
+        self.opens
+            .remove_link(link.instance(), link.lifecycle_token());
+        broken
+    }
+
+    /// Reclaim the data-plane state of one circuit on `link_instance`: the
+    /// incoming Link of a torn-down binding, or the first hop of a source
+    /// circuit.
+    pub fn release_circuit(&self, link_instance: u64, circuit_id: CircuitId) {
+        self.sessions.remove_circuit(link_instance, circuit_id);
+        self.return_flows.remove_circuit(link_instance, circuit_id);
+        self.circuit_dns.remove_circuit(link_instance, circuit_id);
+    }
 }
 
 impl LinkDirectory for LinkRegistry {

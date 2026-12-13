@@ -132,7 +132,7 @@ pub(crate) async fn renew_active_circuit_with_grace(
     destination: &str,
     grace: &mut Option<RenewalFailureGrace>,
 ) -> RenewalResult {
-    let Some(active) = context.circuit_opens.active_for_destination(destination) else {
+    let Some(active) = context.circuits.opens.active_for_destination(destination) else {
         *grace = None;
         return RenewalResult::Inactive;
     };
@@ -143,10 +143,7 @@ pub(crate) async fn renew_active_circuit_with_grace(
     if grace.is_some_and(|current| renewal_failure_grace_expired(current.deadline, Instant::now()))
     {
         hard_revoke_active_circuit(
-            &context.circuit_opens,
-            &context.sessions,
-            &context.return_flows,
-            &context.circuit_dns,
+            &context.circuits,
             destination,
             &active,
             &context.links,
@@ -163,11 +160,11 @@ pub(crate) async fn renew_active_circuit_with_grace(
         context.directory.as_ref(),
         destination,
         &context.links,
-        &context.circuit_opens,
+        &context.circuits.opens,
         context.source_key.as_ref(),
     )
     .await;
-    let current = context.circuit_opens.active_for_destination(destination);
+    let current = context.circuits.opens.active_for_destination(destination);
     if renewed {
         *grace = None;
         return match current {
@@ -199,10 +196,7 @@ pub(crate) async fn renew_active_circuit_with_grace(
         grace.get_or_insert_with(|| RenewalFailureGrace::for_active(&current, Instant::now()));
     if renewal_failure_grace_expired(current_grace.deadline, Instant::now()) {
         hard_revoke_active_circuit(
-            &context.circuit_opens,
-            &context.sessions,
-            &context.return_flows,
-            &context.circuit_dns,
+            &context.circuits,
             destination,
             &current,
             &context.links,

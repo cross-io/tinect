@@ -167,9 +167,7 @@ async fn up_loaded(
     // its nearest binding deadline (or a new earlier deadline notification),
     // never by periodically scanning all circuits.
     let lease_router = circuit_router.clone();
-    let lease_sessions = control_plane.sessions.clone();
-    let lease_return_flows = control_plane.return_flows.clone();
-    let lease_circuit_dns = control_plane.circuit_dns.clone();
+    let lease_circuits = control_plane.clone();
     let lease_cancel = supervisor.token();
     supervisor
         .spawn(async move {
@@ -185,9 +183,7 @@ async fn up_loaded(
                     _ = lease_router.wait_for_lease_change() => continue,
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                         for key in lease_router.expire_due_bindings(std::time::Instant::now()) {
-                            lease_sessions.remove_circuit(key.incoming, key.circuit);
-                            lease_return_flows.remove_circuit(key.incoming, key.circuit);
-                            lease_circuit_dns.remove_circuit(key.incoming, key.circuit);
+                            lease_circuits.release_circuit(key.incoming, key.circuit);
                             tracing::info!(circuit_id = ?key.circuit, link_instance = key.incoming, "circuit lease expired and state was reclaimed");
                         }
                     }
@@ -388,7 +384,7 @@ async fn up_loaded(
                 directory.clone(),
                 supervisor.clone(),
             );
-            let ensure_opens = ensure_context.circuit_opens.clone();
+            let ensure_opens = ensure_context.circuits.opens.clone();
             let ensure_cancel = supervisor.token();
             let ensure_supervisor = supervisor.clone();
             supervisor

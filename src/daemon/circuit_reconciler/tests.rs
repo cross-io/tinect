@@ -1157,10 +1157,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
 
     let supervisor = DaemonSupervisor::default();
     hard_revoke_active_circuit(
-        &runtime.circuits.opens,
-        &runtime.circuits.sessions,
-        &runtime.circuits.return_flows,
-        &runtime.circuits.circuit_dns,
+        &runtime.circuits,
         "exit",
         &active,
         &runtime.links,
@@ -1297,10 +1294,10 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         links: links.clone(),
         topology: base_runtime.topology.clone(),
         state: base_runtime.state.clone(),
-        circuit_opens: opens.clone(),
-        sessions: base_runtime.circuits.sessions.clone(),
-        return_flows: base_runtime.circuits.return_flows.clone(),
-        circuit_dns: base_runtime.circuits.circuit_dns.clone(),
+        circuits: CircuitRuntime {
+            opens: opens.clone(),
+            ..base_runtime.circuits.clone()
+        },
         supervisor: supervisor.clone(),
         source_key: Arc::new(identity::generate()),
         directory: directory(&config),
@@ -2422,10 +2419,7 @@ async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
 
     let supervisor = DaemonSupervisor::default();
     hard_revoke_active_circuit(
-        &runtime.circuits.opens,
-        &runtime.circuits.sessions,
-        &runtime.circuits.return_flows,
-        &runtime.circuits.circuit_dns,
+        &runtime.circuits,
         "exit",
         &active,
         &runtime.links,
@@ -3736,10 +3730,7 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let supervisor = DaemonSupervisor::default();
     hard_revoke_active_circuit(
-        &runtime.circuits.opens,
-        &runtime.circuits.sessions,
-        &runtime.circuits.return_flows,
-        &runtime.circuits.circuit_dns,
+        &runtime.circuits,
         "exit",
         &active,
         &links,

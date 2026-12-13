@@ -13,8 +13,7 @@ use super::support::unix_now;
 use crate::{
     config::Config,
     control::ControlMessage,
-    daemon::runtime::{LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
-    dataplane,
+    daemon::runtime::{CircuitRuntime, LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
     identity::{NodeDirectory, NodeId},
     status::{DaemonState, MigrationState},
     task::DaemonSupervisor,
@@ -41,7 +40,7 @@ pub(crate) async fn start(
     supervisor: DaemonSupervisor,
 ) {
     let context = CircuitReconcileContext::new(runtime, key, directory, supervisor.clone());
-    let opens = context.circuit_opens.clone();
+    let opens = context.circuits.opens.clone();
     supervisor
         .spawn(async move {
             let mut previous_links = HashSet::new();
@@ -87,9 +86,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
     let runtime_config = &context.config;
     let links = &context.links;
     let topology = &context.topology;
-    let circuit_opens = &context.circuit_opens;
-    let sessions = &context.sessions;
-    let circuit_dns = &context.circuit_dns;
+    let circuit_opens = &context.circuits.opens;
     let supervisor = &context.supervisor;
     let source_key = &context.source_key;
     let c = runtime_config.as_ref();
@@ -120,10 +117,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
     for (destination, active) in circuit_opens.active_circuits() {
         if active.config_generation != config_generation {
             hard_revoke_active_circuit(
-                circuit_opens,
-                sessions,
-                &context.return_flows,
-                circuit_dns,
+                &context.circuits,
                 &destination,
                 &active,
                 links,
@@ -155,10 +149,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
         if destinations.contains(&destination) {
             if !active_path_has_valid_proof(&active, links, topology).await {
                 hard_revoke_active_circuit(
-                    circuit_opens,
-                    sessions,
-                    &context.return_flows,
-                    circuit_dns,
+                    &context.circuits,
                     &destination,
                     &active,
                     links,
@@ -171,10 +162,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
             continue;
         }
         hard_revoke_active_circuit(
-            circuit_opens,
-            sessions,
-            &context.return_flows,
-            circuit_dns,
+            &context.circuits,
             &destination,
             &active,
             links,

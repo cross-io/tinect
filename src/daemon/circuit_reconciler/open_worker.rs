@@ -29,7 +29,7 @@ pub(crate) async fn open_configured_circuit(
     let mut renewal_failure_grace = None::<RenewalFailureGrace>;
     while !opened {
         let config = runtime_config.as_ref();
-        if !is_configured_circuit_destination(config, destination) {
+        if !config.circuit_destinations().contains(destination) {
             circuit_opens.clear_migration(destination).await;
             circuit_opens.take_rebuild_request(destination).await;
             return Ok(());
@@ -415,7 +415,7 @@ pub(crate) async fn open_configured_circuit(
                         std::time::Instant::now() + tinect::circuit::circuit_renew_interval();
                     loop {
                         let config = runtime_config.as_ref();
-                        if !is_configured_circuit_destination(config, destination) {
+                        if !config.circuit_destinations().contains(destination) {
                             circuit_opens.clear_migration(destination).await;
                             circuit_opens.take_rebuild_request(destination).await;
                             opened = false;

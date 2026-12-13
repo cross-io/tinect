@@ -60,54 +60,7 @@ fn secure_dataplane_is_required_by_each_route_source() {
         },
     );
     assert!(secure_dataplane_required(&config));
-    assert!(configured_circuit_destinations(&config).contains("exit"));
-}
-
-#[test]
-fn configured_destinations_include_paths_policies_and_imported_routes() {
-    let mut config = crate::daemon::test_support::minimal_config();
-    let peer_key = identity::generate();
-    config.peers.insert(
-        "path-exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
-                path: vec!["a".into(), "path-exit".into()],
-                override_routes: Vec::new(),
-                override_upstream_dns: None,
-            }],
-        },
-    );
-    config
-        .path_policies
-        .insert("policy-exit".into(), Default::default());
-
-    let destinations = configured_circuit_destinations(&config);
-    assert_eq!(destinations.len(), 2);
-    assert!(destinations.contains("path-exit"));
-    assert!(destinations.contains("policy-exit"));
-
-    let route_key = identity::generate();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("config.yaml");
-    std::fs::write(
-            &path,
-            format!(
-                "id: a\nidentity_key_path: unused\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\npeers:\n  route-exit:\n    public_key: {}\n    endpoints: []\n    routes:\n      - {{ip_cidr: 198.51.100.0/24, priority: 80}}\n",
-                identity::encode_public(&route_key.verifying_key())
-            ),
-        )
-        .unwrap();
-    let loaded = tinect::config::Config::load(&path).unwrap();
-    let destinations = configured_circuit_destinations(&loaded);
-    assert_eq!(destinations, HashSet::from(["route-exit".into()]));
+    assert!(config.circuit_destinations().contains("exit"));
 }
 
 #[test]
@@ -1112,7 +1065,7 @@ fn secure_dataplane_is_required_by_route_imports_overrides_and_domains() {
     assert!(!loaded.route_imports().is_empty());
     assert!(!loaded.domain_site_ids().is_empty());
     assert!(secure_dataplane_required(&loaded));
-    let destinations = configured_circuit_destinations(&loaded);
+    let destinations = loaded.circuit_destinations();
     assert!(destinations.contains("route-exit"));
     assert!(destinations.contains("domain-exit"));
 

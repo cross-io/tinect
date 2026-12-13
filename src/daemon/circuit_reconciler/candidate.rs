@@ -57,22 +57,3 @@ pub(crate) fn secure_dataplane_required(c: &Config) -> bool {
         || !c.allowed_local_ports.is_empty()
         || c.direct.is_some()
 }
-
-pub(crate) fn configured_circuit_destinations(c: &Config) -> HashSet<String> {
-    c.peers
-        .iter()
-        .filter(|(_, peer)| !peer.paths.is_empty())
-        .map(|(name, _)| name.clone())
-        .chain(c.path_policies.keys().cloned())
-        .chain(
-            c.route_imports()
-                .into_iter()
-                .flat_map(|route| route.candidates.into_iter().map(|candidate| candidate.node)),
-        )
-        .chain(
-            c.domain_route_imports()
-                .into_iter()
-                .flat_map(|route| route.candidates.into_iter().map(|candidate| candidate.node)),
-        )
-        .collect()
-}

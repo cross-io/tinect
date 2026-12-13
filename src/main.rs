@@ -167,11 +167,10 @@ mod tests {
     use crate::daemon::support::healthy_route_prefixes;
     use crate::daemon::{
         circuit_reconciler::{
-            candidate_failure_delay, circuit_open_retry_delay, configured_circuit_destinations,
-            desired_resolution_for_candidate, hard_revoke_active_circuit, log_migration_failure,
-            nonretryable_rejection_wait, open_configured_circuit, open_configured_circuits,
-            record_candidate_failure, secure_dataplane_required, unix_timestamp_secs,
-            update_migration_status,
+            candidate_failure_delay, circuit_open_retry_delay, desired_resolution_for_candidate,
+            hard_revoke_active_circuit, log_migration_failure, nonretryable_rejection_wait,
+            open_configured_circuit, open_configured_circuits, record_candidate_failure,
+            secure_dataplane_required, unix_timestamp_secs, update_migration_status,
         },
         link_lifecycle::start_links,
         route_snapshot::build_route_snapshot,
@@ -679,7 +678,7 @@ mod tests {
     fn secure_dataplane_and_destination_helpers_cover_empty_and_configured_modes() {
         let mut config = crate::daemon::test_support::minimal_config();
         assert!(!secure_dataplane_required(&config));
-        assert!(configured_circuit_destinations(&config).is_empty());
+        assert!(config.circuit_destinations().is_empty());
 
         let peer_key = identity::generate();
         config.peers.insert(
@@ -700,7 +699,7 @@ mod tests {
                 }],
             },
         );
-        assert!(configured_circuit_destinations(&config).contains("exit"));
+        assert!(config.circuit_destinations().contains("exit"));
         config
             .allowed_local_ports
             .push(tinect::config::AllowedLocalPort {

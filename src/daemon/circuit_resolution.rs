@@ -15,25 +15,6 @@ use tinect::{
     runtime::{LinkRegistry, SharedTopology},
 };
 
-pub(crate) fn is_configured_circuit_destination(c: &Config, destination: &str) -> bool {
-    c.peers
-        .get(destination)
-        .is_some_and(|peer| !peer.paths.is_empty())
-        || c.path_policies.contains_key(destination)
-        || c.route_imports().into_iter().any(|route| {
-            route
-                .candidates
-                .into_iter()
-                .any(|candidate| candidate.node == destination)
-        })
-        || c.domain_route_imports().into_iter().any(|route| {
-            route
-                .candidates
-                .into_iter()
-                .any(|candidate| candidate.node == destination)
-        })
-}
-
 pub(crate) async fn active_path_proof_valid_until(
     active: &dataplane::ActiveCircuit,
     links: &LinkRegistry,
@@ -222,7 +203,6 @@ pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use std::collections::HashMap;
-    use std::fs;
     use tinect::identity;
     use tinect::topology::Topology;
 
@@ -386,59 +366,6 @@ pub(crate) mod tests {
             },
         );
         config
-    }
-
-    #[test]
-    fn configured_destination_detection_covers_paths_policies_and_imports() {
-        let mut config = crate::daemon::test_support::minimal_config();
-        assert!(!is_configured_circuit_destination(&config, "exit"));
-        config
-            .path_policies
-            .insert("exit".into(), Default::default());
-        assert!(is_configured_circuit_destination(&config, "exit"));
-        config.path_policies.clear();
-        let key = identity::generate();
-        config.peers.insert(
-            "exit".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
-        );
-        assert!(!is_configured_circuit_destination(&config, "exit"));
-        config
-            .peers
-            .get_mut("exit")
-            .unwrap()
-            .paths
-            .push(tinect::config::ConfiguredPath {
-                path: vec!["a".into(), "exit".into()],
-                override_routes: Vec::new(),
-                override_upstream_dns: None,
-            });
-        assert!(is_configured_circuit_destination(&config, "exit"));
-    }
-
-    #[test]
-    fn configured_destination_detection_includes_domain_route_imports() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = identity::encode_public(&identity::generate().verifying_key());
-        let yaml = format!(
-            "id: a\nidentity_key_path: node.key\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\nfake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  exit:\n    public_key: {key}\n    endpoints: []\n    routes: [{{domain: example.test, priority: 100}}]\n"
-        );
-        fs::write(dir.path().join("node.yaml"), yaml).unwrap();
-        let config = Config::load(dir.path().join("node.yaml")).unwrap();
-
-        assert!(config.route_imports().is_empty());
-        assert!(!config.domain_route_imports().is_empty());
-        assert!(is_configured_circuit_destination(&config, "exit"));
     }
 
     #[test]

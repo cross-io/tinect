@@ -15,6 +15,7 @@ pub mod identity;
 pub mod link;
 pub mod mtu;
 pub mod observability;
+pub(crate) mod packet;
 pub mod physical;
 pub mod platform;
 pub mod policy;

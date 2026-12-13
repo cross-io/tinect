@@ -3,7 +3,7 @@
 use crate::{
     config::{DnsServer, FakeIpConfig},
     observability::Observability,
-    packet::{Direction, TransportIds},
+    packet::{Direction, IpView},
     route_sets::{RouteSetRegistry, SetId},
     task::TaskGroup,
 };
@@ -32,10 +32,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-mod packet;
-#[cfg(test)]
-use packet::checksum;
-use packet::{allocate, packet_addresses, rewrite_addresses};
+mod pool;
+use pool::allocate;
 
 type DnsQueryKey = (String, u16);
 type InflightDns = Arc<Mutex<HashMap<DnsQueryKey, Arc<tokio::sync::Mutex<()>>>>>;
@@ -363,10 +361,14 @@ impl FakeIpRuntime {
         packet: &mut [u8],
         source_mode: OutboundWireSource,
     ) -> bool {
-        let Some((source, fake)) = packet_addresses(packet) else {
+        let Some(view) = IpView::parse(packet) else {
             return false;
         };
-        let Some(ids) = TransportIds::parse(packet, Direction::Forward) else {
+        let (source, fake) = (view.source, view.destination);
+        let Some(ids) = view
+            .transport
+            .and_then(|transport| transport.ids(packet, Direction::Forward))
+        else {
             return false;
         };
         let now = Instant::now();
@@ -485,7 +487,7 @@ impl FakeIpRuntime {
         if wire_local_id != ids.local {
             ids.rewrite(packet, wire_local_id);
         }
-        rewrite_addresses(packet, source, fake, wire_source, real)
+        view.rewrite_addresses(packet, wire_source, real)
     }
 
     pub fn translate_inbound(
@@ -493,10 +495,14 @@ impl FakeIpRuntime {
         packet: &mut [u8],
         metadata_fake_destination: Option<IpAddr>,
     ) -> bool {
-        let Some((real_source, local_destination)) = packet_addresses(packet) else {
+        let Some(view) = IpView::parse(packet) else {
             return false;
         };
-        let Some(ids) = TransportIds::parse(packet, Direction::Return) else {
+        let (real_source, local_destination) = (view.source, view.destination);
+        let Some(ids) = view
+            .transport
+            .and_then(|transport| transport.ids(packet, Direction::Return))
+        else {
             return false;
         };
         let now = Instant::now();
@@ -534,13 +540,7 @@ impl FakeIpRuntime {
         if ids.local != original_local_id {
             ids.rewrite(packet, original_local_id);
         }
-        rewrite_addresses(
-            packet,
-            real_source,
-            local_destination,
-            fake,
-            original_source,
-        )
+        view.rewrite_addresses(packet, fake, original_source)
     }
 
     pub async fn bind(&self) -> Result<(UdpSocket, TcpListener)> {
@@ -1229,6 +1229,10 @@ mod tests {
     use crate::route_sets::RouteSetLoader;
     use hickory_proto::{op::Query, rr::Name};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn packet_addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
+        IpView::parse(packet).map(|view| (view.source, view.destination))
+    }
 
     #[test]
     fn dns_listener_task_limit_is_bounded() {
@@ -2022,66 +2026,6 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_address_rewrite_updates_header_checksum() {
-        let mut packet = vec![0u8; 28];
-        packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
-        packet[9] = 17;
-        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
-        packet[16..20].copy_from_slice(&[198, 18, 0, 1]);
-        let header_checksum = checksum(&packet[..20]);
-        packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
-        assert!(rewrite_addresses(
-            &mut packet,
-            "10.0.0.1".parse().unwrap(),
-            "198.18.0.1".parse().unwrap(),
-            "100.64.0.1".parse().unwrap(),
-            "192.0.2.1".parse().unwrap()
-        ));
-        assert_eq!(checksum(&packet[..20]), 0);
-    }
-
-    #[test]
-    fn ipv6_udp_address_rewrite_updates_pseudo_header_checksum() {
-        let old_source: Ipv6Addr = "fd00::1".parse().unwrap();
-        let old_destination: Ipv6Addr = "fd74:696e:6563:7400::1".parse().unwrap();
-        let new_source: Ipv6Addr = old_destination;
-        let new_destination: Ipv6Addr = "2001:db8::53".parse().unwrap();
-        let mut packet = vec![0_u8; 48];
-        packet[0] = 0x60;
-        packet[4..6].copy_from_slice(&8_u16.to_be_bytes());
-        packet[6] = 17;
-        packet[7] = 64;
-        packet[8..24].copy_from_slice(&old_source.octets());
-        packet[24..40].copy_from_slice(&old_destination.octets());
-        packet[40..42].copy_from_slice(&40_000_u16.to_be_bytes());
-        packet[42..44].copy_from_slice(&53_u16.to_be_bytes());
-        packet[44..46].copy_from_slice(&8_u16.to_be_bytes());
-        let mut pseudo = Vec::new();
-        pseudo.extend_from_slice(&old_source.octets());
-        pseudo.extend_from_slice(&old_destination.octets());
-        pseudo.extend_from_slice(&8_u32.to_be_bytes());
-        pseudo.extend_from_slice(&[0, 0, 0, 17]);
-        pseudo.extend_from_slice(&packet[40..]);
-        packet[46..48].copy_from_slice(&checksum(&pseudo).to_be_bytes());
-
-        assert!(rewrite_addresses(
-            &mut packet,
-            old_source.into(),
-            old_destination.into(),
-            new_source.into(),
-            new_destination.into(),
-        ));
-        let mut rewritten = Vec::new();
-        rewritten.extend_from_slice(&new_source.octets());
-        rewritten.extend_from_slice(&new_destination.octets());
-        rewritten.extend_from_slice(&8_u32.to_be_bytes());
-        rewritten.extend_from_slice(&[0, 0, 0, 17]);
-        rewritten.extend_from_slice(&packet[40..]);
-        assert_eq!(checksum(&rewritten), 0);
-    }
-
-    #[test]
     fn protocol_independent_flow_round_trip_restores_addresses() {
         let runtime = runtime();
         let fake: IpAddr = "198.18.0.9".parse().unwrap();
@@ -2183,7 +2127,7 @@ mod tests {
         packet[20..22].copy_from_slice(&source_port.to_be_bytes());
         packet[22..24].copy_from_slice(&53_u16.to_be_bytes());
         packet[24..26].copy_from_slice(&8_u16.to_be_bytes());
-        let header = checksum(&packet[..20]);
+        let header = crate::packet::checksum::of(&packet[..20]);
         packet[10..12].copy_from_slice(&header.to_be_bytes());
         packet
     }
@@ -2259,20 +2203,6 @@ mod tests {
             assert!(runtime.translate_inbound(&mut reply, Some(fake)));
             assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 40_000);
         }
-    }
-
-    #[test]
-    fn authentication_header_is_rejected() {
-        let mut packet = vec![0u8; 20];
-        packet[0] = 0x45;
-        packet[9] = 51;
-        assert!(!rewrite_addresses(
-            &mut packet,
-            "10.0.0.1".parse().unwrap(),
-            "198.18.0.1".parse().unwrap(),
-            "100.64.0.1".parse().unwrap(),
-            "192.0.2.1".parse().unwrap(),
-        ));
     }
 
     #[test]

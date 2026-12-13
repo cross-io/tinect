@@ -1,6 +1,9 @@
-//! Pure inner-IP parsing, flow inspection, and TCP MSS clamping.
+//! Dataplane packet transforms: flow inspection for the egress ACL, TCP MSS
+//! clamping and segmentation, DSCP marking, and Packet-Too-Big generation.
+//! Header parsing and checksums come from the shared [`crate::packet`] layer.
 
 use super::*;
+use crate::packet::{ICMP, ICMPV6, IpView, TCP, UDP, checksum};
 
 /// The portion of an inner IPv4/IPv6 packet that routing and policy need.
 /// IPv6 extension headers are walked so TCP/UDP behind Hop-by-Hop, Routing,
@@ -17,51 +20,39 @@ pub struct PacketMeta {
 }
 
 pub fn inspect_packet(packet: &[u8]) -> Option<PacketMeta> {
-    match packet.first().map(|byte| byte >> 4) {
-        Some(4) => inspect_ipv4_packet(packet),
-        Some(6) => inspect_ipv6_packet(packet),
-        _ => None,
-    }
-}
-
-/// Returns the destination from a syntactically valid IPv4/IPv6 header,
-/// without requiring a recognized transport protocol. Direct fallback must be
-/// able to handle fake-IP packets whose L4 protocol is intentionally opaque.
-pub fn inspect_ip_destination(packet: &[u8]) -> Option<IpAddr> {
-    match packet.first().map(|byte| byte >> 4) {
-        Some(4) if packet.len() >= 20 => {
-            let header_len = usize::from(packet[0] & 0x0f) * 4;
-            (header_len >= 20 && packet.len() >= header_len).then(|| {
-                IpAddr::V4(Ipv4Addr::new(
-                    packet[16], packet[17], packet[18], packet[19],
-                ))
-            })
-        }
-        Some(6) if packet.len() >= 40 => Some(IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(&packet[24..40]).ok()?,
-        ))),
-        _ => None,
-    }
-}
-
-/// Returns the source from a syntactically valid IPv4/IPv6 header without
-/// requiring a recognized transport protocol. Source binding is an IP-layer
-/// identity check and must also cover unknown protocols and fragments.
-pub fn inspect_ip_source(packet: &[u8]) -> Option<IpAddr> {
-    match packet.first().map(|byte| byte >> 4) {
-        Some(4) if packet.len() >= 20 => {
-            let header_len = usize::from(packet[0] & 0x0f) * 4;
-            (header_len >= 20 && packet.len() >= header_len).then(|| {
-                IpAddr::V4(Ipv4Addr::new(
-                    packet[12], packet[13], packet[14], packet[15],
-                ))
-            })
-        }
-        Some(6) if packet.len() >= 40 => Some(IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(&packet[8..24]).ok()?,
-        ))),
-        _ => None,
-    }
+    let view = IpView::parse(packet)?;
+    // A port ACL cannot safely authorize an IP fragment without a bounded,
+    // source-isolated reassembler. In a non-first fragment the transport
+    // bytes are arbitrary payload, not ports; even a first fragment cannot be
+    // authorized independently of its companions. An IPv6 Authentication
+    // Header is refused as well; ESP and unknown protocols have no
+    // recognized transport.
+    let transport = view
+        .unfragmented()
+        .filter(|transport| !transport.authenticated)?;
+    let protocol = match transport.protocol {
+        TCP => Protocol::Tcp,
+        UDP => Protocol::Udp,
+        ICMP => Protocol::Icmp,
+        ICMPV6 => Protocol::Icmpv6,
+        _ => return None,
+    };
+    let offset = transport.offset;
+    let (source_port, destination_port) = match packet.get(offset..offset + 4) {
+        Some(ports) if matches!(protocol, Protocol::Tcp | Protocol::Udp) => (
+            u16::from_be_bytes([ports[0], ports[1]]),
+            u16::from_be_bytes([ports[2], ports[3]]),
+        ),
+        _ => (0, 0),
+    };
+    Some(PacketMeta {
+        source: view.source,
+        destination: view.destination,
+        protocol,
+        source_port,
+        destination_port,
+        transport_offset: offset,
+    })
 }
 
 /// Returns the six-bit DSCP value from an IPv4 or IPv6 header.
@@ -80,145 +71,22 @@ pub fn packet_dscp(packet: &[u8]) -> Option<u8> {
 /// IPv6 has no header checksum and therefore only needs the traffic-class
 /// bytes updated.
 pub fn set_packet_dscp(packet: &mut [u8], dscp: u8) -> bool {
-    if dscp > 63 {
+    if dscp > 63 || IpView::parse(packet).is_none() {
         return false;
     }
-    match packet.first().map(|byte| byte >> 4) {
-        Some(4) if packet.len() >= 20 => {
-            let header_len = usize::from(packet[0] & 0x0f) * 4;
-            if header_len < 20 || packet.len() < header_len {
-                return false;
-            }
-            packet[1] = (dscp << 2) | (packet[1] & 0x03);
-            packet[10..12].fill(0);
-            let mut sum = 0_u32;
-            let (chunks, []) = packet[..header_len].as_chunks::<2>() else {
-                return false;
-            };
-            for chunk in chunks {
-                sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
-            }
-            while sum >> 16 != 0 {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-            true
-        }
-        Some(6) if packet.len() >= 40 => {
-            let traffic_class = ((packet[0] & 0x0f) << 4) | (packet[1] >> 4);
-            let next = (dscp << 2) | (traffic_class & 0x03);
-            packet[0] = (packet[0] & 0xf0) | (next >> 4);
-            packet[1] = (packet[1] & 0x0f) | (next << 4);
-            true
-        }
-        _ => false,
-    }
-}
-
-fn transport(protocol: u8) -> Option<Protocol> {
-    match protocol {
-        6 => Some(Protocol::Tcp),
-        17 => Some(Protocol::Udp),
-        1 => Some(Protocol::Icmp),
-        58 => Some(Protocol::Icmpv6),
-        _ => None,
-    }
-}
-
-fn inspect_ipv4_packet(packet: &[u8]) -> Option<PacketMeta> {
-    if packet.len() < 20 {
-        return None;
-    }
-    let header_len = usize::from(packet[0] & 0x0f) * 4;
-    if header_len < 20 || packet.len() < header_len {
-        return None;
-    }
-    // A port ACL cannot safely authorize an IP fragment without a bounded,
-    // source-isolated reassembler. In a non-first fragment the bytes below
-    // are arbitrary transport payload, not source/destination ports; even a
-    // first fragment cannot be authorized independently of its companions.
-    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment & 0x3fff != 0 {
-        return None;
-    }
-    let protocol = transport(packet[9])?;
-    let source = IpAddr::V4(Ipv4Addr::new(
-        packet[12], packet[13], packet[14], packet[15],
-    ));
-    let destination = IpAddr::V4(Ipv4Addr::new(
-        packet[16], packet[17], packet[18], packet[19],
-    ));
-    let (source_port, destination_port) = ports(packet, header_len, protocol);
-    Some(PacketMeta {
-        source,
-        destination,
-        protocol,
-        source_port,
-        destination_port,
-        transport_offset: header_len,
-    })
-}
-
-fn inspect_ipv6_packet(packet: &[u8]) -> Option<PacketMeta> {
-    if packet.len() < 40 {
-        return None;
-    }
-    let source = IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?));
-    let destination = IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?));
-    let mut next = packet[6];
-    let mut offset = 40;
-    // RFC 8200 extension headers. ESP and unknown headers are deliberately
-    // rejected: without seeing the transport protocol an egress ACL cannot
-    // safely decide whether to allow them.
-    for _ in 0..8 {
-        match next {
-            0 | 43 | 60 => {
-                let header = packet.get(offset..offset + 2)?;
-                next = header[0];
-                let length = (usize::from(header[1]) + 1) * 8;
-                offset = offset.checked_add(length)?;
-                if offset > packet.len() {
-                    return None;
-                }
-            }
-            44 => {
-                // Do not parse a partial IPv6 datagram as transport data.
-                // Fragment reassembly has to be an explicit, bounded
-                // data-plane feature before port ACLs can support it.
-                let _header = packet.get(offset..offset + 8)?;
-                return None;
-            }
-            51 => {
-                // ESP authenticates and encrypts everything after its SPI and
-                // sequence number, so the transport header is not visible
-                // here.  Without a bounded ESP decryption boundary an egress
-                // ACL cannot decide what the packet carries; reject it.
-                return None;
-            }
-            _ => break,
-        }
-    }
-    let protocol = transport(next)?;
-    let (source_port, destination_port) = ports(packet, offset, protocol);
-    Some(PacketMeta {
-        source,
-        destination,
-        protocol,
-        source_port,
-        destination_port,
-        transport_offset: offset,
-    })
-}
-
-fn ports(packet: &[u8], offset: usize, protocol: Protocol) -> (u16, u16) {
-    if matches!(protocol, Protocol::Tcp | Protocol::Udp) && packet.len() >= offset + 4 {
-        (
-            u16::from_be_bytes([packet[offset], packet[offset + 1]]),
-            u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]),
-        )
+    if packet[0] >> 4 == 4 {
+        packet[1] = (dscp << 2) | (packet[1] & 0x03);
+        let header_len = usize::from(packet[0] & 0x0f) * 4;
+        packet[10..12].fill(0);
+        let header = checksum::of(&packet[..header_len]);
+        packet[10..12].copy_from_slice(&header.to_be_bytes());
     } else {
-        (0, 0)
+        let traffic_class = ((packet[0] & 0x0f) << 4) | (packet[1] >> 4);
+        let next = (dscp << 2) | (traffic_class & 0x03);
+        packet[0] = (packet[0] & 0xf0) | (next >> 4);
+        packet[1] = (packet[1] & 0x0f) | (next << 4);
     }
+    true
 }
 
 /// Clamp TCP SYN MSS to the effective inner path MTU. This mirrors tinc's
@@ -272,10 +140,10 @@ pub fn clamp_tcp_mss(packet: &mut [u8], mtu: u16) -> bool {
         }
     }
     if changed {
-        packet[ip_len + 16..ip_len + 18].fill(0);
         // The TCP checksum covers the complete segment, not just its header.
         // A SYN may legally carry data (for example, TCP Fast Open).
-        let checksum = tcp_checksum(packet, &meta);
+        packet[ip_len + 16..ip_len + 18].fill(0);
+        let checksum = checksum::transport(packet, ip_len, TCP);
         packet[ip_len + 16..ip_len + 18].copy_from_slice(&checksum.to_be_bytes());
     }
     changed
@@ -306,46 +174,43 @@ pub fn build_ptb_for_oversize(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     if mtu == 0 {
         return None;
     }
-    match original.first().map(|byte| byte >> 4) {
-        Some(4) => build_ipv4_ptb(original, mtu),
-        Some(6) => build_ipv6_ptb(original, mtu),
+    let view = IpView::parse(original)?;
+    // A fragment, or an ICMP error behind any IPv6 extension, must not
+    // trigger another error; neither may a packet whose IPv6 extension
+    // headers hide its transport behind AH.
+    let transport = view
+        .unfragmented()
+        .filter(|transport| !transport.authenticated)?;
+    let (icmp, errors): (u8, &[u8]) = if transport.ipv4 {
+        // Destination Unreachable, Source Quench, Redirect, Time Exceeded,
+        // Parameter Problem.
+        (ICMP, &[3, 4, 5, 11, 12])
+    } else {
+        // Destination Unreachable, Packet Too Big, Time Exceeded, Parameter
+        // Problem.
+        (ICMPV6, &[1, 2, 3, 4])
+    };
+    if transport.protocol == icmp && errors.contains(original.get(transport.offset)?) {
+        return None;
+    }
+    match (view.source, view.destination) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            build_ipv4_ptb(original, source, destination, transport.offset, mtu)
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            build_ipv6_ptb(original, source, destination, mtu)
+        }
         _ => None,
     }
 }
 
-fn ipv4_header_checksum(header: &[u8]) -> u16 {
-    let mut sum = 0_u32;
-    for chunk in header.chunks(2) {
-        sum += if chunk.len() == 2 {
-            u32::from(u16::from_be_bytes([chunk[0], chunk[1]]))
-        } else {
-            u32::from(chunk[0]) << 8
-        };
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn icmp_checksum(data: &[u8]) -> u16 {
-    ipv4_header_checksum(data)
-}
-
-fn build_ipv4_ptb(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
-    if original.len() < 20 {
-        return None;
-    }
-    let ihl = usize::from(original[0] & 0x0f) * 4;
-    if ihl < 20 || original.len() < ihl {
-        return None;
-    }
-    let fragment = u16::from_be_bytes([original[6], original[7]]);
-    if fragment & 0x3fff != 0 {
-        return None;
-    }
-    let src = Ipv4Addr::new(original[12], original[13], original[14], original[15]);
-    let dst = Ipv4Addr::new(original[16], original[17], original[18], original[19]);
+fn build_ipv4_ptb(
+    original: &[u8],
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    ihl: usize,
+    mtu: u16,
+) -> Option<Vec<u8>> {
     // RFC 1812: never send ICMP errors for multicast, broadcast, loopback,
     // or unspecified sources/destinations (loops/amplification).
     if src.is_multicast()
@@ -358,19 +223,6 @@ fn build_ipv4_ptb(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
         || dst.is_unspecified()
     {
         return None;
-    }
-    let protocol = original[9];
-    if protocol == 1 {
-        let transport = ihl;
-        if original.len() <= transport {
-            return None;
-        }
-        // Never answer an ICMP error with another error (loops/amplification).
-        // Destination Unreachable (3), Source Quench (4), Redirect (5),
-        // Time Exceeded (11), Parameter Problem (12).
-        if matches!(original[transport], 3 | 4 | 5 | 11 | 12) {
-            return None;
-        }
     }
     let embedded_len = ihl.checked_add(8)?;
     if original.len() < embedded_len {
@@ -386,11 +238,11 @@ fn build_ipv4_ptb(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
     // Identification 0, flags 0, TTL 64, protocol ICMP.
     packet[8] = 64;
-    packet[9] = 1;
+    packet[9] = ICMP;
     packet[12..16].copy_from_slice(&original[16..20]);
     packet[16..20].copy_from_slice(&original[12..16]);
-    let checksum = ipv4_header_checksum(&packet[..20]);
-    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let header = checksum::of(&packet[..20]);
+    packet[10..12].copy_from_slice(&header.to_be_bytes());
     packet[20] = 3;
     packet[21] = 4;
     // RFC 1191 / Linux `struct icmphdr.un.frag`: bytes 4..6 are unused (0),
@@ -398,50 +250,22 @@ fn build_ipv4_ptb(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     // 4..6, which kernels/tcpdump read as unused and ignore.
     packet[26..28].copy_from_slice(&mtu.to_be_bytes());
     packet[28..28 + embedded_len].copy_from_slice(&original[..embedded_len]);
-    let checksum = icmp_checksum(&packet[20..]);
-    packet[22..24].copy_from_slice(&checksum.to_be_bytes());
+    let icmp = checksum::of(&packet[20..]);
+    packet[22..24].copy_from_slice(&icmp.to_be_bytes());
     Some(packet)
 }
 
-fn build_ipv6_ptb(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
-    if original.len() < 48 {
+fn build_ipv6_ptb(original: &[u8], src: Ipv6Addr, dst: Ipv6Addr, mtu: u16) -> Option<Vec<u8>> {
+    // Multicast, unspecified (::), and loopback (::1) must not trigger errors.
+    if original.len() < 48
+        || src.is_multicast()
+        || dst.is_multicast()
+        || src.is_unspecified()
+        || dst.is_unspecified()
+        || src.is_loopback()
+        || dst.is_loopback()
+    {
         return None;
-    }
-    let src = Ipv6Addr::from(<[u8; 16]>::try_from(&original[8..24]).ok()?);
-    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&original[24..40]).ok()?);
-    if src.is_multicast() || dst.is_multicast() {
-        return None;
-    }
-    // Unspecified (::) and loopback (::1) must not trigger errors either.
-    if src.is_unspecified() || dst.is_unspecified() || src.is_loopback() || dst.is_loopback() {
-        return None;
-    }
-    // Walk extension headers (like `inspect_ipv6_packet`, max 8) to find a
-    // Fragment header or the transport protocol. A fragment or an ICMPv6 error
-    // behind any extension must not trigger another error.
-    let mut next = original[6];
-    let mut offset = 40_usize;
-    for _ in 0..8 {
-        match next {
-            0 | 43 | 60 => {
-                let header = original.get(offset..offset + 2)?;
-                next = header[0];
-                let length = (usize::from(header[1]) + 1) * 8;
-                offset = offset.checked_add(length)?;
-                if offset > original.len() {
-                    return None;
-                }
-            }
-            44 => return None,
-            51 => return None,
-            _ => break,
-        }
-    }
-    if next == 58 {
-        let icmp_type = *original.get(offset)?;
-        if matches!(icmp_type, 1..=4) {
-            return None;
-        }
     }
     let embedded_len = 48_usize;
     let payload_len = 8_usize.checked_add(embedded_len)?;
@@ -449,7 +273,7 @@ fn build_ipv6_ptb(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     let mut packet = vec![0_u8; total_len];
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
-    packet[6] = 58;
+    packet[6] = ICMPV6;
     packet[7] = 64;
     packet[8..24].copy_from_slice(&original[24..40]);
     packet[24..40].copy_from_slice(&original[8..24]);
@@ -457,71 +281,9 @@ fn build_ipv6_ptb(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
     packet[41] = 0;
     packet[44..48].copy_from_slice(&(u32::from(mtu)).to_be_bytes());
     packet[48..48 + embedded_len].copy_from_slice(&original[..embedded_len]);
-    let checksum = icmpv6_checksum(&packet[8..40], &packet[40..]);
-    packet[42..44].copy_from_slice(&checksum.to_be_bytes());
+    let icmp = checksum::transport(&packet, 40, ICMPV6);
+    packet[42..44].copy_from_slice(&icmp.to_be_bytes());
     Some(packet)
-}
-
-fn icmpv6_checksum(addresses: &[u8], icmp: &[u8]) -> u16 {
-    debug_assert_eq!(addresses.len(), 32);
-    let mut sum = 0_u32;
-    for chunk in addresses.chunks(2) {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
-    }
-    let icmp_len = icmp.len() as u32;
-    sum += (icmp_len >> 16) + (icmp_len & 0xffff);
-    sum += 58;
-    for chunk in icmp.chunks(2) {
-        sum += if chunk.len() == 2 {
-            u32::from(u16::from_be_bytes([chunk[0], chunk[1]]))
-        } else {
-            u32::from(chunk[0]) << 8
-        };
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-pub(super) fn tcp_checksum(packet: &[u8], meta: &PacketMeta) -> u16 {
-    let tcp = &packet[meta.transport_offset..];
-    let tcp_len = tcp.len();
-    let mut sum = 0_u32;
-    match (meta.source, meta.destination) {
-        (IpAddr::V4(_), IpAddr::V4(_)) => {
-            for offset in (12..20).step_by(2) {
-                sum += u32::from(u16::from_be_bytes([packet[offset], packet[offset + 1]]));
-            }
-            sum += 6 + tcp_len as u32;
-        }
-        (IpAddr::V6(_), IpAddr::V6(_)) => {
-            let (words, []) = packet[8..40].as_chunks::<2>() else {
-                return 0;
-            };
-            for chunk in words {
-                sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
-            }
-            sum += ((tcp_len as u32) >> 16) + ((tcp_len as u32) & 0xffff) + 6;
-        }
-        _ => return 0,
-    }
-    for chunk in tcp.chunks(2) {
-        sum += if chunk.len() == 2 {
-            u32::from(u16::from_be_bytes([chunk[0], chunk[1]]))
-        } else {
-            u32::from(chunk[0]) << 8
-        };
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-pub fn inspect_ipv4_flow(packet: &[u8]) -> Option<(IpAddr, Protocol, u16)> {
-    let meta = inspect_packet(packet)?;
-    Some((meta.destination, meta.protocol, meta.destination_port))
 }
 
 /// Returns whether a destination may be reinjected by direct fallback.
@@ -625,17 +387,15 @@ pub fn segment_tcp_gso(packet: &[u8], mtu: u16) -> Option<Vec<Vec<u8>>> {
             let id = base_id.wrapping_add(index as u16);
             segment[4..6].copy_from_slice(&id.to_be_bytes());
             segment[10..12].fill(0);
-            let checksum = ipv4_header_checksum(&segment[..ip_len]);
-            segment[10..12].copy_from_slice(&checksum.to_be_bytes());
+            let header = checksum::of(&segment[..ip_len]);
+            segment[10..12].copy_from_slice(&header.to_be_bytes());
         } else {
             let payload = u16::try_from(seg_len.checked_sub(40)?).ok()?;
             segment[4..6].copy_from_slice(&payload.to_be_bytes());
         }
         segment[ip_len + 16..ip_len + 18].fill(0);
-        let seg_meta = inspect_packet(&segment)?;
-        debug_assert_eq!(seg_meta.transport_offset, ip_len);
-        let checksum = tcp_checksum(&segment, &seg_meta);
-        segment[ip_len + 16..ip_len + 18].copy_from_slice(&checksum.to_be_bytes());
+        let tcp = checksum::transport(&segment, ip_len, TCP);
+        segment[ip_len + 16..ip_len + 18].copy_from_slice(&tcp.to_be_bytes());
         segments.push(segment);
         offset += chunk;
         index += 1;
@@ -741,7 +501,7 @@ mod tests {
         packet[0] = 0x60;
         packet[24..40].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
         assert_eq!(
-            inspect_ip_destination(&packet),
+            IpView::parse(&packet).map(|view| view.destination),
             Some("2001:db8::1".parse::<IpAddr>().unwrap())
         );
         assert!(inspect_packet(&packet).is_none());
@@ -754,7 +514,7 @@ mod tests {
         packet[9] = 143;
         packet[16..20].copy_from_slice(&[198, 51, 100, 1]);
         assert_eq!(
-            inspect_ip_destination(&packet),
+            IpView::parse(&packet).map(|view| view.destination),
             Some("198.51.100.1".parse::<IpAddr>().unwrap())
         );
         assert!(inspect_packet(&packet).is_none());
@@ -764,8 +524,11 @@ mod tests {
     fn direct_destination_lookup_rejects_invalid_headers() {
         let mut ipv4 = vec![0_u8; 20];
         ipv4[0] = 0x44;
-        assert_eq!(inspect_ip_destination(&ipv4), None);
-        assert_eq!(inspect_ip_destination(&[0x60; 39]), None);
+        assert_eq!(IpView::parse(&ipv4).map(|view| view.destination), None);
+        assert_eq!(
+            IpView::parse(&[0x60; 39]).map(|view| view.destination),
+            None
+        );
     }
 
     #[test]
@@ -855,16 +618,6 @@ mod tests {
         assert!(!clamp_tcp_mss(&mut malformed_option, 1200));
         malformed_option[41] = 6;
         assert!(!clamp_tcp_mss(&mut malformed_option, 1200));
-
-        let meta = PacketMeta {
-            source: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            destination: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            protocol: Protocol::Tcp,
-            source_port: 0,
-            destination_port: 0,
-            transport_offset: 0,
-        };
-        assert_eq!(tcp_checksum(&[0; 20], &meta), 0);
     }
 
     fn ipv4_oversize_packet() -> Vec<u8> {
@@ -1009,9 +762,9 @@ mod tests {
             *byte = (i % 251) as u8;
         }
         let meta = inspect_packet(&packet).expect("valid TCP packet");
-        let checksum = tcp_checksum(&packet, &meta);
+        let checksum = checksum::transport(&packet, meta.transport_offset, TCP);
         packet[36..38].copy_from_slice(&checksum.to_be_bytes());
-        let ip_checksum = ipv4_header_checksum(&packet[..20]);
+        let ip_checksum = checksum::of(&packet[..20]);
         packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
         packet
     }
@@ -1030,7 +783,7 @@ mod tests {
         ]);
         let mut probe = segment.to_vec();
         probe[meta.transport_offset + 16..meta.transport_offset + 18].fill(0);
-        stored == tcp_checksum(&probe, &meta)
+        stored == checksum::transport(&probe, meta.transport_offset, TCP)
     }
 
     #[test]
@@ -1104,7 +857,7 @@ mod tests {
             *byte = (i % 251) as u8;
         }
         let meta = inspect_packet(&packet).expect("valid TCPv6 packet");
-        let checksum = tcp_checksum(&packet, &meta);
+        let checksum = checksum::transport(&packet, meta.transport_offset, TCP);
         packet[56..58].copy_from_slice(&checksum.to_be_bytes());
         packet
     }
@@ -1127,7 +880,10 @@ mod tests {
                 segment[meta.transport_offset + 16],
                 segment[meta.transport_offset + 17],
             ]);
-            assert_eq!(stored, tcp_checksum(&probe, &meta));
+            assert_eq!(
+                stored,
+                checksum::transport(&probe, meta.transport_offset, TCP)
+            );
             let seq = u32::from_be_bytes(
                 segment[meta.transport_offset + 4..meta.transport_offset + 8]
                     .try_into()

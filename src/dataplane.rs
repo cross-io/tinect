@@ -10,7 +10,7 @@ use crate::{
     task::DaemonSupervisor,
     topology::Topology,
 };
-use crate::{circuit::CircuitId, crypto};
+use crate::{circuit::CircuitId, crypto, packet::IpView};
 use ed25519_dalek::SigningKey;
 use ipnet::IpNet;
 use std::sync::{
@@ -56,12 +56,12 @@ use route::{
 
 pub use egress::{EgressPolicy, SourceAddressPolicy};
 use packet::clamp_mss_if_enabled;
-pub use packet::{
-    build_ptb_for_oversize, direct_eligible, inspect_ip_destination, inspect_ip_source,
-    inspect_ipv4_flow, inspect_packet, packet_dscp, segment_tcp_gso, set_packet_dscp,
-};
 #[cfg(test)]
-use packet::{clamp_tcp_mss, tcp_checksum};
+use packet::clamp_tcp_mss;
+pub use packet::{
+    build_ptb_for_oversize, direct_eligible, inspect_packet, packet_dscp, segment_tcp_gso,
+    set_packet_dscp,
+};
 pub use relay::{RelayError, relay_once};
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1564,7 +1564,8 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                 tx_metrics.tun_tx(size);
                 continue;
             }
-            let Some(destination) = inspect_ip_destination(&packet[..size]) else {
+            let Some(destination) = IpView::parse(&packet[..size]).map(|view| view.destination)
+            else {
                 tx_metrics.reject("packet:unsupported_or_malformed");
                 continue;
             };
@@ -1613,10 +1614,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                 // discovery is not eligible for direct fallback. Filter it
                 // before querying conntrack; some kernels reject a tuple for
                 // these messages with EINVAL instead of reporting no entry.
-                if route_hint.is_none()
-                    && let Some(destination) = inspect_ip_destination(&packet[..size])
-                    && !direct_eligible(destination)
-                {
+                if route_hint.is_none() && !direct_eligible(destination) {
                     continue;
                 }
                 if let Err(error) = direct
@@ -1634,7 +1632,9 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                     tx_metrics.reject("fake_ip:translation_failed");
                     continue;
                 }
-                let Some(fallback_destination) = inspect_ip_destination(&packet[..size]) else {
+                let Some(fallback_destination) =
+                    IpView::parse(&packet[..size]).map(|view| view.destination)
+                else {
                     tx_metrics.reject("packet:unsupported_or_malformed");
                     continue;
                 };
@@ -1712,7 +1712,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                     direct_flow_order.remove(&seq);
                 }
             }
-            if route_hint.is_none() && inspect_ipv4_flow(&packet[..size]).is_none() {
+            if route_hint.is_none() && inspect_packet(&packet[..size]).is_none() {
                 tx_metrics.reject("packet:unsupported_or_malformed");
                 continue;
             }
@@ -2293,7 +2293,8 @@ mod mss_tests {
         packet[44..].copy_from_slice(b"hello"); // TCP Fast Open-style SYN data
 
         let meta = inspect_packet(&packet).expect("valid IPv4 TCP packet");
-        let checksum = tcp_checksum(&packet, &meta);
+        let checksum =
+            crate::packet::checksum::transport(&packet, meta.transport_offset, crate::packet::TCP);
         packet[36..38].copy_from_slice(&checksum.to_be_bytes());
         assert!(ipv4_tcp_checksum_is_valid(&packet));
 
@@ -3091,9 +3092,10 @@ mod tests {
         packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
         packet[20..22].copy_from_slice(&50000u16.to_be_bytes());
         packet[22..24].copy_from_slice(&1234u16.to_be_bytes());
+        let meta = inspect_packet(&packet).unwrap();
         assert_eq!(
-            inspect_ipv4_flow(&packet),
-            Some(("1.1.1.1".parse().unwrap(), Protocol::Udp, 1234))
+            (meta.destination, meta.protocol, meta.destination_port),
+            ("1.1.1.1".parse().unwrap(), Protocol::Udp, 1234)
         );
     }
     #[test]
@@ -3113,7 +3115,6 @@ mod tests {
         assert_eq!(meta.destination, "2001:db8::2".parse::<IpAddr>().unwrap());
         assert_eq!(meta.protocol, Protocol::Udp);
         assert_eq!(meta.destination_port, 443);
-        assert_eq!(inspect_ipv4_flow(&packet).unwrap().1, Protocol::Udp);
     }
     #[test]
     fn clamps_ipv6_syn_mss() {

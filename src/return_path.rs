@@ -8,12 +8,12 @@
 use crate::{
     circuit::CircuitId,
     link::LinkRef,
-    packet::{AH, Direction, Transport, TransportIds},
+    packet::{AH, Direction, IpView, TransportIds},
 };
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -138,17 +138,17 @@ impl ReturnFlowTable {
         link: LinkRef,
         circuit_id: CircuitId,
     ) -> Result<bool, &'static str> {
-        let parsed = ParsedPacket::parse(packet).ok_or("malformed IP packet")?;
-        if parsed.transport.protocol == AH {
+        let view = IpView::parse(packet).ok_or("malformed IP packet")?;
+        let transport = view.transport.ok_or("malformed IP packet")?;
+        if transport.protocol == AH || transport.authenticated {
             return Err("AH cannot be return-path translated");
         }
-        let ids = parsed
-            .transport
+        let ids = transport
             .ids(packet, Direction::Forward)
             .ok_or("supported transport header is unavailable")?;
         let forward = ForwardTuple {
-            source: parsed.source,
-            destination: parsed.destination,
+            source: view.source,
+            destination: view.destination,
             protocol: ids.protocol,
             source_id: ids.local,
             destination_id: ids.remote,
@@ -174,8 +174,8 @@ impl ReturnFlowTable {
             return Err("return-flow capacity exhausted");
         }
         let base = FlowTuple {
-            remote: parsed.destination,
-            local: parsed.source,
+            remote: view.destination,
+            local: view.source,
             protocol: ids.protocol,
             remote_id: ids.remote,
             local_id: ids.local,
@@ -218,16 +218,16 @@ impl ReturnFlowTable {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
-        let parsed = ParsedPacket::parse(packet)?;
+        let view = IpView::parse(packet)?;
         // Only rewritable transports are return-translated; opaque protocols
         // fall back to ordinary route lookup.
-        let ids = parsed
-            .transport
+        let ids = view
+            .transport?
             .ids(packet, Direction::Return)
             .filter(TransportIds::is_rewritable)?;
         let key = FlowTuple {
-            remote: parsed.source,
-            local: parsed.destination,
+            remote: view.source,
+            local: view.destination,
             protocol: ids.protocol,
             remote_id: ids.remote,
             local_id: ids.local,
@@ -314,34 +314,6 @@ fn prune(state: &mut State, now: Instant) {
     state.reverse.retain(|_, flow| flow.expires > now);
     let reverse = &state.reverse;
     state.forward.retain(|_, key| reverse.contains_key(key));
-}
-
-struct ParsedPacket {
-    source: IpAddr,
-    destination: IpAddr,
-    transport: Transport,
-}
-
-impl ParsedPacket {
-    fn parse(packet: &[u8]) -> Option<Self> {
-        let transport = Transport::locate(packet)?;
-        let (source, destination) = if transport.ipv4 {
-            (
-                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
-                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?)),
-            )
-        } else {
-            (
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?)),
-            )
-        };
-        Some(Self {
-            source,
-            destination,
-            transport,
-        })
-    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

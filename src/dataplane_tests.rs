@@ -506,7 +506,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
     receiver.install(circuit_id, identity.verifying_key(), data_key);
     let inner = receiver.open_data(&frame).unwrap().3;
     assert_eq!(
-        inspect_ip_destination(&inner),
+        IpView::parse(&inner).map(|view| view.destination),
         Some("192.0.2.7".parse().unwrap())
     );
     assert!(metrics.snapshot().dataplane.tun_rx_packets >= 1);

@@ -713,15 +713,16 @@ pub mod quicp {
 /// the guard retains the legacy behavior of dropping all matching RSTs.
 #[cfg(target_os = "linux")]
 pub fn install_quicp_rst_guard(port: u16, socket_mark: Option<u32>) -> Result<(), PlatformError> {
-    use nftnl::{
-        Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, Table, nft_expr,
-    };
+    send_linux_nft_batch(build_quicp_rst_guard(port, socket_mark).finalize())
+}
 
-    let table_name = std::ffi::CString::new(quicp_rst_table_name(port))
-        .map_err(|_| PlatformError::Command("invalid QUICP nft table name".into()))?;
-    let table = Table::new(table_name.as_c_str(), ProtoFamily::Inet);
+#[cfg(target_os = "linux")]
+fn build_quicp_rst_guard(port: u16, socket_mark: Option<u32>) -> nftnl::Batch {
+    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, nft_expr};
+
+    let table_name = CString::new(quicp_rst_table_name(port)).expect("numeric table name");
     let mut batch = Batch::new();
-    batch.add(&table, MsgType::Add);
+    let [table] = replace_owned_tables(&mut batch, &table_name, [ProtoFamily::Inet]);
 
     let mut output = Chain::new(c"output", &table);
     output.set_hook(Hook::Out, 0);
@@ -749,23 +750,11 @@ pub fn install_quicp_rst_guard(port: u16, socket_mark: Option<u32>) -> Result<()
     rule.add_expr(&nft_expr!(cmp == 0x04_u8));
     rule.add_expr(&nft_expr!(verdict drop));
     batch.add(&rule, MsgType::Add);
-
-    if let Err(error) = send_linux_nft_batch(batch.finalize()) {
-        let _ = cleanup_quicp_rst_guard(port);
-        return Err(error);
-    }
-    Ok(())
+    batch
 }
 #[cfg(target_os = "linux")]
 pub fn cleanup_quicp_rst_guard(port: u16) -> Result<(), PlatformError> {
-    use nftnl::{Batch, MsgType, ProtoFamily, Table};
-
-    let table_name = std::ffi::CString::new(quicp_rst_table_name(port))
-        .map_err(|_| PlatformError::Command("invalid QUICP nft table name".into()))?;
-    let table = Table::new(table_name.as_c_str(), ProtoFamily::Inet);
-    let mut batch = Batch::new();
-    batch.add(&table, MsgType::Del);
-    send_linux_nft_batch(batch.finalize())
+    delete_nft_tables(&quicp_rst_table_name(port), &[nftnl::ProtoFamily::Inet])
 }
 
 #[cfg(target_os = "linux")]
@@ -1813,15 +1802,10 @@ impl Drop for HealthyRouteSetManager {
             {
                 table_names.insert(target.table.clone());
             }
-            let mut table_batch = nftnl::Batch::new();
             for table_name in table_names {
-                if let Ok(table_name) = std::ffi::CString::new(table_name) {
-                    let table = nftnl::Table::new(table_name.as_c_str(), nftnl::ProtoFamily::Inet);
-                    table_batch.add(&table, nftnl::MsgType::Del);
+                if let Err(error) = delete_nft_tables(&table_name, &[nftnl::ProtoFamily::Inet]) {
+                    tracing::warn!(error = %error, "failed to delete configured nft table");
                 }
-            }
-            if let Err(error) = send_linux_nft_batch(table_batch.finalize()) {
-                tracing::warn!(error = %error, "failed to delete configured nft table");
             }
         }
     }
@@ -2156,11 +2140,7 @@ pub fn apply_tun_input_firewall(_tun: &TunConfig) -> Result<TunInputFirewallStat
 pub fn cleanup_tun_input_firewall(_state: &TunInputFirewallState) -> Result<(), PlatformError> {
     match std::env::consts::OS {
         #[cfg(target_os = "linux")]
-        "linux" => {
-            let ipv4 = delete_linux_tun_input_table(nftnl::ProtoFamily::Ipv4, &_state.table_name);
-            let ipv6 = delete_linux_tun_input_table(nftnl::ProtoFamily::Ipv6, &_state.table_name);
-            ipv4.and(ipv6)
-        }
+        "linux" => delete_nft_tables(&_state.table_name, &LINUX_PER_FAMILY_TABLES),
         #[cfg(target_os = "macos")]
         "macos" => Ok(()),
         other => Err(PlatformError::Unsupported(other.into())),
@@ -2177,11 +2157,10 @@ pub fn apply_direct_firewall(
         #[cfg(target_os = "linux")]
         "linux" => {
             let owned_table_name = linux_direct_table_name(&tun.name);
-            // A process crash leaves nftables objects behind. Reconcile this
-            // whole daemon-owned table instead of appending duplicate ordered
-            // rules, which could make an old marker rule clear DSCP before a
-            // new loop guard evaluates it.
-            let _ = delete_linux_direct_table(&owned_table_name);
+            // A process crash leaves nftables objects behind. The install
+            // replaces this whole daemon-owned table instead of appending
+            // duplicate ordered rules, which could make an old marker rule
+            // clear DSCP before a new loop guard evaluates it.
             let table_name =
                 match direct.and_then(|config| config.fwmark.map(|fwmark| (config, fwmark))) {
                     Some((config, fwmark)) => {
@@ -2193,7 +2172,10 @@ pub fn apply_direct_firewall(
                         )?;
                         Some(owned_table_name)
                     }
-                    None => None,
+                    None => {
+                        let _ = delete_nft_tables(&owned_table_name, &[nftnl::ProtoFamily::Inet]);
+                        None
+                    }
                 };
             Ok(DirectFirewallState { table_name })
         }
@@ -2208,10 +2190,9 @@ pub fn cleanup_direct_firewall(state: &DirectFirewallState) -> Result<(), Platfo
     let _ = state;
     match std::env::consts::OS {
         #[cfg(target_os = "linux")]
-        "linux" => state
-            .table_name
-            .as_deref()
-            .map_or(Ok(()), delete_linux_direct_table),
+        "linux" => state.table_name.as_deref().map_or(Ok(()), |table_name| {
+            delete_nft_tables(table_name, &[nftnl::ProtoFamily::Inet])
+        }),
         #[cfg(target_os = "macos")]
         "macos" => Ok(()),
         other => Err(PlatformError::Unsupported(other.into())),
@@ -2247,10 +2228,9 @@ pub fn apply_direct_nat(
         #[cfg(target_os = "linux")]
         "linux" => {
             let owned_table_name = linux_direct_nat_table_name(&tun.name);
-            // See the firewall reconciliation above. The zone table must also
-            // be rebuilt so a crash/restart cannot accumulate duplicate zone
+            // See the firewall reconciliation above. The zone table is also
+            // replaced so a crash/restart cannot accumulate duplicate zone
             // and masquerade rules.
-            let _ = delete_linux_direct_nat_table(&owned_table_name);
             let table_name = match direct {
                 Some(config) => {
                     install_linux_direct_nat(
@@ -2263,7 +2243,10 @@ pub fn apply_direct_nat(
                     )?;
                     Some(owned_table_name)
                 }
-                _ => None,
+                None => {
+                    let _ = delete_nft_tables(&owned_table_name, &[nftnl::ProtoFamily::Inet]);
+                    None
+                }
             };
             Ok(DirectNatState { table_name })
         }
@@ -2279,7 +2262,7 @@ pub fn cleanup_direct_nat(state: &DirectNatState) -> Result<(), PlatformError> {
     match std::env::consts::OS {
         #[cfg(target_os = "linux")]
         "linux" => state.table_name.as_deref().map_or(Ok(()), |table_name| {
-            delete_linux_direct_nat_table(table_name)
+            delete_nft_tables(table_name, &[nftnl::ProtoFamily::Inet])
         }),
         #[cfg(target_os = "macos")]
         "macos" => Ok(()),
@@ -2329,11 +2312,7 @@ pub fn apply_exit_network(
 pub fn cleanup_exit_network(_state: &ExitNetworkState) -> Result<(), PlatformError> {
     match std::env::consts::OS {
         #[cfg(target_os = "linux")]
-        "linux" => {
-            let ipv4 = delete_linux_exit_table(nftnl::ProtoFamily::Ipv4, &_state.table_name);
-            let ipv6 = delete_linux_exit_table(nftnl::ProtoFamily::Ipv6, &_state.table_name);
-            ipv4.and(ipv6)
-        }
+        "linux" => delete_nft_tables(&_state.table_name, &LINUX_PER_FAMILY_TABLES),
         #[cfg(target_os = "macos")]
         "macos" => cleanup_macos_exit_firewall(&_state.anchor_name),
         other => Err(PlatformError::Unsupported(other.into())),
@@ -2416,6 +2395,56 @@ fn linux_direct_table_name(tun_name: &str) -> String {
 #[cfg(target_os = "linux")]
 fn linux_direct_nat_table_name(tun_name: &str) -> String {
     linux_owned_table_name("tinect_direct_nat", tun_name)
+}
+
+/// The exit and TUN-input tables exist once per IP family under one name.
+#[cfg(target_os = "linux")]
+const LINUX_PER_FAMILY_TABLES: [nftnl::ProtoFamily; 2] =
+    [nftnl::ProtoFamily::Ipv4, nftnl::ProtoFamily::Ipv6];
+
+/// Starts `batch` with an atomic replacement of the daemon-owned table
+/// `name` in each family and returns the fresh, empty tables for the
+/// caller's chains and rules.
+///
+/// `add`, `delete`, `add` is the standard nftables replace idiom: the first
+/// `add` is a no-op for an existing table, so the `delete` never fails with
+/// ENOENT, and the kernel commits the whole batch at once.  A table left by
+/// a crashed predecessor is therefore replaced rather than appended to, and
+/// no packet observes the table missing.
+#[cfg(target_os = "linux")]
+fn replace_owned_tables<const N: usize>(
+    batch: &mut nftnl::Batch,
+    name: &std::ffi::CStr,
+    families: [nftnl::ProtoFamily; N],
+) -> [nftnl::Table; N] {
+    use nftnl::MsgType;
+
+    families.map(|family| {
+        let table = nftnl::Table::new(name, family);
+        for message in [MsgType::Add, MsgType::Del, MsgType::Add] {
+            batch.add(&table, message);
+        }
+        table
+    })
+}
+
+/// Deletes table `name` from each family, attempting every family even after
+/// a failure so one missing table cannot strand the others.
+#[cfg(target_os = "linux")]
+fn delete_nft_tables(name: &str, families: &[nftnl::ProtoFamily]) -> Result<(), PlatformError> {
+    let name = CString::new(name)
+        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
+    families
+        .iter()
+        .map(|&family| {
+            let mut batch = nftnl::Batch::new();
+            batch.add(
+                &nftnl::Table::new(name.as_c_str(), family),
+                nftnl::MsgType::Del,
+            );
+            send_linux_nft_batch(batch.finalize())
+        })
+        .fold(Ok(()), Result::and)
 }
 
 #[cfg(target_os = "linux")]
@@ -2530,15 +2559,14 @@ fn build_linux_direct_firewall(
     dscp: u8,
     fwmark: u32,
 ) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{
-        Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, Table, nft_expr,
-    };
+    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, nft_expr};
 
     let tun_name = CString::new(tun_name)
         .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
     let table_name = CString::new(table_name)
         .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let table = Table::new(table_name.as_c_str(), ProtoFamily::Inet);
+    let mut batch = Batch::new();
+    let [table] = replace_owned_tables(&mut batch, &table_name, [ProtoFamily::Inet]);
     let mut chain = Chain::new(c"prerouting", &table);
     chain.set_hook(Hook::PreRouting, -150);
     chain.set_type(ChainType::Filter);
@@ -2551,8 +2579,6 @@ fn build_linux_direct_firewall(
     output.set_hook(Hook::Out, -150);
     output.set_type(ChainType::Filter);
     output.set_policy(Policy::Accept);
-    let mut batch = Batch::new();
-    batch.add(&table, MsgType::Add);
     batch.add(&chain, MsgType::Add);
 
     // The mark is reserved by this feature. For every non-zero mark this
@@ -2643,18 +2669,6 @@ fn ipv6_dscp_value(dscp: u8) -> u16 {
     (u16::from(dscp & 0x03) << 14) | u16::from(dscp >> 2)
 }
 
-#[cfg(target_os = "linux")]
-fn delete_linux_direct_table(table_name: &str) -> Result<(), PlatformError> {
-    use nftnl::{Batch, MsgType, ProtoFamily, Table};
-
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let table = Table::new(table_name.as_c_str(), ProtoFamily::Inet);
-    let mut batch = Batch::new();
-    batch.add(&table, MsgType::Del);
-    send_linux_nft_batch(batch.finalize())
-}
-
 /// Owned NAT plumbing for reinjected fallback packets.
 ///
 /// A fallback packet crosses the kernel stack twice with the same tuple.  The
@@ -2700,23 +2714,20 @@ fn build_linux_direct_nat(
     conntrack_zone: u16,
     install_masquerade: bool,
 ) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{
-        Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, Table, nft_expr,
-    };
+    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, nft_expr};
 
     let tun_name = CString::new(tun.name.as_str())
         .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
     let table_name = CString::new(table_name)
         .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let table = Table::new(table_name.as_c_str(), ProtoFamily::Inet);
+    let mut batch = Batch::new();
+    let [table] = replace_owned_tables(&mut batch, &table_name, [ProtoFamily::Inet]);
     let mut raw_prerouting = Chain::new(c"prerouting", &table);
     // Run before conventional raw chains as well as conntrack (-200), so a
     // reinjected packet cannot acquire a zone-zero entry first.
     raw_prerouting.set_hook(Hook::PreRouting, -310);
     raw_prerouting.set_type(ChainType::Filter);
     raw_prerouting.set_policy(Policy::Accept);
-    let mut batch = Batch::new();
-    batch.add(&table, MsgType::Add);
     batch.add(&raw_prerouting, MsgType::Add);
 
     let mut ipv4_zone = Rule::new(&raw_prerouting);
@@ -2789,18 +2800,6 @@ fn build_linux_direct_nat(
 }
 
 #[cfg(target_os = "linux")]
-fn delete_linux_direct_nat_table(table_name: &str) -> Result<(), PlatformError> {
-    use nftnl::{Batch, MsgType, ProtoFamily, Table};
-
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let table = Table::new(table_name.as_c_str(), ProtoFamily::Inet);
-    let mut batch = Batch::new();
-    batch.add(&table, MsgType::Del);
-    send_linux_nft_batch(batch.finalize())
-}
-
-#[cfg(target_os = "linux")]
 fn install_linux_exit_firewall(
     tun: &TunConfig,
     forwarded_exit: bool,
@@ -2815,19 +2814,14 @@ fn build_linux_exit_firewall(
     forwarded_exit: bool,
     table_name: &str,
 ) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{
-        Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, Table, nft_expr,
-    };
+    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, Rule, nft_expr};
 
     let tun_name = CString::new(tun.name.as_str())
         .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
     let table_name = CString::new(table_name)
         .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
     let mut batch = Batch::new();
-    let ipv4 = Table::new(table_name.as_c_str(), ProtoFamily::Ipv4);
-    let ipv6 = Table::new(table_name.as_c_str(), ProtoFamily::Ipv6);
-    batch.add(&ipv4, MsgType::Add);
-    batch.add(&ipv6, MsgType::Add);
+    let [ipv4, ipv6] = replace_owned_tables(&mut batch, &table_name, LINUX_PER_FAMILY_TABLES);
 
     let mut ipv4_forward = Chain::new(c"forward", &ipv4);
     ipv4_forward.set_hook(Hook::Forward, 0);
@@ -2936,19 +2930,14 @@ fn build_linux_tun_input_firewall(
     tun_name: &str,
     table_name: &str,
 ) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{
-        Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, Table, nft_expr,
-    };
+    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, Rule, nft_expr};
 
     let tun_name_c = CString::new(tun_name)
         .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
     let table_name = CString::new(table_name)
         .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
     let mut batch = Batch::new();
-    let ipv4 = Table::new(table_name.as_c_str(), ProtoFamily::Ipv4);
-    let ipv6 = Table::new(table_name.as_c_str(), ProtoFamily::Ipv6);
-    batch.add(&ipv4, MsgType::Add);
-    batch.add(&ipv6, MsgType::Add);
+    let [ipv4, ipv6] = replace_owned_tables(&mut batch, &table_name, LINUX_PER_FAMILY_TABLES);
 
     let mut ipv4_input = Chain::new(c"input", &ipv4);
     // Run before host-owned INPUT chains, so accepting the TUN packet here
@@ -2972,36 +2961,6 @@ fn build_linux_tun_input_firewall(
         batch.add(&rule, MsgType::Add);
     }
     Ok(batch)
-}
-
-#[cfg(target_os = "linux")]
-fn delete_linux_exit_table(
-    family: nftnl::ProtoFamily,
-    table_name: &str,
-) -> Result<(), PlatformError> {
-    use nftnl::{Batch, MsgType, Table};
-
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let table = Table::new(table_name.as_c_str(), family);
-    let mut batch = Batch::new();
-    batch.add(&table, MsgType::Del);
-    send_linux_nft_batch(batch.finalize())
-}
-
-#[cfg(target_os = "linux")]
-fn delete_linux_tun_input_table(
-    family: nftnl::ProtoFamily,
-    table_name: &str,
-) -> Result<(), PlatformError> {
-    use nftnl::{Batch, MsgType, Table};
-
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let table = Table::new(table_name.as_c_str(), family);
-    let mut batch = Batch::new();
-    batch.add(&table, MsgType::Del);
-    send_linux_nft_batch(batch.finalize())
 }
 
 /// Send a finalized libnftnl transaction to NETLINK_NETFILTER and validate
@@ -4011,8 +3970,8 @@ mod tests {
             cleanup_quicp_rst_guard(45679).unwrap();
             return;
         }
-        // Without CAP_NET_ADMIN the kernel rejects the batch, and the guard
-        // install must roll back through the cleanup path before failing.
+        // Without CAP_NET_ADMIN the kernel rejects both the install batch and
+        // the cleanup.
         assert!(install_quicp_rst_guard(45678, Some(7)).is_err());
         assert!(cleanup_quicp_rst_guard(45678).is_err());
     }
@@ -4292,10 +4251,9 @@ mod tests {
         )
         .unwrap();
         assert!(direct_state.table_name.is_some());
-        // nf_tables accepts duplicate table/chain/rule adds (NLM_F_EXCL only
-        // rejects existing rule handles), so re-applying the same owned
-        // configuration is idempotent rather than an error; ownership cleanup
-        // still removes the whole table afterwards.
+        // Re-applying the same owned configuration, as a restart after a
+        // crash does, replaces the table rather than failing or appending
+        // duplicate rules; ownership cleanup still removes the whole table.
         let second_state = apply_direct_firewall(
             &TunConfig {
                 enabled: true,
@@ -4765,14 +4723,6 @@ mod tests {
                 .await
                 .unwrap(),
         }
-    }
-
-    fn delete_nft_table(name: &str) {
-        let name = CString::new(name).unwrap();
-        let table = nftnl::Table::new(name.as_c_str(), nftnl::ProtoFamily::Inet);
-        let mut batch = nftnl::Batch::new();
-        batch.add(&table, nftnl::MsgType::Del);
-        send_linux_nft_batch(batch.finalize()).unwrap();
     }
 
     #[tokio::test]
@@ -5368,8 +5318,8 @@ mod tests {
             name: "v4".into(),
         };
         ensure_nft_table(&second).unwrap();
-        delete_nft_table("tinect_cov_exist");
-        delete_nft_table("tinect_cov_other");
+        delete_nft_tables("tinect_cov_exist", &[nftnl::ProtoFamily::Inet]).unwrap();
+        delete_nft_tables("tinect_cov_other", &[nftnl::ProtoFamily::Inet]).unwrap();
     }
 
     #[test]
@@ -5401,7 +5351,7 @@ mod tests {
         // queried, before the creation batch is ever sent.
         assert!(error.to_string().contains("querying nft set"));
         // The table created before the failed query must not linger.
-        delete_nft_table("tinect_cov_long");
+        delete_nft_tables("tinect_cov_long", &[nftnl::ProtoFamily::Inet]).unwrap();
     }
 
     #[test]
@@ -5527,7 +5477,7 @@ mod tests {
     }
 
     #[test]
-    fn quicp_rst_guard_install_rolls_back_when_the_kernel_rejects_the_batch() {
+    fn quicp_rst_guard_install_replaces_a_conflicting_leftover_table() {
         if unsafe { libc::geteuid() } != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
@@ -5535,8 +5485,8 @@ mod tests {
         }
         let _network_namespace = crate::test_support::NetworkNamespace::enter();
         let port = 45680_u16;
-        // A regular chain named "output" conflicts with the guard's base
-        // chain, so the kernel rejects the guard's batch.
+        // A leftover table holding a regular chain named "output" conflicts
+        // with the guard's base chain; appending to it was rejected.
         let table_name = CString::new(quicp_rst_table_name(port)).unwrap();
         let table = nftnl::Table::new(table_name.as_c_str(), nftnl::ProtoFamily::Inet);
         let chain = nftnl::Chain::new(c"output", &table);
@@ -5545,10 +5495,11 @@ mod tests {
         batch.add(&chain, nftnl::MsgType::Add);
         send_linux_nft_batch(batch.finalize()).unwrap();
 
-        let error = install_quicp_rst_guard(port, None).unwrap_err();
-        assert!(matches!(error, PlatformError::Command(_)));
-        // The failed install ran its rollback: the whole table is gone, so
-        // deleting it again reports the missing table as an error.
+        install_quicp_rst_guard(port, None).unwrap();
+        // A restart over a live guard replaces it as well.
+        install_quicp_rst_guard(port, Some(7)).unwrap();
+        cleanup_quicp_rst_guard(port).unwrap();
+        // One delete removed the whole table.
         assert!(cleanup_quicp_rst_guard(port).is_err());
     }
 
@@ -5748,6 +5699,75 @@ mod builder_tests {
             .finalize();
         assert_eq!(ipv6_dscp_value(0), 0);
         assert_eq!(ipv6_dscp_value(46), 0x800b);
+    }
+
+    /// `(message type, family)` of every nf_tables message in a batch.
+    fn nft_table_messages(batch: &nftnl::FinalizedBatch) -> Vec<(u16, u8)> {
+        let header_len = std::mem::size_of::<libc::nlmsghdr>();
+        let mut messages = Vec::new();
+        for page in batch {
+            let mut offset = 0;
+            while offset + header_len <= page.len() {
+                let header = unsafe {
+                    std::ptr::read_unaligned(page[offset..].as_ptr().cast::<libc::nlmsghdr>())
+                };
+                if header.nlmsg_type >> 8 == libc::NFNL_SUBSYS_NFTABLES as u16 {
+                    // `nfgenmsg.nfgen_family` follows the netlink header.
+                    messages.push((header.nlmsg_type & 0xff, page[offset + header_len]));
+                }
+                offset += (header.nlmsg_len as usize).next_multiple_of(4);
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn owned_nft_tables_are_replaced_atomically_inside_their_install_batch() {
+        use nftnl::ProtoFamily::{Inet, Ipv4, Ipv6};
+
+        let tun = TunConfig {
+            enabled: true,
+            name: "tinect0".into(),
+            addresses: vec!["100.64.0.10/32".parse().unwrap()],
+            mtu: 1280,
+            clamp_mss: true,
+        };
+        let installs = [
+            (
+                build_linux_exit_firewall(&tun, true, "exit").unwrap(),
+                &[Ipv4, Ipv6][..],
+            ),
+            (
+                build_linux_tun_input_firewall(&tun.name, "input").unwrap(),
+                &[Ipv4, Ipv6],
+            ),
+            (
+                build_linux_direct_firewall(&tun.name, "direct", 46, 0x100).unwrap(),
+                &[Inet],
+            ),
+            (
+                build_linux_direct_nat(&tun, "nat", 46, Some(0x100), 32123, true).unwrap(),
+                &[Inet],
+            ),
+            (build_quicp_rst_guard(45681, Some(7)), &[Inet]),
+        ];
+        let (new, delete) = (libc::NFT_MSG_NEWTABLE as u16, libc::NFT_MSG_DELTABLE as u16);
+        for (batch, families) in installs {
+            let messages = nft_table_messages(&batch.finalize());
+            // add + delete + add per family, before any chain or rule, and
+            // no other table message: a crash leftover is replaced in the
+            // same transaction instead of being appended to.
+            let replace = families
+                .iter()
+                .flat_map(|&family| [new, delete, new].map(|kind| (kind, family as u8)))
+                .collect::<Vec<_>>();
+            assert_eq!(messages[..replace.len()], replace);
+            assert!(
+                messages[replace.len()..]
+                    .iter()
+                    .all(|&(kind, _)| kind != new && kind != delete)
+            );
+        }
     }
 
     #[test]
@@ -5999,9 +6019,7 @@ mod builder_tests {
             .is_err()
         );
         assert!(install_linux_tun_input_firewall("bad\0tun", "table").is_err());
-        assert!(delete_linux_direct_nat_table("bad\0table").is_err());
-        assert!(delete_linux_exit_table(nftnl::ProtoFamily::Ipv4, "bad\0table").is_err());
-        assert!(delete_linux_tun_input_table(nftnl::ProtoFamily::Ipv6, "bad\0table").is_err());
+        assert!(delete_nft_tables("bad\0table", &LINUX_PER_FAMILY_TABLES).is_err());
 
         let tun = TunConfig {
             enabled: true,

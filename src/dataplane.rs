@@ -63,7 +63,7 @@ pub use packet::{
 };
 #[cfg(test)]
 use packet::{clamp_tcp_mss, tcp_checksum};
-pub use relay::relay_once_with_feedback;
+pub use relay::{RelayError, relay_once};
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
@@ -169,10 +169,10 @@ mod rfc8_tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(frame.clone()).await.unwrap();
         let labels = parking_lot::RwLock::new(LabelTable::default());
-        assert_eq!(
-            relay_once_with_feedback(&mut rx, &labels).await.unwrap(),
-            Some(id)
-        );
+        assert!(matches!(
+            relay_once(&mut rx, &labels).await,
+            Err(RelayError::UnknownLabel(unknown)) if unknown == id
+        ));
         assert_eq!(crypto::frame_circuit_id(&frame).unwrap(), id);
     }
 

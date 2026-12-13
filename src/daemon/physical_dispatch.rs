@@ -1,6 +1,12 @@
 //! Per-Link physical data-plane workers.
 
-use crate::{carrier, dataplane, physical::PhysicalPayload, task::DaemonSupervisor};
+use crate::{
+    carrier,
+    dataplane::{self, RelayError},
+    link::LinkError,
+    physical::PhysicalPayload,
+    task::DaemonSupervisor,
+};
 use std::{collections::HashMap, sync::Arc};
 
 fn forward_frame(payload: PhysicalPayload) -> Option<Vec<u8>> {
@@ -100,9 +106,10 @@ pub(crate) fn spawn_relay_worker(
         };
         let mut reported_circuit_broken = HashMap::new();
         loop {
-            match crate::dataplane::relay_once_with_feedback(&mut receiver, &labels).await {
-                Ok(Some(circuit_id)) => {
-                    if crate::dataplane::should_report_circuit_broken_feedback(
+            match dataplane::relay_once(&mut receiver, &labels).await {
+                Ok(()) => {}
+                Err(RelayError::UnknownLabel(circuit_id)) => {
+                    if dataplane::should_report_circuit_broken_feedback(
                         &mut reported_circuit_broken,
                         circuit_id,
                         std::time::Instant::now(),
@@ -114,7 +121,7 @@ pub(crate) fn spawn_relay_worker(
                         let feedback_identity = identity.clone();
                         let feedback_tasks = feedback_supervisor.clone();
                         feedback_tasks.spawn_background(async move {
-                            crate::dataplane::send_circuit_broken_feedback(
+                            dataplane::send_circuit_broken_feedback(
                                 &feedback_link,
                                 feedback_identity.as_ref(),
                                 circuit_id,
@@ -123,22 +130,14 @@ pub(crate) fn spawn_relay_worker(
                         });
                     }
                 }
-                Ok(None) => {}
-                Err(crate::carrier::CarrierError::DatagramTooLarge { size, limit }) => {
+                Err(RelayError::Forward(LinkError::DatagramTooLarge { size, limit })) => {
                     tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, packet_bytes = size, datagram_limit = limit, "relay dropped packet exceeding outgoing QUIC DATAGRAM limit");
                 }
-                Err(crate::carrier::CarrierError::AdmissionRejected) => {
+                Err(RelayError::Forward(LinkError::AdmissionRejected)) => {
                     tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, "relay datagram deferred by local priority admission");
                 }
-                Err(crate::carrier::CarrierError::Protocol(error))
-                    if error == "unknown circuit label" =>
-                {
-                    tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, "discarded packet for unopened circuit");
-                }
-                Err(crate::carrier::CarrierError::Protocol(error))
-                    if error.starts_with("invalid forwarded frame:") =>
-                {
-                    tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, error, "discarded malformed opaque forward frame");
+                Err(error @ RelayError::MalformedFrame(_)) => {
+                    tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "discarded malformed opaque forward frame");
                 }
                 Err(error) => {
                     tracing::info!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "relay receive stopped");

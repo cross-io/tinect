@@ -20,7 +20,10 @@ const METRICS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 mod management;
 
-pub use management::{serve, serve_until_cancelled};
+pub use management::{
+    BoundStatusSocket, bind_status_socket, serve, serve_bound_until_cancelled,
+    serve_until_cancelled,
+};
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub node: String,

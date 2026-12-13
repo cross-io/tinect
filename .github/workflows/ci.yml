@@ -43,6 +43,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --release --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --release
+      - name: Validate API documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - name: Validate integration test scripts
         run: |
           bash -n tests/*.sh tests/lib/remote.sh
@@ -174,8 +176,14 @@ jobs:
           - name: circuit-feedback-loss
             path: tests/remote_circuit_feedback.sh
             timing_profile: circuit-fast
+          - name: circuit-path-faults
+            path: tests/remote_circuit_path_faults.sh
+            timing_profile: circuit-fast
           - name: auto-path
             path: tests/remote_auto_path.sh
+          - name: topology-renewal
+            path: tests/remote_topology_renewal.sh
+            timing_profile: topology-fast
           - name: exit-failover
             path: tests/remote_exit_failover.sh
           - name: fake-tcp-nat

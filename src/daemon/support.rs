@@ -21,7 +21,7 @@ use tinect::{
 
 pub(crate) const MAX_TOPOLOGY_SYNC_MESSAGE: usize = u16::MAX as usize + 3;
 pub(crate) const MAX_TOPOLOGY_SNAPSHOT_CHUNKS: usize = 256;
-pub(crate) const MAX_TOPOLOGY_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_TOPOLOGY_SNAPSHOT_BYTES: usize = tinect::topology::MAX_TOPOLOGY_SNAPSHOT_BYTES;
 pub(crate) const MAX_TOPOLOGY_SNAPSHOT_LSAS: usize = 65_536;
 pub(crate) const MAX_TOPOLOGY_SNAPSHOT_NEIGHBORS: usize = 262_144;
 pub(crate) const TOPOLOGY_ACK_SEND_TIMEOUT: Duration = Duration::from_secs(1);

@@ -861,9 +861,9 @@ mod rfc8_tests {
     }
 }
 
-/// Optional local and remote egress capabilities installed on a TUN router.
+/// Local and remote egress capabilities installed on a TUN router.
 pub struct RouterEgress {
-    pub remote: Option<EgressPolicy>,
+    pub remote: EgressPolicy,
     pub source_policy: SourceAddressPolicy,
     pub direct: Option<DirectEgress>,
     pub clamp_mss: bool,
@@ -1001,27 +1001,22 @@ pub async fn apply_topology(
     incoming: &Link,
     advertisements: Vec<crate::topology::LinkStateAdvertisement>,
     topology: &Arc<RwLock<Topology>>,
-) -> Vec<crate::topology::LinkStateAdvertisement> {
+) -> crate::topology::TopologyApplyResult {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut accepted = Vec::new();
+    let mut result = crate::topology::TopologyApplyResult::default();
     {
         let mut database = topology.write().await;
-        database.prune(now);
+        result.generation_changed = database.prune(now);
         for advertisement in advertisements {
             let generation_before = database.generation();
             match database.apply(advertisement.clone(), now) {
-                // A refreshed LSA with the same neighbor/capacity set only
-                // advances the anti-replay sequence.  Reconcile and fanout
-                // only for records that actually change the path set, so a
-                // keepalive-driven advertisement stream cannot wake the
-                // control plane on every tick.
-                Ok(true) if database.generation() != generation_before => {
-                    accepted.push(advertisement)
+                Ok(true) => {
+                    result.generation_changed |= database.generation() != generation_before;
+                    result.fanout.push(advertisement);
                 }
-                Ok(true) => {}
                 Ok(false) => {}
                 Err(crate::topology::TopologyError::Replay) => {
                     tracing::debug!(
@@ -1036,7 +1031,7 @@ pub async fn apply_topology(
             }
         }
     }
-    accepted
+    result
 }
 
 /// Snapshot application is all-or-nothing for malformed records. A sender's
@@ -1046,17 +1041,23 @@ pub async fn apply_topology_snapshot(
     incoming: &Link,
     advertisements: Vec<crate::topology::LinkStateAdvertisement>,
     topology: &Arc<RwLock<Topology>>,
-) -> Result<Vec<crate::topology::LinkStateAdvertisement>, crate::topology::TopologyError> {
+) -> Result<crate::topology::TopologyApplyResult, crate::topology::TopologyError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let mut database = topology.write().await;
-    database.prune(now);
-    database.apply_snapshot(advertisements, now).map_err(|error| {
-        tracing::warn!(peer_name = %incoming.peer, peer_identity = %incoming.peer_identity, error = %error, "reliable topology snapshot rejected");
-        error
-    })
+    let generation_changed = database.prune(now);
+    database
+        .apply_snapshot(advertisements, now)
+        .map(|mut result| {
+            result.generation_changed |= generation_changed;
+            result
+        })
+        .map_err(|error| {
+            tracing::warn!(peer_name = %incoming.peer, peer_identity = %incoming.peer_identity, error = %error, "reliable topology snapshot rejected");
+            error
+        })
 }
 
 /// Connects a TUN device to a single authenticated Link. Routing policy is
@@ -1065,6 +1066,7 @@ pub async fn apply_topology_snapshot(
 pub fn spawn_tun_link(
     device: TunDevice,
     link: Arc<Link>,
+    egress: EgressPolicy,
     source_policy: SourceAddressPolicy,
     supervisor: DaemonSupervisor,
 ) {
@@ -1097,6 +1099,9 @@ pub fn spawn_tun_link(
                 return;
             };
             if !source_policy.authorize(&link.peer_identity, frame.as_ref()) {
+                continue;
+            }
+            if !egress.authorize(&link.peer_identity, frame.as_ref()).await {
                 continue;
             }
             if let Err(error) = device.send(frame.as_ref()).await {
@@ -2194,7 +2199,11 @@ async fn receive_secure_link<F: FakeIpMode>(
                 continue;
             }
             if direction == crypto::DataDirection::DnsReturn {
-                if let Err(reason) = context.circuit_dns.complete(&packet) {
+                if let Err(reason) =
+                    context
+                        .circuit_dns
+                        .complete(link.instance(), circuit_id, &packet)
+                {
                     context.metrics.reject("dns:return_rejected");
                     tracing::debug!(%reason, ?circuit_id, "Circuit DNS response rejected");
                 }
@@ -2236,8 +2245,8 @@ async fn receive_secure_link<F: FakeIpMode>(
             .refresh_binding(link.instance(), circuit_id);
         let source_name = context
             .egress
-            .as_ref()
-            .and_then(|policy| policy.names.get(&source_id))
+            .names
+            .get(&source_id)
             .cloned()
             .unwrap_or_else(|| link.peer.clone());
         context.metrics.circuit_rx(&source_name, packet.len());
@@ -2250,18 +2259,35 @@ async fn receive_secure_link<F: FakeIpMode>(
                     continue;
                 }
             };
-            let Some(policy) = &context.egress else {
-                context.metrics.reject("egress:dns_no_allowed_routes");
-                continue;
-            };
-            if !policy.authorize_dns_upstream(&source_id, upstream.ip()) {
+            if !context
+                .egress
+                .authorize_dns_upstream(&source_id, upstream.ip())
+            {
                 continue;
             }
+            let Some(upstream_permit) = context
+                .circuit_dns
+                .try_acquire_upstream(link.instance(), circuit_id)
+            else {
+                context.metrics.reject("dns:upstream_admission");
+                let payload = encode_dns_response(token, 1, 0, 1, b"upstream admission exhausted");
+                if let Some(frame) =
+                    context
+                        .return_flows
+                        .encrypt_dns_return(link.instance(), circuit_id, &payload)
+                {
+                    let _ = link.send_forward(&frame);
+                } else {
+                    context.metrics.reject("dns:return_no_session");
+                }
+                continue;
+            };
             let wire = wire.to_vec();
             let response_link = link.clone();
             let return_flows = context.return_flows.clone();
             let metrics = context.metrics.clone();
             context.supervisor.spawn_background(async move {
+                let _upstream_permit = upstream_permit;
                 let result = crate::fake_ip::query_upstream(&upstream, &wire)
                     .await
                     .and_then(|message| message.to_vec().map_err(Into::into));
@@ -2300,9 +2326,7 @@ async fn receive_secure_link<F: FakeIpMode>(
             continue;
         }
         context.metrics.capture(&packet);
-        if let Some(policy) = &context.egress
-            && !policy.authorize(&source_id, &packet).await
-        {
+        if !context.egress.authorize(&source_id, &packet).await {
             continue;
         }
         if fake_forward
@@ -2404,7 +2428,7 @@ mod acl_tests {
     fn ipv6_packet_from(source: &str, destination: &str) -> Vec<u8> {
         let mut packet = vec![0_u8; 40];
         packet[0] = 0x60;
-        packet[6] = 59; // No Next Header.
+        packet[6] = 58; // ICMPv6 has no port selector but is explicitly authorizable.
         packet[8..24].copy_from_slice(&source.parse::<Ipv6Addr>().unwrap().octets());
         packet[24..40].copy_from_slice(&destination.parse::<Ipv6Addr>().unwrap().octets());
         packet
@@ -2567,6 +2591,70 @@ mod acl_tests {
         );
     }
 
+    #[tokio::test]
+    async fn empty_acl_allows_only_known_sources_to_exact_tun_addresses() {
+        let metrics = Arc::new(Observability::new(0));
+        let policy = EgressPolicy {
+            names: Arc::new(HashMap::from([("source-key".into(), "source".into())])),
+            allowed_routes: Arc::new(Vec::new()),
+            allowed_local_ports: Arc::new(Vec::new()),
+            local_addresses: Arc::new(vec![
+                "100.64.10.3/24".parse().unwrap(),
+                "2001:db8::3/64".parse().unwrap(),
+            ]),
+            metrics: metrics.clone(),
+        };
+        assert!(
+            policy
+                .authorize("source-key", &ipv4_tcp([100, 64, 10, 3], 443))
+                .await
+        );
+        assert!(
+            !policy
+                .authorize("unknown", &ipv4_tcp([100, 64, 10, 3], 443))
+                .await
+        );
+        assert!(
+            !policy
+                .authorize("source-key", &ipv4_tcp([100, 64, 10, 4], 443))
+                .await
+        );
+        assert!(
+            policy
+                .authorize(
+                    "source-key",
+                    &ipv6_packet_from("2001:db8:1::1", "2001:db8::3"),
+                )
+                .await
+        );
+        assert!(
+            !policy
+                .authorize(
+                    "source-key",
+                    &ipv6_packet_from("2001:db8:1::1", "2001:db8::4"),
+                )
+                .await
+        );
+        assert_eq!(
+            metrics
+                .snapshot()
+                .acl_rejections
+                .get("egress:allowed_route_denied"),
+            Some(&2)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn allow_all_test_fixture_permits_expected_unknown_sources() {
+        let policy = EgressPolicy::allow_all_for_test(Arc::new(Observability::new(0)));
+        assert!(
+            policy
+                .authorize("unknown", &ipv4_tcp([203, 0, 113, 1], 53))
+                .await
+        );
+    }
+
     #[test]
     fn route_acl_stays_independent_from_local_port_acl() {
         let policy = local_port_policy();
@@ -2612,10 +2700,18 @@ mod circuit_dns_tests {
             },
         );
         client
-            .complete(&encode_dns_response(7, 0, 1, 2, b"world"))
+            .complete(
+                1,
+                CircuitId([2; 16]),
+                &encode_dns_response(7, 0, 1, 2, b"world"),
+            )
             .unwrap();
         client
-            .complete(&encode_dns_response(7, 0, 0, 2, b"hello "))
+            .complete(
+                1,
+                CircuitId([2; 16]),
+                &encode_dns_response(7, 0, 0, 2, b"hello "),
+            )
             .unwrap();
         assert_eq!(receiver.await.unwrap().unwrap(), b"hello world");
     }
@@ -2689,13 +2785,21 @@ mod circuit_dns_tests {
         );
 
         client
-            .complete(&encode_dns_response(11, 1, 0, 1, b"upstream failed"))
+            .complete(
+                4,
+                CircuitId([4; 16]),
+                &encode_dns_response(11, 1, 0, 1, b"upstream failed"),
+            )
             .unwrap();
         assert_eq!(receiver.await.unwrap(), Err("upstream failed".into()));
         assert!(!client.state.lock().unwrap().pending.contains_key(&11));
         assert!(
             client
-                .complete(&encode_dns_response(11, 0, 0, 1, b"late"))
+                .complete(
+                    4,
+                    CircuitId([4; 16]),
+                    &encode_dns_response(11, 0, 0, 1, b"late")
+                )
                 .is_err()
         );
     }
@@ -2716,12 +2820,20 @@ mod circuit_dns_tests {
 
         assert!(
             client
-                .complete(&encode_dns_response(12, 0, 0, 0, b"bad"))
+                .complete(
+                    5,
+                    CircuitId([5; 16]),
+                    &encode_dns_response(12, 0, 0, 0, b"bad")
+                )
                 .is_err()
         );
         assert!(
             client
-                .complete(&encode_dns_response(12, 2, 0, 1, b"bad status"))
+                .complete(
+                    5,
+                    CircuitId([5; 16]),
+                    &encode_dns_response(12, 2, 0, 1, b"bad status")
+                )
                 .is_ok()
         );
         assert!(receiver.try_recv().is_ok());
@@ -2737,11 +2849,19 @@ mod circuit_dns_tests {
             },
         );
         client
-            .complete(&encode_dns_response(13, 0, 0, 2, b"first"))
+            .complete(
+                6,
+                CircuitId([6; 16]),
+                &encode_dns_response(13, 0, 0, 2, b"first"),
+            )
             .unwrap();
         assert!(
             client
-                .complete(&encode_dns_response(13, 0, 0, 3, b"wrong count"))
+                .complete(
+                    6,
+                    CircuitId([6; 16]),
+                    &encode_dns_response(13, 0, 0, 3, b"wrong count")
+                )
                 .is_err()
         );
         client.remove_link(6);
@@ -4156,7 +4276,7 @@ mod path_mtu_tests {
         user_packet_fits_current_budget,
     };
     #[cfg(target_os = "linux")]
-    use super::{SourceAddressPolicy, spawn_tun_link};
+    use super::{EgressPolicy, SourceAddressPolicy, spawn_tun_link};
     use crate::carrier::Link;
     use crate::circuit::CircuitId;
     use crate::link::LinkError;
@@ -4768,7 +4888,7 @@ mod path_mtu_tests {
     }
 
     #[tokio::test]
-    async fn topology_application_skips_refreshed_lsas_with_unchanged_path_sets() {
+    async fn topology_application_fans_out_refreshed_lsas_without_changing_generation() {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let key = identity::generate();
         let origin = identity::node_id(&key.verifying_key());
@@ -4799,25 +4919,18 @@ mod path_mtu_tests {
         let topology = Arc::new(tokio::sync::RwLock::new(
             crate::topology::Topology::default(),
         ));
-        assert_eq!(
-            apply_topology(&link, vec![first.clone()], &topology)
-                .await
-                .len(),
-            1
-        );
-        // A higher sequence with the identical neighbor set only advances
-        // anti-replay; it must not fan out to the control plane.
-        assert!(
-            apply_topology(&link, vec![refreshed], &topology)
-                .await
-                .is_empty()
-        );
-        // Replaying the older record is rejected without fanout.
-        assert!(
-            apply_topology(&link, vec![first], &topology)
-                .await
-                .is_empty()
-        );
+        let first_result = apply_topology(&link, vec![first.clone()], &topology).await;
+        assert_eq!(first_result.fanout.len(), 1);
+        assert!(first_result.generation_changed);
+        let generation = topology.read().await.generation();
+        let renewal = apply_topology(&link, vec![refreshed], &topology).await;
+        assert_eq!(renewal.fanout.len(), 1);
+        assert!(!renewal.generation_changed);
+        assert_eq!(topology.read().await.generation(), generation);
+        // Replaying the older record is rejected without fanout or a generation change.
+        let replay = apply_topology(&link, vec![first], &topology).await;
+        assert!(replay.fanout.is_empty());
+        assert!(!replay.generation_changed);
     }
 
     #[tokio::test]
@@ -4894,13 +5007,11 @@ mod path_mtu_tests {
             hickory_proto::rr::RecordType::A,
         ));
         client
-            .complete(&encode_dns_response(
-                token,
-                0,
-                0,
-                1,
-                &answer.to_vec().unwrap(),
-            ))
+            .complete(
+                link.instance(),
+                binding.circuit_id,
+                &encode_dns_response(token, 0, 0, 1, &answer.to_vec().unwrap()),
+            )
             .unwrap();
         let resolved = response.await.unwrap().unwrap();
         assert!(matches!(
@@ -4933,13 +5044,11 @@ mod path_mtu_tests {
         let mut failed = hickory_proto::op::Message::response(0, hickory_proto::op::OpCode::Query);
         failed.metadata.response_code = hickory_proto::op::ResponseCode::ServFail;
         client
-            .complete(&encode_dns_response(
-                token,
-                0,
-                0,
-                1,
-                &failed.to_vec().unwrap(),
-            ))
+            .complete(
+                link.instance(),
+                binding.circuit_id,
+                &encode_dns_response(token, 0, 0, 1, &failed.to_vec().unwrap()),
+            )
             .unwrap();
         let error = match response.await.unwrap() {
             Ok(_) => panic!("SERVFAIL must fail the overlay DNS request"),
@@ -5066,7 +5175,15 @@ mod path_mtu_tests {
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let context = super::SecureReceiveContext {
             identity: Arc::new(identity::generate()),
-            egress: None,
+            egress: {
+                let mut policy = EgressPolicy::allow_all_for_test(metrics.clone());
+                policy.allowed_routes = Arc::new(vec![crate::config::AllowedRoute {
+                    allow: vec!["192.0.2.7/32".parse().unwrap()],
+                    deny: Vec::new(),
+                    r#for: crate::config::RouteSourceSelector::Keyword("any_inc_unknown".into()),
+                }]);
+                policy
+            },
             source_policy: SourceAddressPolicy::default(),
             metrics: metrics.clone(),
             authorizations,
@@ -5223,7 +5340,7 @@ mod path_mtu_tests {
                 if snapshot.acl_rejections.contains_key("dns:malformed_query")
                     && snapshot
                         .acl_rejections
-                        .contains_key("egress:dns_no_allowed_routes")
+                        .contains_key("egress:dns_allowed_route_denied")
                     && snapshot
                         .acl_rejections
                         .contains_key("fake_ip:envelope_on_dns")
@@ -5236,7 +5353,13 @@ mod path_mtu_tests {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|error| {
+            let snapshot = metrics.snapshot();
+            panic!(
+                "secure receive assertions did not converge: {error}; tun_tx_packets={} acl_rejections={:?}",
+                snapshot.dataplane.tun_tx_packets, snapshot.acl_rejections
+            )
+        });
 
         server_link.close("secure receive test complete");
         client_link.close("secure receive test complete");
@@ -5272,25 +5395,19 @@ mod path_mtu_tests {
         let topology = Arc::new(tokio::sync::RwLock::new(
             crate::topology::Topology::default(),
         ));
-        assert_eq!(
-            apply_topology(&link, vec![valid.clone()], &topology)
-                .await
-                .len(),
-            1
-        );
-        assert!(
-            apply_topology(&link, vec![valid.clone()], &topology)
-                .await
-                .is_empty()
-        );
+        let initial = apply_topology(&link, vec![valid.clone()], &topology).await;
+        assert_eq!(initial.fanout.len(), 1);
+        assert!(initial.generation_changed);
+        let generation = topology.read().await.generation();
+        let replay = apply_topology(&link, vec![valid.clone()], &topology).await;
+        assert!(replay.fanout.is_empty());
+        assert!(!replay.generation_changed);
 
         let expired =
             crate::topology::LinkStateAdvertisement::new(origin.clone(), &key, 2, 0, Vec::new());
-        assert!(
-            apply_topology(&link, vec![expired], &topology)
-                .await
-                .is_empty()
-        );
+        let expired_result = apply_topology(&link, vec![expired], &topology).await;
+        assert!(expired_result.fanout.is_empty());
+        assert!(!expired_result.generation_changed);
 
         let refreshed = crate::topology::LinkStateAdvertisement::new(
             origin.clone(),
@@ -5299,11 +5416,12 @@ mod path_mtu_tests {
             expires_at,
             Vec::new(),
         );
-        assert!(
-            apply_topology_snapshot(&link, vec![refreshed], &topology)
-                .await
-                .is_ok()
-        );
+        let refreshed = apply_topology_snapshot(&link, vec![refreshed], &topology)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.fanout.len(), 1);
+        assert!(!refreshed.generation_changed);
+        assert_eq!(topology.read().await.generation(), generation);
         let identity_mismatch = crate::topology::LinkStateAdvertisement::new(
             "00".repeat(16),
             &key,
@@ -5479,7 +5597,13 @@ mod path_mtu_tests {
             vec![("10.64.0.2/32".parse().unwrap(), "other".into())],
             metrics.clone(),
         );
-        spawn_tun_link(tun, server_link.clone(), source_policy, supervisor.clone());
+        spawn_tun_link(
+            tun,
+            server_link.clone(),
+            EgressPolicy::allow_all_for_test(metrics.clone()),
+            source_policy,
+            supervisor.clone(),
+        );
         let mut packet = vec![0_u8; 64];
         packet[0] = 0x45;
         packet[2..4].copy_from_slice(&20_u16.to_be_bytes());

@@ -51,12 +51,20 @@ pub(crate) async fn start_topology_advertisements(
                         .collect(),
                 );
                 let now = unix_now();
-                let (nodes, generation) = {
+                let (nodes, generation, admission_error) = {
                     let mut database = topology.write().await;
                     database.prune(now);
-                    database.insert_local(advertisement.clone());
-                    (database.node_count(now), database.generation())
+                    let result = database.insert_local(advertisement.clone());
+                    (database.node_count(now), database.generation(), result.err())
                 };
+                if let Some(error) = admission_error {
+                    tracing::error!(%error, "local topology advertisement exceeded database capacity");
+                    for link in &peers {
+                        link.mark_topology_unsynchronized();
+                        link.close("local topology capacity exhausted");
+                    }
+                    continue;
+                }
                 let idle_timeout =
                     std::time::Duration::from_secs(node.link_health.idle_timeout_secs);
                 for link in &peers {

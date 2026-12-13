@@ -135,7 +135,8 @@ remote_start() {
   fi
   REMOTE_SOCKETS+=("$socket")
   REMOTE_LOG_NODES+=("$node")
-  sudo -n env "TINECT_TEST_TIMING_PROFILE=$TINECT_TEST_TIMING_PROFILE" \
+  sudo -n env "RUST_LOG=${REMOTE_RUST_LOG:-tinect=info}" \
+    "TINECT_TEST_TIMING_PROFILE=$TINECT_TEST_TIMING_PROFILE" \
     ip netns exec "$ns" "$BIN" up "$REMOTE_WORK/$node.yaml" >"$REMOTE_WORK/$node.log" 2>&1 &
   REMOTE_PIDS+=("$!")
 }

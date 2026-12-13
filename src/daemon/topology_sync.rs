@@ -44,11 +44,7 @@ const TOPOLOGY_SYNC_HEADER_LEN: usize = 18;
 /// encode_wire`: signing bytes (16 + 8 + 8 + 2 + neighbors*22 + 32) plus the
 /// 64-byte signature.
 fn lsa_wire_len(advertisement: &LinkStateAdvertisement) -> usize {
-    advertisement
-        .neighbors
-        .len()
-        .saturating_mul(22)
-        .saturating_add(130)
+    advertisement.wire_len()
 }
 
 pub(crate) fn topology_sync_chunks(

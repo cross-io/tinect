@@ -14,7 +14,7 @@ pub struct InboundDispatch {
 #[derive(Clone)]
 pub(super) struct SecureReceiveContext {
     pub(super) identity: Arc<SigningKey>,
-    pub(super) egress: Option<EgressPolicy>,
+    pub(super) egress: EgressPolicy,
     pub(super) source_policy: SourceAddressPolicy,
     pub(super) metrics: Arc<Observability>,
     pub(super) authorizations: CircuitAuthorizations,

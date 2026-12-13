@@ -322,10 +322,7 @@ pub(crate) async fn start_links(
                             .opens
                             .remove_link(link.instance(), link.lifecycle_token())
                             .await;
-                        outbound_router.remove_relay_labels(link.instance());
-                        outbound_router
-                            .remove_relay_labels_for_outgoing(link.instance());
-                        let broken = outbound_router.remove_bindings(link.instance());
+                        let broken = outbound_router.remove_link(link.instance());
                         notify_broken(&outbound_links, outbound_key.as_ref(), broken).await;
                         remove_link_if_current(
                             &outbound_links,

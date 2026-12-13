@@ -2,7 +2,11 @@
 
 use super::{DaemonState, ManagementOpcode, encode_routes, encode_status};
 use crate::wire::Writer;
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -14,76 +18,232 @@ use tokio_util::sync::CancellationToken;
 const MAX_MANAGEMENT_CONNECTIONS: usize = 64;
 const MANAGEMENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StatusSocketIdentity {
+    device: u64,
+    inode: u64,
+    uid: u32,
+}
+
+/// Owns a successfully bound Unix status listener and its pathname. Cleanup
+/// is skipped when another process has replaced that pathname.
+pub struct BoundStatusSocket {
+    listener: UnixListener,
+    path: PathBuf,
+    identity: StatusSocketIdentity,
+    armed: bool,
+}
+
+impl BoundStatusSocket {
+    fn cleanup(&mut self) -> io::Result<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        let result = remove_if_identity_matches(&self.path, self.identity);
+        if result.is_ok() {
+            self.armed = false;
+        }
+        result
+    }
+}
+
+impl Drop for BoundStatusSocket {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup() {
+            tracing::warn!(path = %self.path.display(), %error, "failed to remove owned status socket");
+        }
+    }
+}
+
+fn socket_identity(path: &Path) -> io::Result<StatusSocketIdentity> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "status path is not a Unix socket",
+        ));
+    }
+    Ok(StatusSocketIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        uid: metadata.uid(),
+    })
+}
+
+fn remove_if_identity_matches(path: &Path, expected: StatusSocketIdentity) -> io::Result<()> {
+    match socket_identity(path) {
+        Ok(actual) if actual == expected => std::fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+struct StatusProbeSocket(libc::c_int);
+
+impl Drop for StatusProbeSocket {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.0) };
+    }
+}
+
+/// Perform an immediate local liveness probe. A backlog-full listener looks
+/// like an in-progress nonblocking connect and is therefore conservatively
+/// occupied; only an explicit refusal proves a stale pathname.
+fn status_socket_is_stale(path: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _socket = StatusProbeSocket(fd);
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() + 1 > address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "status socket path exceeds the platform limit",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = length as u8;
+    }
+    let connected = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::from_ref(&address).cast::<libc::sockaddr>(),
+            length as libc::socklen_t,
+        )
+    } == 0;
+    if connected {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ECONNREFUSED) => Ok(true),
+        Some(libc::EAGAIN | libc::EINPROGRESS | libc::EALREADY) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+/// Bind the management socket synchronously and transfer pathname ownership
+/// to the returned guard. Active sockets and every non-socket file are kept.
+pub fn bind_status_socket(path: impl AsRef<Path>) -> io::Result<BoundStatusSocket> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(identity) = socket_identity(path) {
+        if identity.uid != unsafe { geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "refusing to replace a foreign-UID status socket",
+            ));
+        }
+        match status_socket_is_stale(path) {
+            Ok(true) => remove_if_identity_matches(path, identity)?,
+            Ok(false) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "an active daemon already owns this status socket",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    } else if path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to replace a status path that is not a socket",
+        ));
+    }
+    let listener = UnixListener::bind(path)?;
+    let identity = socket_identity(path)?;
+    if let Err(error) =
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    {
+        let _ = remove_if_identity_matches(path, identity);
+        return Err(error);
+    }
+    Ok(BoundStatusSocket {
+        listener,
+        path: path.to_owned(),
+        identity,
+        armed: true,
+    })
+}
+
 /// Serves binary requests over a local Unix socket without a shutdown source.
-/// Daemons should call [`serve_until_cancelled`] so in-flight client requests
-/// stop with the rest of the daemon.
 pub async fn serve(path: impl AsRef<Path>, state: Arc<RwLock<DaemonState>>) -> io::Result<()> {
     serve_until_cancelled(path, state, CancellationToken::new()).await
 }
 
-/// Serves binary local-management requests until `cancellation` is triggered.
-/// Each client is bounded both in count and total request time, so an owner of
-/// the local socket cannot leave detached reads alive after daemon shutdown.
 pub async fn serve_until_cancelled(
     path: impl AsRef<Path>,
     state: Arc<RwLock<DaemonState>>,
     cancellation: CancellationToken,
 ) -> io::Result<()> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            let metadata = std::fs::symlink_metadata(path)?;
-            if !metadata.file_type().is_socket() || metadata.uid() != unsafe { geteuid() } {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "refusing to replace a status path not owned by this daemon",
-                ));
-            }
-        }
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    // The management interface can return topology and decrypted packet
-    // captures. Keep it restricted to the daemon owner even when that owner
-    // is root; deployments that need delegation should provide it through a
-    // separately authenticated management boundary.
-    #[cfg(unix)]
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    let permits = Arc::new(Semaphore::new(MAX_MANAGEMENT_CONNECTIONS));
-    let mut clients = JoinSet::new();
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break,
-            completed = clients.join_next(), if !clients.is_empty() => {
-                if let Some(Err(error)) = completed {
-                    tracing::debug!(%error, "management client task failed");
+    let listener = bind_status_socket(path)?;
+    serve_bound_until_cancelled(listener, state, cancellation).await
+}
+
+/// Serve an already-owned listener, retaining its guard until clients finish.
+pub async fn serve_bound_until_cancelled(
+    mut bound: BoundStatusSocket,
+    state: Arc<RwLock<DaemonState>>,
+    cancellation: CancellationToken,
+) -> io::Result<()> {
+    let served = async {
+        let permits = Arc::new(Semaphore::new(MAX_MANAGEMENT_CONNECTIONS));
+        let mut clients = JoinSet::new();
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break,
+                completed = clients.join_next(), if !clients.is_empty() => {
+                    if let Some(Err(error)) = completed {
+                        tracing::debug!(%error, "management client task failed");
+                    }
+                    continue;
                 }
+                accepted = bound.listener.accept() => accepted?,
+            };
+            let (stream, _) = accepted;
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
                 continue;
-            }
-            accepted = listener.accept() => accepted?,
-        };
-        let (stream, _) = accepted;
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            continue;
-        };
-        let state = state.clone();
-        let cancellation = cancellation.clone();
-        clients.spawn(async move {
-            let _permit = permit;
-            tokio::select! {
-                _ = cancellation.cancelled() => {}
-                _ = tokio::time::timeout(MANAGEMENT_REQUEST_TIMEOUT, handle_client(stream, state)) => {}
-            }
-        });
+            };
+            let state = state.clone();
+            let cancellation = cancellation.clone();
+            clients.spawn(async move {
+                let _permit = permit;
+                tokio::select! {
+                    _ = cancellation.cancelled() => {}
+                    _ = tokio::time::timeout(MANAGEMENT_REQUEST_TIMEOUT, handle_client(stream, state)) => {}
+                }
+            });
+        }
+        while clients.join_next().await.is_some() {}
+        Ok(())
     }
-    while clients.join_next().await.is_some() {}
-    Ok(())
+    .await;
+    let cleanup = bound.cleanup();
+    served.and(cleanup)
 }
 
 async fn handle_client(mut stream: UnixStream, state: Arc<RwLock<DaemonState>>) {
@@ -194,6 +354,41 @@ mod tests {
             .expect("cancellation stops listener and its accepted clients")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_socket_guard_preserves_active_and_non_socket_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let regular = directory.path().join("regular.sock");
+        std::fs::write(&regular, "do not delete").unwrap();
+        assert!(bind_status_socket(&regular).is_err());
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "do not delete");
+
+        let path = directory.path().join("active.sock");
+        let active = bind_status_socket(&path).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&path).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+        let Err(conflict) = bind_status_socket(&path) else {
+            panic!("an active status socket must not be replaced")
+        };
+        assert_eq!(conflict.kind(), io::ErrorKind::AddrInUse);
+        drop(active);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_guard_cannot_remove_a_rebound_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.sock");
+        let old = bind_status_socket(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let replacement = bind_status_socket(&path).unwrap();
+        drop(old);
+        assert!(socket_identity(&path).is_ok());
+        drop(replacement);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

@@ -82,8 +82,13 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   paths. `DaemonSupervisor` cancels, joins, and enforces shutdown deadlines for top-level tasks.
   `runtime::TaskGroup` is used only by services with multiple long-lived subtasks; it currently
   manages the FakeIP DNS listener. Services that already use a `JoinSet` are not wrapped again.
-  `NetworkResources` tracks the TUN, routes, firewall rules, and NAT resources successfully
-  created at startup and rolls them back during shutdown. The application still holds Router,
+  `NetworkResources` retains the TUN handle until all workers stop, tracks residual route deletion
+  and predecessor-restoration work, and collects detached operation results when the logical worker
+  is cancelled. Partial route operations update the shared token before logical reconciliation
+  commits, preserving kernel route flags and never replaying completed rollback debt. Failed cleanup
+  retains its owner and TUN and retries with bounded backoff until recovery succeeds, rather than
+  dropping the ledger on daemon exit. The status listener binds before network setup, uses a
+  nonblocking liveness probe, and uses a device/inode ownership guard. The application still holds Router,
   FakeIP runtime, and network resources separately after startup, so runtime ownership is not yet
   fully unified.
 - `status`, `observability`: Provide bounded PCAP capture, status snapshots, the Unix management

@@ -64,7 +64,10 @@ overridden by `runtime.status_socket`). It requires root privileges; to review o
 when there is only one daemon in the default directory), `tinect status <config>`, `tinect status
 --node <node-id>` or ` tinect status --socket <path>` to query it; sending ` Ctrl-C` will cancel the
 supervised task and clean up network resources; `runtime.shutdown_timeout_secs` can set the upper
-limit for waiting for task exit (default 10 seconds, range 1..=60).
+limit for waiting for task exit (default 10 seconds, range 1..=60). After tasks stop, cleanup uses
+bounded backoff and retains the resource owner and TUN until it completes. A persistent cleanup
+failure keeps the daemon in degraded shutdown with the failure recorded, rather than discarding
+route predecessors merely to let the process exit.
 
 `status` will return Link health/failure reason, current Circuit path, number of flows, number of
 known topology nodes and topology generation, as well as the number of supervised tasks, whether it
@@ -109,10 +112,12 @@ rtnetlink for overlay routes outside the local TUN subnet and `libnftnl`/`libmnl
 Routes within the TUN subnet affect Tinect's internal routing and do not replace kernel-connected
 routes. Before adding prefixes that could override the default route, Tinect creates underlay host
 routes only for peer endpoints without a more specific route. It tracks these routes and removes
-them at shutdown; existing administrator-managed routes are left unchanged. Set `managed_routes: false`
+them at shutdown. When an exact-prefix administrator route must be replaced, including a default
+route, Tinect records it and restores it after rollback, withdrawal, or shutdown. Restoration uses
+exclusive-add semantics, so it never overwrites a later administrator replacement. Set `managed_routes: false`
 to leave system routes unmanaged while still using TUN and egress selection with external policy
-routing. On macOS, Tinect uses `utun`, `route`, and a dedicated `com.tinect` PF anchor managed by
-`pfctl-rs`. Shutdown removes only routes, PF/nft tables, and status sockets created by Tinect.
+routing. On macOS, Tinect uses `utun`, `route`, and a per-instance `com.tinect.<utun>` PF anchor managed by
+`pfctl-rs`, preventing neighboring daemons from flushing each other's NAT. Shutdown reports cleanup errors and removes only resources owned by that instance. The status listener binds before network setup, and its device/inode guard never removes a regular file or a replacement socket.
 
 After `up` starts, the daemon waits for authenticated peers. By default, it establishes the
 lowest-cost Circuit to each egress using the signed link-state topology, which advertises public-key
@@ -225,3 +230,32 @@ should collect stderr to journald or corresponding logging system.
 The systemd unit for Linux and the launchd template for macOS are located in
 [packaging](../packaging). Please adjust according to the actual binary and configuration paths
 before installation.
+
+## Validation and fault injection
+
+Before submitting Rust changes, run:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
+
+Privileged Linux scenarios use temporary network namespaces and isolated status sockets. Do not
+run them on a production host. Build the integration timing binary and use a non-tmpfs work
+location:
+
+```sh
+cargo build --release --features integration-test-timing
+WORK="$PWD/target/test-work/topology-renewal" \
+  bash tests/remote_topology_renewal.sh
+WORK="$PWD/target/test-work/circuit-path-faults" \
+  bash tests/remote_circuit_path_faults.sh
+```
+
+The first scenario proves that a four-node automatic path survives more than two LSA TTLs without
+redundant OPENs. The second covers direct and two-relay Circuits across downstream restarts, Link
+replacement, duplicate/delay/loss injection, fresh Circuit acknowledgement, and continued traffic.
+The broader `tests/remote_*.sh` matrix additionally covers ACLs, route ownership, PMTU/MSS, fake
+TCP, FakeIP, FEC, reconnects, and cleanup. After a privileged scenario, verify that temporary
+namespaces, TUN devices, routes, qdiscs, sockets, and firewall rules have all been removed.

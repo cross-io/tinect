@@ -453,7 +453,7 @@ async fn query_direct_dns(
     errors: &mut Vec<String>,
 ) -> Option<Vec<u8>> {
     for upstream in &request.upstreams {
-        match crate::fake_ip::query_upstream(upstream, &request.wire).await {
+        match crate::dns::query_upstream(upstream, &request.wire).await {
             Ok(message) => match message.to_vec() {
                 Ok(wire) if dns_response_is_success(&wire) => return Some(wire),
                 Ok(_) => errors.push(format!(
@@ -526,7 +526,7 @@ pub(super) fn serve_query(
     let metrics = context.metrics.clone();
     context.supervisor.spawn_background(async move {
         let _upstream_permit = upstream_permit;
-        let result = crate::fake_ip::query_upstream(&upstream, &wire)
+        let result = crate::dns::query_upstream(&upstream, &wire)
             .await
             .and_then(|message| message.to_vec().map_err(Into::into));
         let (status, response) = match result {

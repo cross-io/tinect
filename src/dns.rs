@@ -9,6 +9,9 @@ use tokio::net::lookup_host;
 
 use crate::config::DnsServer;
 
+mod upstream;
+pub(crate) use upstream::{query_upstream, validate_dns_response};
+
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Shared resolver for all configuration-controlled hostnames.

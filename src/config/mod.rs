@@ -2329,27 +2329,47 @@ mod tests {
     use super::*;
     use crate::test_support::node;
 
+    const LISTEN: &str = "listen: quic://127.0.0.1:4433";
+    const ROUTES: &str = "routes: [{ip_cidr: 10.64.0.2/32, priority: 100}]";
+    const NODE: &str = "id: a\nidentity_key_path: /tmp/a.key\nlisten: quic://127.0.0.1:4433\ntun: {name: tinea, addresses: [10.64.0.1/32]}\n";
+    const FAKE_IP: &str =
+        "fake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\n";
+
+    fn key() -> String {
+        identity::encode_public(&identity::generate().verifying_key())
+    }
+
+    fn parse(yaml: &str) -> Result<Config, ConfigError> {
+        let config: Config = serde_yaml::from_str(yaml)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Writes `yaml` to `dir` and loads it with its site sets.
+    fn load_in(dir: &Path, yaml: &str) -> Result<Config, ConfigError> {
+        let path = dir.join("node.yaml");
+        fs::write(&path, yaml).unwrap();
+        Config::load(path)
+    }
+
+    /// Node `a` with peer `b`: one endpoint, an IP route, a manual path
+    /// without overrides, and a dial target.
+    fn config_yaml() -> String {
+        format!(
+            "{NODE}peers:\n  b:\n    public_key: {}\n    endpoints: [quic://127.0.0.1:4434]\n    {ROUTES}\n    paths:\n      - path: [a, b]\n        override_routes: []\nconnect_to: [b]\n",
+            key()
+        )
+    }
+
     fn config() -> Config {
-        let key = identity::encode_public(&identity::generate().verifying_key());
-        let yaml = format!(
-            r#"
-id: a
-identity_key_path: /tmp/a.key
-listen: quic://127.0.0.1:4433
-tun: {{name: tinea, addresses: [10.64.0.1/32]}}
-peers:
-  b:
-    public_key: {key}
-    endpoints: [quic://127.0.0.1:4434]
-    routes: [{{ip_cidr: 10.64.0.2/32, priority: 100}}]
-    paths:
-      - path: [a, b]
-connect_to: [b]
-"#
-        );
-        let config: Config = serde_yaml::from_str(&yaml).unwrap();
-        config.validate().unwrap();
-        config
+        parse(&config_yaml()).unwrap()
+    }
+
+    /// [`config`] with `from` replaced by `to` in its YAML.
+    fn config_where(from: &str, to: &str) -> Result<Config, ConfigError> {
+        let yaml = config_yaml();
+        assert!(yaml.contains(from), "{from}");
+        parse(&yaml.replace(from, to))
     }
 
     #[test]
@@ -4883,5 +4903,224 @@ tun: {enabled: false}
         configured.listen = "quic-faketcp://127.0.0.1:4433".into();
         let error = configured.listen_endpoint().unwrap_err();
         assert!(error.to_string().contains("Linux"));
+    }
+
+    #[test]
+    fn config_errors_name_the_offending_field() {
+        let endpoints = "endpoints: [quic://127.0.0.1:4434]";
+        for (from, to, message) in [
+            (
+                endpoints,
+                "endpoints: ['garbage://127.0.0.1:4434']",
+                "configuration error: peers.b.endpoints[0] must use quicfull://, quic://, quicfull-faketcp:// or quic-faketcp://, got garbage://127.0.0.1:4434",
+            ),
+            (
+                endpoints,
+                "endpoints: ['quic://']",
+                "configuration error: peers.b.endpoints[0] has an empty address",
+            ),
+            (
+                endpoints,
+                "endpoints: ['quic://2001:db8::1:443']",
+                "configuration error: peers.b.endpoints[0] has an invalid address",
+            ),
+            (
+                LISTEN,
+                "listen: tcp://127.0.0.1:4433",
+                "configuration error: listen must use quicfull://, quic://, quicfull-faketcp:// or quic-faketcp://, got tcp://127.0.0.1:4433",
+            ),
+            (
+                LISTEN,
+                "listen: quic://not-an-address",
+                "configuration error: listen has an invalid QUIC address",
+            ),
+            (&format!("{LISTEN}\n"), "", ""),
+            (
+                "connect_to: [b]\n",
+                "nft_healthy_set: {prefix: missing-separator}\n",
+                "configuration error: nft_healthy_set.prefix must use exactly one non-empty <table>:<set> value",
+            ),
+        ] {
+            let result = config_where(from, to);
+            if message.is_empty() {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.starts_with(message), "{error}");
+            }
+        }
+
+        let key = key();
+        for (peers, message) in [
+            (
+                format!("  b:\n    public_key: ' {key} '\n    endpoints: []\n"),
+                "configuration error: peers.b.public_key must use canonical base64-no-pad encoding",
+            ),
+            (
+                "  b:\n    public_key: not-a-canonical-key\n    endpoints: []\n".to_owned(),
+                "configuration error: peers.b.public_key: ",
+            ),
+            (
+                format!(
+                    "  b:\n    public_key: {key}\n    endpoints: []\n  c:\n    public_key: {key}\n    endpoints: []\n"
+                ),
+                "configuration error: peers.c.public_key duplicates another configured peer identity",
+            ),
+        ] {
+            let error = parse(&format!("{NODE}peers:\n{peers}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn route_override_errors_name_the_ambiguous_form() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("s.txt"), "ip-cidr:192.0.2.0/24\n").unwrap();
+        for (overrides, message) in [
+            (
+                "[{ip_cidr: 192.0.2.0/24, priority_delta: 1}]",
+                "override route with a selector must use priority",
+            ),
+            (
+                "[{ip_cidr: 192.0.2.0/24, priority: 1, priority_delta: 1}]",
+                "override route must specify exactly one of priority or priority_delta",
+            ),
+            (
+                "[{ip_cidr: 192.0.2.0/24}]",
+                "override route must specify exactly one of priority or priority_delta",
+            ),
+            (
+                "[{ip_cidr: 192.0.2.0/24, domain: example.test, priority: 1}]",
+                "override route must use at most one selector",
+            ),
+            (
+                "[{priority: 1}, {ip_cidr: 192.0.2.0/24, priority: 1}]",
+                "cannot combine wildcard and prefix override routes",
+            ),
+            (
+                "[{priority_delta: 1}, {priority_delta: 2}]",
+                "cannot combine wildcard and prefix override routes",
+            ),
+            (
+                "[{domain: example.test, priority: 1}, {domain: example.test, priority: 2}]",
+                "repeats override selector domain:example.test",
+            ),
+            (
+                "[{site_set: ./s.txt, priority: 1}, {site_set: ./s.txt, priority: 2}]",
+                "repeats override selector site_set:./s.txt",
+            ),
+        ] {
+            let yaml = config_yaml()
+                .replace(
+                    "override_routes: []",
+                    &format!("override_routes: {overrides}"),
+                )
+                .replace("connect_to: [b]\n", &format!("connect_to: [b]\n{FAKE_IP}"));
+            let error = load_in(dir.path(), &yaml).unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!("configuration error: path to b {message}")),
+                "{overrides}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_cidr_selectors_resolve_to_their_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured = load_in(
+            dir.path(),
+            &config_yaml().replace(ROUTES, "routes: [{ip_cidr: 192.0.2.1/24}]"),
+        )
+        .unwrap();
+        assert_eq!(configured.peers["b"].routes[0].priority, 100);
+        assert_eq!(
+            configured.route_imports()[0].prefix,
+            "192.0.2.0/24".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn section_defaults_apply_to_omitted_and_partial_sections() {
+        let configured = config();
+        assert!(configured.tun.enabled);
+        assert_eq!(configured.tun.mtu, 1280);
+        assert!(configured.tun.clamp_mss);
+        assert_eq!(configured.runtime.pcap_buffer_packets, 0);
+        assert_eq!(configured.runtime.shutdown_timeout_secs, 10);
+        assert_eq!(configured.link_health, LinkHealthConfig::default());
+        assert_eq!(configured.path_migration, PathMigrationConfig::default());
+        assert_eq!(configured.repair_rate, 0.0);
+
+        let partial = config_where(
+            "connect_to: [b]\n",
+            "connect_to: [{peer: b}]\nruntime: {pcap_buffer_packets: 8}\nlink_health: {keepalive_secs: 5}\npath_migration: {deadline_secs: 7}\nnft_healthy_set: {}\n",
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(partial.is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let partial = partial.unwrap();
+            assert_eq!(partial.connect_to[0].repair_rate(), 0.0);
+            assert_eq!(partial.runtime.pcap_buffer_packets, 8);
+            assert_eq!(partial.runtime.shutdown_timeout_secs, 10);
+            assert_eq!(partial.link_health.keepalive_secs, 5);
+            assert_eq!(partial.link_health.idle_timeout_secs, 35);
+            assert_eq!(partial.link_health.reconnect_interval_secs, 2);
+            assert_eq!(partial.path_migration.readiness_stability_secs, 1);
+            assert_eq!(partial.path_migration.deadline_secs, 7);
+            assert_eq!(partial.path_migration.drain_timeout_secs, 1);
+        }
+    }
+
+    /// The annotated reference configuration in `docs/config.md` uses only
+    /// fields of the schema.
+    #[test]
+    fn documented_configuration_matches_the_schema() {
+        let docs = include_str!("../../docs/config.md");
+        let yaml = docs
+            .split("```yaml\n")
+            .nth(1)
+            .and_then(|block| block.split("```").next())
+            .unwrap();
+        serde_yaml::from_str::<Config>(yaml).unwrap();
+    }
+
+    /// Every configuration shipped under `examples/` loads, except where it
+    /// uses a section the host platform does not support.
+    #[test]
+    fn shipped_example_configs_load() {
+        fn yaml_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    yaml_files(&path, files);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "yaml")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        yaml_files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples"),
+            &mut files,
+        );
+        assert!(files.len() >= 4, "{files:?}");
+        for path in files {
+            let result = Config::load(&path);
+            if !cfg!(target_os = "linux") && path.ends_with("examples/client.yaml") {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("direct is supported only on Linux"),
+                    "{error}"
+                );
+            } else {
+                result.unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            }
+        }
     }
 }

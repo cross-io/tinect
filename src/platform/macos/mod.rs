@@ -10,10 +10,14 @@ pub use routes::{
     DisplacedRoute, cleanup_owned_overlay_routes, cleanup_underlay_routes, install_overlay_routes,
 };
 
-use super::{PlatformError, TunDevice, conntrack::ConntrackTuple, forwarding};
+use super::{PlatformError, TunDevice, conntrack::ConntrackTuple, forwarding, set_socket_option};
 use crate::config::{DirectConfig, TunConfig};
 use ipnet::IpNet;
-use std::{net::IpAddr, process::Command};
+use std::ffi::CString;
+use std::io;
+use std::net::{IpAddr, UdpSocket};
+use std::num::NonZeroU32;
+use std::process::Command;
 
 pub fn configure_tun(
     config: &mut tun::Configuration,
@@ -209,6 +213,37 @@ impl ConntrackWorker {
     }
 }
 
+/// Restricts `socket` to `interface` (`IP_BOUND_IF`).
+pub fn bind_socket_interface(socket: &UdpSocket, interface: &str) -> io::Result<()> {
+    let name = CString::new(interface).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "carrier_interface cannot contain a NUL byte",
+        )
+    })?;
+    // SAFETY: `name` is a NUL-terminated string.
+    let index =
+        NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) }).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown carrier interface {interface}"),
+            )
+        })?;
+    set_socket_option(socket, libc::IPPROTO_IP, libc::IP_BOUND_IF, index.get()).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("binding QUIC carrier to interface {interface} failed: {error}"),
+        )
+    })
+}
+
+pub fn set_socket_mark(_: &UdpSocket, _: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "fwmark is supported only on Linux",
+    ))
+}
+
 fn run_checked(command: &str, args: &[&str]) -> Result<(), PlatformError> {
     let status = Command::new(command)
         .args(args)
@@ -229,6 +264,16 @@ fn run_checked(command: &str, args: &[&str]) -> Result<(), PlatformError> {
 mod tests {
     use super::*;
     use crate::platform::{self, test_tun};
+
+    #[test]
+    fn socket_interface_binding_rejects_invalid_interfaces() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let error = bind_socket_interface(&socket, "lo\0invalid").unwrap_err();
+        assert!(error.to_string().contains("NUL"));
+        let error = bind_socket_interface(&socket, "tinect-no-such-interface0").unwrap_err();
+        assert!(error.to_string().contains("unknown carrier interface"));
+        bind_socket_interface(&socket, "lo0").unwrap();
+    }
 
     fn tun() -> TunConfig {
         test_tun("utun9", &["100.64.0.10/32"])

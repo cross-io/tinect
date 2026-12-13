@@ -267,10 +267,12 @@ fn open_udp(
         std::net::UdpSocket::bind(bind).map_err(|e| CarrierError::Certificate(e.to_string()))?;
     set_path_mtu_discovery(&socket).map_err(|e| CarrierError::Certificate(e.to_string()))?;
     if let Some(mark) = fwmark {
-        super::set_socket_mark(&socket, mark)?;
+        crate::platform::set_socket_mark(&socket, mark)
+            .map_err(|error| CarrierError::Protocol(error.to_string()))?;
     }
     if let Some(interface) = carrier_interface {
-        super::bind_socket_interface(&socket, interface)?;
+        crate::platform::bind_socket_interface(&socket, interface)
+            .map_err(|error| CarrierError::Protocol(error.to_string()))?;
     }
     let mut endpoint_config = quinn::EndpointConfig::default();
     endpoint_config

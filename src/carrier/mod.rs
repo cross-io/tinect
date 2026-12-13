@@ -789,107 +789,6 @@ pub(super) fn next_instance() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn bind_socket_interface(
-    socket: &std::net::UdpSocket,
-    interface: &str,
-) -> Result<(), CarrierError> {
-    use std::{ffi::CString, num::NonZeroU32, os::fd::AsRawFd};
-
-    unsafe extern "C" {
-        fn if_nametoindex(ifname: *const std::ffi::c_char) -> u32;
-        fn setsockopt(
-            socket: std::ffi::c_int,
-            level: std::ffi::c_int,
-            option_name: std::ffi::c_int,
-            option_value: *const std::ffi::c_void,
-            option_len: u32,
-        ) -> std::ffi::c_int;
-    }
-    const IPPROTO_IP: std::ffi::c_int = 0;
-    const IP_BOUND_IF: std::ffi::c_int = 25;
-    let interface = CString::new(interface).map_err(|_| {
-        CarrierError::Protocol("carrier_interface cannot contain a NUL byte".into())
-    })?;
-    let index =
-        NonZeroU32::new(unsafe { if_nametoindex(interface.as_ptr()) }).ok_or_else(|| {
-            CarrierError::Protocol(format!(
-                "unknown carrier interface {}",
-                interface.to_string_lossy()
-            ))
-        })?;
-    let result = unsafe {
-        setsockopt(
-            socket.as_raw_fd(),
-            IPPROTO_IP,
-            IP_BOUND_IF,
-            (&index.get() as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(CarrierError::Protocol(format!(
-            "binding QUIC carrier to interface {} failed: {}",
-            interface.to_string_lossy(),
-            std::io::Error::last_os_error()
-        )))
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn bind_socket_interface(
-    _: &std::net::UdpSocket,
-    interface: &str,
-) -> Result<(), CarrierError> {
-    Err(CarrierError::Protocol(format!(
-        "carrier_interface ({interface}) is supported only on macOS"
-    )))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn set_socket_mark(socket: &std::net::UdpSocket, mark: u32) -> Result<(), CarrierError> {
-    unsafe extern "C" {
-        fn setsockopt(
-            fd: std::os::fd::RawFd,
-            level: std::ffi::c_int,
-            option_name: std::ffi::c_int,
-            option_value: *const std::ffi::c_void,
-            option_len: u32,
-        ) -> std::ffi::c_int;
-    }
-    // Linux's SOL_SOCKET/SO_MARK.  This requires CAP_NET_ADMIN, which `up`
-    // already requires to create the TUN device.
-    const SOL_SOCKET: std::ffi::c_int = 1;
-    const SO_MARK: std::ffi::c_int = 36;
-    use std::os::fd::AsRawFd;
-    let result = unsafe {
-        setsockopt(
-            socket.as_raw_fd(),
-            SOL_SOCKET,
-            SO_MARK,
-            (&mark as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(CarrierError::Protocol(format!(
-            "setting Linux SO_MARK {mark:#x} failed: {}",
-            std::io::Error::last_os_error()
-        )))
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn set_socket_mark(_: &std::net::UdpSocket, _: u32) -> Result<(), CarrierError> {
-    Err(CarrierError::Protocol(
-        "fwmark is supported only on Linux".into(),
-    ))
-}
-
 pub(super) async fn write_bytes(
     send: &mut quinn::SendStream,
     data: &[u8],
@@ -931,50 +830,6 @@ mod tests {
             }
         }
     }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fwmark_is_applied_to_the_carrier_socket() {
-        // Local developer test runs are commonly unprivileged.  The remote
-        // network suite runs this test as root and verifies the actual value.
-        if crate::platform::effective_uid() != 0 {
-            return;
-        }
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        set_socket_mark(&socket, 0x42).unwrap();
-        let mut mark = 0_u32;
-        let mut length = std::mem::size_of::<u32>() as u32;
-        let result = unsafe {
-            getsockopt(
-                socket.as_raw_fd(),
-                SOL_SOCKET,
-                SO_MARK,
-                (&mut mark as *mut u32).cast(),
-                &mut length,
-            )
-        };
-        assert_eq!(result, 0);
-        assert_eq!(mark, 0x42);
-    }
-
-    #[cfg(target_os = "linux")]
-    unsafe extern "C" {
-        fn getsockopt(
-            fd: std::os::fd::RawFd,
-            level: std::ffi::c_int,
-            option_name: std::ffi::c_int,
-            option_value: *mut std::ffi::c_void,
-            option_len: *mut u32,
-        ) -> std::ffi::c_int;
-    }
-
-    #[cfg(target_os = "linux")]
-    use std::os::fd::AsRawFd;
-
-    #[cfg(target_os = "linux")]
-    const SOL_SOCKET: std::ffi::c_int = 1;
-    #[cfg(target_os = "linux")]
-    const SO_MARK: std::ffi::c_int = 36;
 
     #[tokio::test]
     async fn authenticated_quic_link_transports_datagrams() {
@@ -1363,45 +1218,6 @@ mod tests {
                 ..crate::test_support::peer(encode_public(&key.verifying_key()))
             },
         )])
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn bind_socket_interface_rejects_invalid_interfaces() {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert!(matches!(
-            bind_socket_interface(&socket, "lo\0invalid"),
-            Err(CarrierError::Protocol(message)) if message.contains("NUL")
-        ));
-        assert!(matches!(
-            bind_socket_interface(&socket, "tinect-no-such-interface0"),
-            Err(CarrierError::Protocol(message)) if message.contains("unknown carrier interface")
-        ));
-        bind_socket_interface(&socket, "lo0").unwrap();
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn bind_socket_interface_is_rejected_off_macos() {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert!(matches!(
-            bind_socket_interface(&socket, "lo"),
-            Err(CarrierError::Protocol(message)) if message.contains("supported only on macOS")
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn set_socket_mark_result_matches_caller_privileges() {
-        // Unprivileged callers must see the SO_MARK failure instead of a
-        // silently unmarked carrier socket; root (CI) exercises the Ok path.
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let result = set_socket_mark(&socket, 0x17);
-        if crate::platform::effective_uid() == 0 {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(CarrierError::Protocol(_))));
-        }
     }
 
     #[tokio::test]

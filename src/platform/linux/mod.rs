@@ -23,8 +23,10 @@ pub use routes::{
 };
 pub use tun::{add_tun_addresses, configure_tun, prepare_tun, set_tun_mtu};
 
-use super::PlatformError;
+use super::{PlatformError, set_socket_option};
 use crate::config::TunConfig;
+use std::io;
+use std::net::UdpSocket;
 
 /// The network changes `up` performs before the operator's hooks.
 pub fn plan_steps(
@@ -72,6 +74,24 @@ pub fn plan_steps(
     plan
 }
 
+/// Marks the packets `socket` sends with `mark` (`SO_MARK`). This requires
+/// CAP_NET_ADMIN, which `up` already requires to create the TUN device.
+pub fn set_socket_mark(socket: &UdpSocket, mark: u32) -> io::Result<()> {
+    set_socket_option(socket, libc::SOL_SOCKET, libc::SO_MARK, mark).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("setting Linux SO_MARK {mark:#x} failed: {error}"),
+        )
+    })
+}
+
+pub fn bind_socket_interface(_: &UdpSocket, interface: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("carrier_interface ({interface}) is supported only on macOS"),
+    ))
+}
+
 /// Opens an rtnetlink connection driven on the current Tokio runtime.
 fn rtnetlink_handle() -> Result<rtnetlink::Handle, PlatformError> {
     let (connection, handle, _) = rtnetlink::new_connection().map_err(rtnetlink_error)?;
@@ -86,7 +106,50 @@ fn rtnetlink_error(error: impl std::fmt::Display) -> PlatformError {
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod tests {
-    use crate::platform::{network_plan, test_tun};
+    use super::*;
+    use crate::platform::{effective_uid, network_plan, test_tun};
+    use std::os::fd::AsRawFd;
+
+    /// The `SO_MARK` of `socket`.
+    pub(super) fn socket_mark(socket: &impl AsRawFd) -> io::Result<u32> {
+        let mut mark = 0_u32;
+        let mut length = std::mem::size_of::<u32>() as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                std::ptr::from_mut(&mut mark).cast(),
+                &mut length,
+            )
+        };
+        if result == 0 {
+            Ok(mark)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[test]
+    fn socket_marks_need_privileges_and_reach_the_socket() {
+        // Unprivileged callers must see the SO_MARK failure instead of a
+        // silently unmarked carrier socket; root verifies the applied value.
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let result = set_socket_mark(&socket, 0x42);
+        if effective_uid() == 0 {
+            result.unwrap();
+            assert_eq!(socket_mark(&socket).unwrap(), 0x42);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("SO_MARK 0x42"));
+        }
+    }
+
+    #[test]
+    fn socket_interface_binding_is_rejected_off_macos() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let error = bind_socket_interface(&socket, "lo").unwrap_err();
+        assert!(error.to_string().contains("supported only on macOS"));
+    }
 
     fn steps(plan: &[&[&str]]) -> Vec<Vec<String>> {
         plan.iter()

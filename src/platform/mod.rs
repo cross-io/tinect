@@ -8,6 +8,8 @@
 
 use crate::config::{DirectConfig, TunConfig};
 use ipnet::IpNet;
+use std::io;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -28,6 +30,7 @@ use macos as imp;
 compile_error!("Tinect supports only Linux and macOS hosts");
 
 pub use conntrack::{ConntrackFlowKey, DirectConntrack};
+pub(crate) use imp::{bind_socket_interface, set_socket_mark};
 #[cfg(target_os = "linux")]
 pub use linux::{HealthyRouteSetManager, quicp};
 pub use plan::{network_plan, run_lifecycle_hooks};
@@ -58,6 +61,30 @@ impl PlatformError {
 pub(crate) fn effective_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+/// Sets the socket option `name` at `level` to `value`.
+pub(crate) fn set_socket_option<T: Copy>(
+    socket: &impl AsRawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: T,
+) -> io::Result<()> {
+    // SAFETY: the kernel reads `size_of::<T>()` bytes from `value`.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Opaque TUN device handle. The dataplane reads and writes packets through

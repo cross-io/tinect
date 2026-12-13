@@ -179,7 +179,12 @@ pub(crate) async fn fanout_topology_delta(
             tracing::warn!(peer_name = %peer.peer, peer_identity = %peer.peer_identity, "reliable topology Delta outbox is full during fanout; entering SnapshotRequired");
             peer.clear_topology_deltas().await;
             peer.mark_topology_unsynchronized();
-            request_topology_snapshot_recovery(&peer, &mut last_snapshot_request, 11).await;
+            request_topology_snapshot_recovery(
+                &peer,
+                &mut last_snapshot_request,
+                SnapshotRecoveryReason::DeltaOutboxFull,
+            )
+            .await;
         }
     }
 }
@@ -352,11 +357,43 @@ impl TopologySyncState {
     }
 }
 
+/// Why a Link asks its peer to resend a Snapshot. RFC-0016 leaves the
+/// `TopologySyncRequest` reason opaque to the receiver, which only logs it;
+/// the values identify the local failure that triggered recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotRecoveryReason {
+    /// A Snapshot chunk header is out of range.
+    MalformedChunk = 1,
+    /// A chunk disagrees with the assembly it belongs to.
+    InconsistentChunk = 2,
+    /// The assembled Snapshot was rejected by the topology database.
+    SnapshotRejected = 3,
+    /// The assembly exceeds the Snapshot size budget.
+    AssemblyTooLarge = 6,
+    /// The assembly did not complete before its reassembly deadline.
+    ReassemblyTimeout = 7,
+    /// A Delta arrived without a synchronized inbound baseline.
+    DeltaWithoutBaseline = 8,
+    /// The receive state machine refused a new Snapshot transfer.
+    ReceiveRefused = 9,
+    /// The receive state machine refused to apply a completed Snapshot.
+    ApplyRefused = 10,
+    /// The Delta outbox toward this peer overflowed.
+    DeltaOutboxFull = 11,
+}
+
+impl From<SnapshotRecoveryReason> for u16 {
+    fn from(reason: SnapshotRecoveryReason) -> Self {
+        reason as u16
+    }
+}
+
 pub(crate) async fn request_topology_snapshot_recovery(
     link: &carrier::Link,
     last_request: &mut Option<Instant>,
-    reason: u16,
+    reason: SnapshotRecoveryReason,
 ) {
+    let reason = u16::from(reason);
     // This request asks the peer to send its Snapshot, so only the local
     // receive direction is invalid.  Invalidating the outbound ACK state as
     // well can make the two independent Snapshot exchanges wait on one
@@ -746,7 +783,12 @@ mod tests {
         pair.client_endpoint.close(0u32.into(), b"test close");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let mut last_request = None;
-        request_topology_snapshot_recovery(&pair.server_link, &mut last_request, 3).await;
+        request_topology_snapshot_recovery(
+            &pair.server_link,
+            &mut last_request,
+            SnapshotRecoveryReason::SnapshotRejected,
+        )
+        .await;
         assert!(pair.server_link.close_reason().is_some());
     }
 
@@ -754,7 +796,12 @@ mod tests {
     async fn recovery_requests_are_rate_limited_within_the_minimum_interval() {
         let pair = link_pair().await;
         let mut last_request = Some(std::time::Instant::now());
-        request_topology_snapshot_recovery(&pair.server_link, &mut last_request, 3).await;
+        request_topology_snapshot_recovery(
+            &pair.server_link,
+            &mut last_request,
+            SnapshotRecoveryReason::SnapshotRejected,
+        )
+        .await;
         assert!(pair.server_link.close_reason().is_none());
     }
 

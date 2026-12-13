@@ -78,7 +78,12 @@ pub(crate) async fn prune_expired_topology_snapshots(
 ) -> bool {
     let expired = prune_expired_snapshot_assemblies(snapshots, superseded);
     if expired {
-        request_topology_snapshot_recovery(link, last_snapshot_request, 7).await;
+        request_topology_snapshot_recovery(
+            link,
+            last_snapshot_request,
+            SnapshotRecoveryReason::ReassemblyTimeout,
+        )
+        .await;
     }
     expired
 }

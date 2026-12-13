@@ -254,7 +254,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             request_topology_snapshot_recovery(
                                 link.as_ref(),
                                 &mut last_snapshot_request,
-                                8,
+                                SnapshotRecoveryReason::DeltaWithoutBaseline,
                             )
                             .await;
                             continue;
@@ -357,7 +357,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             request_topology_snapshot_recovery(
                                 link.as_ref(),
                                 &mut last_snapshot_request,
-                                9,
+                                SnapshotRecoveryReason::ReceiveRefused,
                             )
                             .await;
                             continue;
@@ -384,7 +384,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             request_topology_snapshot_recovery(
                                 link.as_ref(),
                                 &mut last_snapshot_request,
-                                1,
+                                SnapshotRecoveryReason::MalformedChunk,
                             )
                             .await;
                             continue;
@@ -421,7 +421,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             request_topology_snapshot_recovery(
                                 link.as_ref(),
                                 &mut last_snapshot_request,
-                                2,
+                                SnapshotRecoveryReason::InconsistentChunk,
                             )
                                 .await;
                             continue;
@@ -444,7 +444,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             request_topology_snapshot_recovery(
                                 link.as_ref(),
                                 &mut last_snapshot_request,
-                                2,
+                                SnapshotRecoveryReason::InconsistentChunk,
                             )
                             .await;
                             continue;
@@ -464,7 +464,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             request_topology_snapshot_recovery(
                                 link.as_ref(),
                                 &mut last_snapshot_request,
-                                6,
+                                SnapshotRecoveryReason::AssemblyTooLarge,
                             )
                             .await;
                             continue;
@@ -503,7 +503,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             request_topology_snapshot_recovery(
                                 link.as_ref(),
                                 &mut last_snapshot_request,
-                                10,
+                                SnapshotRecoveryReason::ApplyRefused,
                             )
                             .await;
                             continue;
@@ -576,7 +576,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                 request_topology_snapshot_recovery(
                                     link.as_ref(),
                                     &mut last_snapshot_request,
-                                    3,
+                                    SnapshotRecoveryReason::SnapshotRejected,
                                 )
                                 .await;
                             }

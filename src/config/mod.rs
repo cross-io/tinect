@@ -5,7 +5,7 @@ use crate::{
 };
 use ed25519_dalek::VerifyingKey;
 use ipnet::IpNet;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
@@ -30,7 +30,7 @@ pub const DEFAULT_FAKE_TCP_RESET_KEY: &str = "ihciah/tinect";
 /// Environment variable containing a Base64 Ed25519 private key.
 pub const IDENTITY_KEY_ENV: &str = "IDENTITY_KEY";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub id: String,
@@ -156,14 +156,14 @@ impl std::fmt::Debug for Config {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum ConnectTarget {
     Peer(String),
     Configured(ConnectTargetConfig),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectTargetConfig {
     pub peer: String,
@@ -232,7 +232,7 @@ pub struct NftHealthySetTarget {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct NftHealthySetConfig {
     /// Base name used to derive the per-family set names.
@@ -337,7 +337,7 @@ impl Config {
 }
 
 /// Configuration for fake-TCP RST authentication.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum FakeTcpResetKey {
     Disabled(bool),
@@ -381,7 +381,7 @@ impl FakeTcpResetKey {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct LifecycleCommands(pub Vec<String>);
 
@@ -397,7 +397,7 @@ impl From<Vec<String>> for LifecycleCommands {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// Unix-domain status socket. Defaults to `/run/tinect/<node id>.sock`.
@@ -426,7 +426,7 @@ impl Default for RuntimeConfig {
     }
 }
 /// Transport-level liveness values shared by inbound and outbound QUIC Links.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LinkHealthConfig {
     /// Emit QUIC keepalive traffic at this interval.
@@ -460,7 +460,7 @@ fn default_link_reconnect() -> u64 {
 
 /// Lifecycle bounds for preferred-path migration. These values deliberately
 /// apply locally; they do not alter the circuit wire format.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PathMigrationConfig {
     #[serde(default = "default_path_migration_stability")]
@@ -610,7 +610,7 @@ impl Config {
             })
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunConfig {
     /// Whether this node owns a local Layer-3 TUN device.  Relays that only
@@ -637,7 +637,7 @@ fn default_mtu() -> u16 {
 fn default_clamp_mss() -> bool {
     true
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
     pub public_key: String,
@@ -684,24 +684,17 @@ impl Peer {
         self.allow_relay.unwrap_or(false)
     }
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PeerRoute {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ip_cidr: Option<IpNet>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub site_set: Option<String>,
     pub priority: u32,
     /// When true, the route's IP CIDR is also bound to this peer identity for
     /// conditional source-address authorization.
-    #[serde(default, skip_serializing_if = "is_false")]
     pub bind: bool,
-    #[serde(skip)]
     pub site_id: Option<SetId>,
-    #[serde(skip)]
     pub(crate) shared_selector: Option<Arc<SharedRouteSelector>>,
-    #[serde(skip)]
     pub(crate) shared_spec: Option<Arc<SharedRouteSpec>>,
 }
 
@@ -743,7 +736,7 @@ pub(crate) struct SharedRouteSpec {
     pub priority: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfiguredPath {
     pub path: Vec<String>,
@@ -755,7 +748,7 @@ pub struct ConfiguredPath {
     pub override_upstream_dns: Option<Vec<DnsServer>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RouteOverride {
     #[serde(default)]
@@ -818,10 +811,6 @@ fn default_peer_route_priority() -> u32 {
     100
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PeerRouteFields {
@@ -869,7 +858,7 @@ impl<'de> Deserialize<'de> for PeerRoute {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedRoute {
     pub allow: Vec<IpNet>,
@@ -882,7 +871,7 @@ pub struct AllowedRoute {
 /// Destination transport policy for traffic delivered to this node.  Address
 /// authorization remains in `allowed_routes`; this type intentionally only
 /// describes the locally exposed protocol/port surface.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedLocalPort {
     pub allow: Vec<PortSelector>,
@@ -1003,38 +992,6 @@ impl<'de> Deserialize<'de> for PortSelector {
     }
 }
 
-impl Serialize for PortSelector {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let value = match self {
-            Self::All => "all".to_owned(),
-            Self::Protocol(Protocol::Tcp) => "tcp".to_owned(),
-            Self::Protocol(Protocol::Udp) => "udp".to_owned(),
-            Self::Protocol(Protocol::Icmp) => "icmp".to_owned(),
-            Self::Protocol(Protocol::Icmpv6) => "icmpv6".to_owned(),
-            Self::PortRange {
-                protocol,
-                first,
-                last,
-            } => {
-                let protocol = match protocol {
-                    Protocol::Tcp => "tcp",
-                    Protocol::Udp => "udp",
-                    Protocol::Icmp => "icmp",
-                    Protocol::Icmpv6 => "icmpv6",
-                };
-                if first == last {
-                    format!("{protocol}({first})")
-                } else {
-                    format!("{protocol}({first}:{last})")
-                }
-            }
-        };
-        serializer.serialize_str(&value)
-    }
-}
 impl AllowedRoute {
     pub fn permits(&self, source: &str, destination: std::net::IpAddr, known: bool) -> bool {
         let source_allowed = self.r#for.matches(source, known);
@@ -1047,7 +1004,7 @@ impl AllowedRoute {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum RouteSourceSelector {
     Nodes(Vec<String>),
@@ -1079,20 +1036,17 @@ impl RouteSourceSelector {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct RouteImport {
     pub prefix: IpNet,
     pub candidates: Vec<RouteCandidate>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct DomainRouteImport {
     pub set_id: SetId,
     pub candidates: Vec<RouteCandidate>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct RouteCandidate {
     pub node: String,
     pub priority: u32,
@@ -2818,7 +2772,7 @@ paths:
 
     #[test]
     fn removed_health_checks_are_rejected() {
-        let yaml = serde_yaml::to_string(&config()).unwrap();
+        let yaml = config_yaml();
         let legacy = format!(
             "{yaml}health_checks:\n  b:\n    targets: [127.0.0.1:443]\n    interval_secs: 1\n    fail_after: 1\n    recover_after: 1\n    hold_down_secs: 0\n"
         );
@@ -3454,12 +3408,8 @@ connect_to:
         ];
         for (wire, selector) in selectors {
             assert_eq!(
-                wire,
-                serde_yaml::from_str::<PortSelector>(&format!("{wire}\n"))
-                    .ok()
-                    .and_then(|value| serde_yaml::to_string(&value).ok())
-                    .map(|value| value.trim().to_owned())
-                    .unwrap()
+                serde_yaml::from_str::<PortSelector>(&format!("{wire}\n")).unwrap(),
+                selector
             );
             assert_eq!(selector, wire.parse().unwrap());
         }
@@ -3923,22 +3873,6 @@ tun: {enabled: false}
                 .to_string()
                 .contains("exactly one of ip_cidr, domain, or site_set")
         );
-    }
-
-    #[test]
-    fn port_selector_serializes_icmp_protocol_ranges() {
-        let icmp = PortSelector::PortRange {
-            protocol: Protocol::Icmp,
-            first: 1,
-            last: 1,
-        };
-        assert_eq!(serde_yaml::to_string(&icmp).unwrap().trim(), "icmp(1)");
-        let icmp6 = PortSelector::PortRange {
-            protocol: Protocol::Icmpv6,
-            first: 8,
-            last: 9,
-        };
-        assert_eq!(serde_yaml::to_string(&icmp6).unwrap().trim(), "icmpv6(8:9)");
     }
 
     #[test]

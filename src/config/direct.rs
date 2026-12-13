@@ -1,7 +1,7 @@
 use super::PeerRoute;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectConfig {
     /// Use local direct as the final candidate when all matching peer routes

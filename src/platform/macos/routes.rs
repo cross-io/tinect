@@ -3,7 +3,7 @@
 use super::run_checked;
 use crate::platform::{
     PlatformError,
-    routes::{OverlayRouteOwnership, OwnedUnderlayRoute, RouteInstallOwnership},
+    routes::{OverlayRouteOwnership, RouteInstallOwnership},
 };
 use ipnet::IpNet;
 use std::{net::IpAddr, process::Command};
@@ -11,6 +11,13 @@ use std::{net::IpAddr, process::Command};
 /// macOS installs overlay routes with exclusive add semantics, so Tinect
 /// never displaces an administrator route.
 pub type DisplacedRoute = std::convert::Infallible;
+
+/// A host route to an underlay endpoint through the default gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnderlayRoute {
+    endpoint: IpAddr,
+    gateway: String,
+}
 
 pub async fn install_overlay_routes(
     tun_name: &str,
@@ -43,10 +50,9 @@ pub async fn install_overlay_routes(
             ) {
                 return Err(install_rollback_error(tun_name, ownership, error));
             }
-            ownership.underlay.routes.push(OwnedUnderlayRoute {
+            ownership.underlay.routes.push(UnderlayRoute {
                 endpoint: *endpoint,
                 gateway: gateway.to_owned(),
-                output_interface: 0,
             });
         }
     }
@@ -113,11 +119,11 @@ fn cleanup_overlay_routes(
     }
 }
 
-pub async fn cleanup_underlay_routes(routes: &[OwnedUnderlayRoute]) -> Result<(), PlatformError> {
+pub async fn cleanup_underlay_routes(routes: &[UnderlayRoute]) -> Result<(), PlatformError> {
     cleanup_underlay(routes)
 }
 
-fn cleanup_underlay(routes: &[OwnedUnderlayRoute]) -> Result<(), PlatformError> {
+fn cleanup_underlay(routes: &[UnderlayRoute]) -> Result<(), PlatformError> {
     let mut failures = Vec::new();
     for route in routes.iter().rev() {
         if let Err(error) = delete_route(&[

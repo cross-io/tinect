@@ -11,13 +11,6 @@ use std::{
     net::IpAddr,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OwnedUnderlayRoute {
-    pub(super) endpoint: IpAddr,
-    pub(super) gateway: String,
-    pub(super) output_interface: u32,
-}
-
 /// Exact underlay host routes installed by one successful startup.
 ///
 /// The fields stay private so callers can only return the ownership token to
@@ -25,7 +18,7 @@ pub(super) struct OwnedUnderlayRoute {
 /// never included in this token.
 #[derive(Debug, Default, Clone)]
 pub struct UnderlayRouteOwnership {
-    pub(super) routes: Vec<OwnedUnderlayRoute>,
+    pub(super) routes: Vec<imp::UnderlayRoute>,
 }
 
 impl UnderlayRouteOwnership {

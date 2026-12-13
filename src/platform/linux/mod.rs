@@ -19,7 +19,8 @@ pub use firewall::{
 };
 pub use healthy_set::HealthyRouteSetManager;
 pub use routes::{
-    DisplacedRoute, cleanup_owned_overlay_routes, cleanup_underlay_routes, install_overlay_routes,
+    DisplacedRoute, UnderlayRoute, cleanup_owned_overlay_routes, cleanup_underlay_routes,
+    install_overlay_routes,
 };
 pub use tun::{add_tun_addresses, configure_tun, prepare_tun, set_tun_mtu};
 

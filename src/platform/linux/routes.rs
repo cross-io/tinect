@@ -4,7 +4,7 @@ use super::tun::{find_tun, tun_index};
 use super::{rtnetlink_error, rtnetlink_handle};
 use crate::platform::{
     PlatformError,
-    routes::{OverlayRouteOwnership, OwnedUnderlayRoute, RouteInstallOwnership},
+    routes::{OverlayRouteOwnership, RouteInstallOwnership},
 };
 use futures_util::TryStreamExt;
 use ipnet::IpNet;
@@ -18,7 +18,7 @@ pub type DisplacedRoute = RouteMessage;
 
 /// A host route to an underlay endpoint through a gateway of its family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnderlayRoute {
+pub struct UnderlayRoute {
     endpoint: IpAddr,
     gateway: IpAddr,
     output_interface: u32,
@@ -137,11 +137,7 @@ async fn install_with(
                 rollback_route_install(&handle, rtnetlink_error(error), ownership, faults).await,
             );
         }
-        ownership.underlay.routes.push(OwnedUnderlayRoute {
-            endpoint: route.endpoint,
-            gateway: route.gateway.to_string(),
-            output_interface: route.output_interface,
-        });
+        ownership.underlay.routes.push(route);
     }
 
     let mut replacements = prefixes
@@ -192,8 +188,9 @@ async fn rollback_route_install(
     ownership: &mut RouteInstallOwnership,
     faults: &Faults,
 ) -> PlatformError {
-    let rollback_failures = match owned_underlay_routes(&ownership.underlay.routes) {
-        Ok(underlay) if faults.underlay_rollback() => underlay
+    let underlay = &ownership.underlay.routes;
+    let rollback_failures = if faults.underlay_rollback() {
+        underlay
             .iter()
             .map(|route| {
                 format!(
@@ -202,9 +199,9 @@ async fn rollback_route_install(
                 )
             })
             .take(1)
-            .collect(),
-        Ok(underlay) => delete_underlay_routes(handle, &underlay).await,
-        Err(error) => vec![error.to_string()],
+            .collect()
+    } else {
+        delete_underlay_routes(handle, underlay).await
     };
     if rollback_failures.is_empty() {
         ownership.underlay = Default::default();
@@ -212,23 +209,6 @@ async fn rollback_route_install(
     } else {
         PlatformError::Command(format!("{error}; {}", rollback_failures.join("; ")))
     }
-}
-
-fn owned_underlay_routes(
-    routes: &[OwnedUnderlayRoute],
-) -> Result<Vec<UnderlayRoute>, PlatformError> {
-    routes
-        .iter()
-        .map(|route| {
-            Ok(UnderlayRoute {
-                endpoint: route.endpoint,
-                gateway: route.gateway.parse().map_err(|error| {
-                    PlatformError::Command(format!("invalid owned underlay gateway: {error}"))
-                })?,
-                output_interface: route.output_interface,
-            })
-        })
-        .collect()
 }
 
 /// Deletes `underlay` routes in reverse installation order and reports the
@@ -245,12 +225,8 @@ async fn delete_underlay_routes(handle: &Handle, underlay: &[UnderlayRoute]) -> 
     failures
 }
 
-pub async fn cleanup_underlay_routes(underlay: &[OwnedUnderlayRoute]) -> Result<(), PlatformError> {
-    let handle = rtnetlink_handle()?;
-    let failures = match owned_underlay_routes(underlay) {
-        Ok(underlay) => delete_underlay_routes(&handle, &underlay).await,
-        Err(error) => vec![error.to_string()],
-    };
+pub async fn cleanup_underlay_routes(underlay: &[UnderlayRoute]) -> Result<(), PlatformError> {
+    let failures = delete_underlay_routes(&rtnetlink_handle()?, underlay).await;
     if failures.is_empty() {
         Ok(())
     } else {
@@ -1045,17 +1021,6 @@ mod tests {
         cleanup_overlay_routes(missing_link, &OverlayRouteOwnership::default())
             .await
             .expect("an absent interface is idempotent route cleanup");
-
-        let invalid_owned = [OwnedUnderlayRoute {
-            endpoint: "192.0.2.1".parse().unwrap(),
-            gateway: "not-an-ip".into(),
-            output_interface: 0,
-        }];
-        assert!(
-            super::cleanup_underlay_routes(&invalid_owned)
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]

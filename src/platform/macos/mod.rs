@@ -7,7 +7,8 @@
 mod routes;
 
 pub use routes::{
-    DisplacedRoute, cleanup_owned_overlay_routes, cleanup_underlay_routes, install_overlay_routes,
+    DisplacedRoute, UnderlayRoute, cleanup_owned_overlay_routes, cleanup_underlay_routes,
+    install_overlay_routes,
 };
 
 use super::{PlatformError, TunDevice, conntrack::ConntrackTuple, forwarding, set_socket_option};

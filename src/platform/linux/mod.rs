@@ -72,7 +72,14 @@ pub fn plan_steps(
     plan
 }
 
-fn netlink_error(error: impl std::fmt::Display) -> PlatformError {
+/// Opens an rtnetlink connection driven on the current Tokio runtime.
+fn rtnetlink_handle() -> Result<rtnetlink::Handle, PlatformError> {
+    let (connection, handle, _) = rtnetlink::new_connection().map_err(rtnetlink_error)?;
+    tokio::spawn(connection);
+    Ok(handle)
+}
+
+fn rtnetlink_error(error: impl std::fmt::Display) -> PlatformError {
     PlatformError::Command(format!("rtnetlink: {error}"))
 }
 

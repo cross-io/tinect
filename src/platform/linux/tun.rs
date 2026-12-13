@@ -1,10 +1,10 @@
 //! TUN device setup through the `tun` crate, SIOCETHTOOL, and rtnetlink.
 
-use super::netlink_error;
+use super::{rtnetlink_error, rtnetlink_handle};
 use crate::platform::{PlatformError, TunDevice};
 use futures_util::TryStreamExt;
 use ipnet::IpNet;
-use rtnetlink::{LinkUnspec, new_connection};
+use rtnetlink::{Handle, LinkUnspec};
 use std::net::IpAddr;
 
 pub fn configure_tun(
@@ -106,52 +106,60 @@ fn disable_tun_offloads(name: &str) -> Result<(), PlatformError> {
 }
 
 pub async fn add_tun_addresses(tun_name: &str, addresses: &[IpNet]) -> Result<(), PlatformError> {
-    let (connection, handle, _) = new_connection().map_err(netlink_error)?;
-    tokio::spawn(connection);
-    let tun_index = handle
-        .link()
-        .get()
-        .match_name(tun_name.to_owned())
-        .execute()
-        .try_next()
-        .await
-        .map_err(netlink_error)?
-        .ok_or_else(|| PlatformError::Command(format!("TUN interface not found: {tun_name}")))?
-        .header
-        .index;
+    let handle = rtnetlink_handle()?;
+    let tun_index = tun_index(&handle, tun_name).await?;
     for address in addresses {
         handle
             .address()
             .add(tun_index, address.addr(), address.prefix_len())
             .execute()
             .await
-            .map_err(netlink_error)?;
+            .map_err(rtnetlink_error)?;
     }
     Ok(())
 }
 
 pub async fn set_tun_mtu(name: &str, mtu: u16) -> Result<(), PlatformError> {
-    let (connection, handle, _) = new_connection().map_err(netlink_error)?;
-    tokio::spawn(connection);
-    let link = handle
-        .link()
-        .get()
-        .match_name(name.to_owned())
-        .execute()
-        .try_next()
-        .await
-        .map_err(netlink_error)?
-        .ok_or_else(|| PlatformError::Command(format!("TUN interface not found: {name}")))?;
+    let handle = rtnetlink_handle()?;
+    let index = tun_index(&handle, name).await?;
     handle
         .link()
         .change(
-            LinkUnspec::new_with_index(link.header.index)
+            LinkUnspec::new_with_index(index)
                 .mtu(u32::from(mtu))
                 .build(),
         )
         .execute()
         .await
-        .map_err(netlink_error)
+        .map_err(rtnetlink_error)
+}
+
+/// The index of the TUN `name`, which must exist.
+pub(super) async fn tun_index(handle: &Handle, name: &str) -> Result<u32, PlatformError> {
+    find_tun(handle, name)
+        .await?
+        .ok_or_else(|| PlatformError::Command(format!("TUN interface not found: {name}")))
+}
+
+/// The index of the TUN `name`, or `None` when it does not exist.
+pub(super) async fn find_tun(handle: &Handle, name: &str) -> Result<Option<u32>, PlatformError> {
+    use rtnetlink::Error::NetlinkError;
+
+    let mut links = handle.link().get().match_name(name.to_owned()).execute();
+    match links.try_next().await {
+        Ok(link) => Ok(link.map(|link| link.header.index)),
+        // The kernel answers a lookup by name with ENODEV for an absent link
+        // and ERANGE for a name too long to exist.
+        Err(NetlinkError(message))
+            if matches!(
+                message.code.map(|code| -code.get()),
+                Some(libc::ENODEV | libc::ESRCH | libc::ERANGE)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(rtnetlink_error(error)),
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -205,10 +213,10 @@ mod tests {
         let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
         };
-        // rtnetlink resolves the interface by name, so a missing TUN surfaces
-        // as the kernel's ENODEV answer rather than an empty link listing.
+        // rtnetlink resolves the interface by name, and the kernel's ENODEV
+        // answer reports the missing TUN.
         let error = set_tun_mtu("tincovnone", 1400).await.unwrap_err();
-        assert!(matches!(error, PlatformError::Command(_)));
+        assert!(error.to_string().contains("TUN interface not found"));
         let addresses: Vec<IpNet> = vec![
             "100.64.0.1/32".parse().unwrap(),
             "192.0.2.1/32".parse().unwrap(),
@@ -216,6 +224,6 @@ mod tests {
         let error = configure_tun_addresses("tincovnone", &addresses)
             .await
             .unwrap_err();
-        assert!(matches!(error, PlatformError::Command(_)));
+        assert!(error.to_string().contains("TUN interface not found"));
     }
 }

@@ -783,6 +783,19 @@ mod tests {
         config
     }
 
+    /// A `pre_down` hook that records which daemon-owned resources still
+    /// exist when it runs: the status socket (owned by a supervised worker)
+    /// and the TUN (owned by the network resource ledger).
+    #[cfg(target_os = "linux")]
+    fn pre_down_probe(socket: &std::path::Path, record: &std::path::Path) -> String {
+        format!(
+            "{{ test -S {socket} && echo status-socket=present || echo status-socket=absent; \
+             grep -q \"$TINECT_TUN:\" /proc/net/dev && echo tun=present || echo tun=absent; }} > {record}",
+            socket = socket.display(),
+            record = record.display(),
+        )
+    }
+
     #[tokio::test]
     async fn disabled_tun_runs_startup_and_shutdown_without_network_devices() {
         let directory = tempfile::tempdir().unwrap();
@@ -794,8 +807,16 @@ mod tests {
         config.tun.enabled = false;
         config.runtime.status_socket =
             Some(directory.path().join("daemon.sock").display().to_string());
+        // Lifecycle hooks belong to an owned TUN; a node without one never
+        // runs them.
+        let post_up = directory.path().join("post-up-ran");
+        let pre_down = directory.path().join("pre-down-ran");
+        config.post_up = Some(vec![format!("touch {}", post_up.display())].into());
+        config.pre_down = Some(vec![format!("touch {}", pre_down.display())].into());
 
         up_loaded(config, false, async {}).await.unwrap();
+        assert!(!post_up.exists());
+        assert!(!pre_down.exists());
     }
 
     #[tokio::test]
@@ -1177,18 +1198,63 @@ mod tests {
         // A failing post_up hook must attempt pre_down and then roll back
         // every network resource installed so far.
         config.post_up = Some(vec!["false".into()].into());
+        let record = directory.path().join("pre-down");
         config.pre_down = Some(
-            vec![format!(
-                "test -n \"$TINECT_TUN\" && touch {} && false",
-                directory.path().join("pre-down-ran").display()
-            )]
+            vec![
+                pre_down_probe(&directory.path().join("daemon.sock"), &record),
+                "false".into(),
+            ]
             .into(),
         );
 
         let error = up_loaded(config, false, async {}).await.unwrap_err();
         assert!(error.to_string().contains("post_up"), "{error}");
-        assert!(directory.path().join("pre-down-ran").exists());
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "status-socket=present\ntun=present\n"
+        );
         assert_interface_absent("tinectcvh").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn privileged_shutdown_runs_pre_down_after_workers_and_before_network_release() {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let mut config = identity_config(&socket);
+        config.tun.name = "tinectcvd".into();
+        // A transit-capable peer keeps the TUN local-only, so startup does
+        // not wait for an authenticated Link.
+        config.peers.insert(
+            "relay".into(),
+            crate::config::Peer {
+                allow_transit: Some(true),
+                ..crate::test_support::peer(identity::encode_public(
+                    &identity::generate().verifying_key(),
+                ))
+            },
+        );
+        config.post_up = Some(vec!["true".into()].into());
+        let record = directory.path().join("pre-down");
+        config.pre_down = Some(vec![pre_down_probe(&socket, &record)].into());
+
+        up_loaded(
+            config,
+            false,
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+        // Supervised workers (here the status socket server) have stopped,
+        // while the TUN is still owned until network cleanup.
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "status-socket=absent\ntun=present\n"
+        );
+        assert_interface_absent("tinectcvd").await;
     }
 
     #[cfg(target_os = "linux")]
@@ -1207,6 +1273,11 @@ mod tests {
             deny: Vec::new(),
             r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
         });
+        // Startup fails before the hook stage, so neither hook runs.
+        let post_up = directory.path().join("post-up-ran");
+        let pre_down = directory.path().join("pre-down-ran");
+        config.post_up = Some(vec![format!("touch {}", post_up.display())].into());
+        config.pre_down = Some(vec![format!("touch {}", pre_down.display())].into());
 
         let error = up_loaded(config, false, async {}).await.unwrap_err();
         assert!(
@@ -1214,6 +1285,8 @@ mod tests {
                 || error.to_string().contains("net.ipv6.conf.all.forwarding"),
             "{error}"
         );
+        assert!(!post_up.exists());
+        assert!(!pre_down.exists());
         assert_interface_absent("tinectcve").await;
     }
 

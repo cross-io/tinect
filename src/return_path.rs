@@ -7,6 +7,7 @@
 
 use crate::{
     circuit::CircuitId,
+    crypto::SenderSession,
     link::LinkRef,
     packet::{AH, Direction, IpView, TransportIds},
 };
@@ -75,9 +76,15 @@ struct State {
     forward: HashMap<ForwardTuple, FlowTuple>,
     next_id: u16,
     next_prune: Option<Instant>,
-    keys: HashMap<(u64, CircuitId), chacha20poly1305::Key>,
-    senders: HashMap<(u64, CircuitId), crate::crypto::SenderSession>,
-    dns_senders: HashMap<(u64, CircuitId), crate::crypto::SenderSession>,
+    circuits: HashMap<(u64, CircuitId), ReturnCircuit>,
+}
+
+/// The return-direction ciphers of one exit-side circuit. Each session is
+/// created on the first reply in its direction.
+struct ReturnCircuit {
+    key: chacha20poly1305::Key,
+    data: Option<SenderSession>,
+    dns: Option<SenderSession>,
 }
 
 #[derive(Clone, Default)]
@@ -94,7 +101,14 @@ impl ReturnFlowTable {
         key: chacha20poly1305::Key,
     ) {
         let mut state = self.state.lock();
-        state.keys.entry((link_instance, circuit_id)).or_insert(key);
+        state
+            .circuits
+            .entry((link_instance, circuit_id))
+            .or_insert(ReturnCircuit {
+                key,
+                data: None,
+                dns: None,
+            });
     }
 
     pub fn encrypt_dns_return(
@@ -104,11 +118,10 @@ impl ReturnFlowTable {
         payload: &[u8],
     ) -> Option<Vec<u8>> {
         let mut state = self.state.lock();
-        let key = *state.keys.get(&(link_instance, circuit_id))?;
-        state
-            .dns_senders
-            .entry((link_instance, circuit_id))
-            .or_insert_with(|| crate::crypto::SenderSession::dns_return_from_key(circuit_id, key))
+        let circuit = state.circuits.get_mut(&(link_instance, circuit_id))?;
+        circuit
+            .dns
+            .get_or_insert_with(|| SenderSession::dns_return_from_key(circuit_id, circuit.key))
             .encrypt(payload)
             .ok()
             .map(ToOwned::to_owned)
@@ -116,14 +129,12 @@ impl ReturnFlowTable {
 
     pub fn encrypt_return(&self, target: &ReturnTarget, packet: &[u8]) -> Option<Vec<u8>> {
         let mut state = self.state.lock();
-        let lookup = (target.link.instance(), target.circuit_id);
-        let key = *state.keys.get(&lookup)?;
-        state
-            .senders
-            .entry(lookup)
-            .or_insert_with(|| {
-                crate::crypto::SenderSession::return_from_key(target.circuit_id, key)
-            })
+        let circuit = state
+            .circuits
+            .get_mut(&(target.link.instance(), target.circuit_id))?;
+        circuit
+            .data
+            .get_or_insert_with(|| SenderSession::return_from_key(target.circuit_id, circuit.key))
             .encrypt(packet)
             .ok()
             .map(ToOwned::to_owned)
@@ -279,13 +290,7 @@ impl ReturnFlowTable {
         } = &mut *state;
         forward.retain(|_, key| reverse.contains_key(key));
         state
-            .senders
-            .retain(|(instance, _), _| *instance != link_instance);
-        state
-            .dns_senders
-            .retain(|(instance, _), _| *instance != link_instance);
-        state
-            .keys
+            .circuits
             .retain(|(instance, _), _| *instance != link_instance);
         self.active
             .store(!state.reverse.is_empty(), Ordering::Release);
@@ -300,9 +305,7 @@ impl ReturnFlowTable {
             reverse, forward, ..
         } = &mut *state;
         forward.retain(|_, key| reverse.contains_key(key));
-        state.senders.remove(&(link_instance, circuit_id));
-        state.dns_senders.remove(&(link_instance, circuit_id));
-        state.keys.remove(&(link_instance, circuit_id));
+        state.circuits.remove(&(link_instance, circuit_id));
         self.active
             .store(!state.reverse.is_empty(), Ordering::Release);
     }
@@ -409,11 +412,13 @@ mod tests {
         let circuit_id = CircuitId([7; 16]);
         let key = chacha20poly1305::Key::from([9; 32]);
         table.install_circuit(11, circuit_id, key);
-        assert!(table.state.lock().dns_senders.is_empty());
+        let dns_session =
+            |table: &ReturnFlowTable| table.state.lock().circuits[&(11, circuit_id)].dns.is_some();
+        assert!(!dns_session(&table));
         let frame = table
             .encrypt_dns_return(11, circuit_id, b"response")
             .unwrap();
-        assert_eq!(table.state.lock().dns_senders.len(), 1);
+        assert!(dns_session(&table));
         let source = crate::identity::generate();
         let mut receiver = crate::crypto::ReceiverSessions::default();
         receiver.install_return(circuit_id, source.verifying_key(), key);
@@ -435,21 +440,15 @@ mod tests {
         );
         {
             let mut state = table.state.lock();
-            state.senders.insert(
-                (12, circuit_id),
-                crate::crypto::SenderSession::return_from_key(circuit_id, key),
-            );
-            assert_eq!(state.keys.len(), 1);
-            assert_eq!(state.senders.len(), 1);
-            assert_eq!(state.dns_senders.len(), 1);
+            assert_eq!(state.circuits.len(), 1);
+            let circuit = state.circuits.get_mut(&(12, circuit_id)).unwrap();
+            circuit.data = Some(SenderSession::return_from_key(circuit_id, key));
+            assert!(circuit.dns.is_some());
         }
 
         table.remove_link(12);
 
-        let state = table.state.lock();
-        assert!(state.keys.is_empty());
-        assert!(state.senders.is_empty());
-        assert!(state.dns_senders.is_empty());
+        assert!(table.state.lock().circuits.is_empty());
         assert!(!table.active.load(Ordering::Acquire));
     }
 

@@ -3,6 +3,7 @@ use crate::{
     circuit::{CircuitId, OpenRequest},
     fec::FecReport,
     identity,
+    priority::StreamClass,
     topology::LinkStateAdvertisement,
     wire::{self, Reader, Writer},
 };
@@ -270,6 +271,26 @@ impl ControlMessage {
             Self::Ping => ControlKind::Ping,
             Self::Pong => ControlKind::Pong,
             Self::FecReport(_) => ControlKind::FecReport,
+        }
+    }
+
+    /// The single source of a message's RFC-0017 stream class.
+    pub fn stream_class(&self) -> StreamClass {
+        match self {
+            Self::TopologySync { .. } => StreamClass::Topology,
+            Self::TopologySyncAck { .. } | Self::TopologySyncRequest { .. } => {
+                StreamClass::TopologyRecovery
+            }
+            Self::Open(_)
+            | Self::OpenAck { .. }
+            | Self::OpenReject { .. }
+            | Self::CircuitClose { .. }
+            | Self::CircuitRenew { .. }
+            | Self::CircuitRenewAck { .. }
+            | Self::CircuitBroken { .. }
+            | Self::Ping
+            | Self::Pong
+            | Self::FecReport(_) => StreamClass::Control,
         }
     }
 
@@ -570,6 +591,30 @@ mod golden_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_topology_messages_leave_the_control_stream_class() {
+        assert_eq!(ControlMessage::Ping.stream_class(), StreamClass::Control);
+        assert_eq!(
+            ControlMessage::TopologySyncAck { sync_id: 1 }.stream_class(),
+            StreamClass::TopologyRecovery
+        );
+        assert_eq!(
+            ControlMessage::TopologySyncRequest { reason: 0 }.stream_class(),
+            StreamClass::TopologyRecovery
+        );
+        assert_eq!(
+            ControlMessage::TopologySync {
+                mode: TopologySyncMode::Snapshot,
+                sync_id: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                advertisements: Vec::new(),
+            }
+            .stream_class(),
+            StreamClass::Topology
+        );
+    }
 
     #[test]
     fn acknowledgements_are_binary_and_reject_trailing_bytes() {

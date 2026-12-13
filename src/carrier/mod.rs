@@ -35,7 +35,7 @@ use self::{
 use crate::{
     identity::NodeId,
     physical::{PhysicalPayload, PhysicalSession},
-    priority::{self, PriorityClass},
+    priority::{self, StreamClass},
     topology::LinkStateAdvertisement,
 };
 use ed25519_dalek::VerifyingKey;
@@ -148,9 +148,7 @@ pub struct Link {
     fec: FecLink,
     physical: PhysicalSession,
     priority: priority::Gate,
-    s0_stream_writers: Semaphore,
-    s1_stream_writers: Semaphore,
-    recovery_stream_writers: Semaphore,
+    stream_writers: StreamWriters,
     topology_inbound_synced: AtomicBool,
     topology_outbound_acked: AtomicBool,
     topology_delta_outbox: AsyncMutex<TopologyDeltaOutbox>,
@@ -165,6 +163,34 @@ pub struct Link {
     /// queue would make packet ownership depend on subscriber timing.
     forward_payloads: mpsc::Sender<Vec<u8>>,
     forward_receiver: AsyncMutex<Option<mpsc::Receiver<Vec<u8>>>>,
+}
+
+/// Bounded concurrent writers per stream class. Their sum bounds the
+/// peer's uni-stream backlog in `endpoint::transport_config`.
+struct StreamWriters {
+    control: Semaphore,
+    topology: Semaphore,
+    recovery: Semaphore,
+}
+
+impl Default for StreamWriters {
+    fn default() -> Self {
+        Self {
+            control: Semaphore::new(8),
+            topology: Semaphore::new(32),
+            recovery: Semaphore::new(1),
+        }
+    }
+}
+
+impl StreamWriters {
+    fn get(&self, class: StreamClass) -> &Semaphore {
+        match class {
+            StreamClass::Control => &self.control,
+            StreamClass::Topology => &self.topology,
+            StreamClass::TopologyRecovery => &self.recovery,
+        }
+    }
 }
 
 impl Drop for Link {
@@ -284,9 +310,7 @@ impl Link {
             fec: FecLink::new(handshake.repair_rate),
             physical: handshake.physical,
             priority: handshake.priority,
-            s0_stream_writers: Semaphore::new(8),
-            s1_stream_writers: Semaphore::new(32),
-            recovery_stream_writers: Semaphore::new(1),
+            stream_writers: StreamWriters::default(),
             topology_inbound_synced: AtomicBool::new(false),
             topology_outbound_acked: AtomicBool::new(false),
             topology_delta_outbox: AsyncMutex::new(TopologyDeltaOutbox::default()),
@@ -825,35 +849,19 @@ impl Link {
         &self,
         message: &crate::control::ControlMessage,
     ) -> Result<(), CarrierError> {
-        let class = match message {
-            crate::control::ControlMessage::TopologySync { .. }
-            | crate::control::ControlMessage::TopologySyncAck { .. }
-            | crate::control::ControlMessage::TopologySyncRequest { .. } => PriorityClass::S1,
-            _ => PriorityClass::S0,
-        };
+        let class = message.stream_class();
         let encoded = message
             .encode()
             .map_err(|e| CarrierError::Protocol(e.to_string()))?;
         let admitted = tokio::select! {
-            admitted = self.priority.admit_stream(class, encoded.len()) => admitted,
+            admitted = self.priority.admit_stream(class.priority(), encoded.len()) => admitted,
             _ = self.connection.closed() => return Err(CarrierError::EndpointClosed),
         };
         if !admitted {
             self.counters.stream_admission_rejections.inc();
             return Err(CarrierError::AdmissionRejected);
         }
-        let recovery = matches!(
-            message,
-            crate::control::ControlMessage::TopologySyncAck { .. }
-                | crate::control::ControlMessage::TopologySyncRequest { .. }
-        );
-        let semaphore = if recovery {
-            &self.recovery_stream_writers
-        } else if matches!(class, PriorityClass::S0) {
-            &self.s0_stream_writers
-        } else {
-            &self.s1_stream_writers
-        };
+        let semaphore = self.stream_writers.get(class);
         // The RFC-0017 gate has already handed this message to the selected
         // writer class.  Waiting for that class's bounded writer slot is
         // therefore control-plane backpressure, not a reason to drop S0 or
@@ -2016,7 +2024,8 @@ mod tests {
         // Hold every S0 writer slot so the report send parks inside the
         // worker's bounded timeout while the connection itself stays up.
         let permits = link
-            .s0_stream_writers
+            .stream_writers
+            .control
             .acquire_many(8)
             .await
             .expect("S0 writer permits");

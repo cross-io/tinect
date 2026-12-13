@@ -1,9 +1,10 @@
 //! Linux raw IP transport for fake TCP and the nftables guard that keeps the
 //! kernel from resetting its connections.
 
-use super::nft::{commit_owned_tables, delete_nft_tables, replace_owned_tables};
+use super::nft::{INET, OwnedTables, RuleExt, add_base_chain, replace_owned_tables};
 use crate::platform::PlatformError;
-use std::ffi::CString;
+use nftnl::expr::{CmpOp, Meta};
+use nftnl::{Batch, ChainType, Hook, MsgType, Rule, nft_expr};
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
@@ -484,66 +485,67 @@ impl Drop for RawTcpSocket {
 /// `socket_mark` and are therefore excluded from the guard. Without a mark,
 /// the guard retains the legacy behavior of dropping all matching RSTs.
 fn install_rst_guard(port: u16, socket_mark: Option<u32>) -> Result<(), PlatformError> {
-    commit_owned_tables(
-        &rst_table_name(port),
-        &[nftnl::ProtoFamily::Inet],
-        Ok(build_rst_guard(port, socket_mark)),
-    )
+    let guard = rst_guard(port);
+    let batch = build_rst_guard(guard.name(), port, socket_mark);
+    guard.install(batch).map(drop)
 }
 
-fn build_rst_guard(port: u16, socket_mark: Option<u32>) -> nftnl::Batch {
-    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, nft_expr};
-
-    let table_name = CString::new(rst_table_name(port)).expect("numeric table name");
-    let mut batch = Batch::new();
-    let [table] = replace_owned_tables(&mut batch, &table_name, [ProtoFamily::Inet]);
-
-    let mut output = Chain::new(c"output", &table);
-    output.set_hook(Hook::Out, 0);
-    output.set_type(ChainType::Filter);
-    output.set_policy(Policy::Accept);
-    batch.add(&output, MsgType::Add);
-
-    // Match the TCP RST bit explicitly.  The nftnl payload API takes byte
-    // offsets despite the historical `*_bits` field names: flags are byte 13
-    // in the TCP header.  Using a one-byte bitwise expression preserves all
-    // other flags (ACK, ECN, ...), while matching both bare RST and RST|ACK.
-    let mut rule = Rule::new(&output);
-    rule.add_expr(&nft_expr!(meta l4proto));
-    rule.add_expr(&nft_expr!(cmp == libc::IPPROTO_TCP as u8));
-    if let Some(socket_mark) = socket_mark {
-        rule.add_expr(&nft_expr!(meta mark));
-        rule.add_expr(&nft_expr!(cmp != socket_mark));
-    }
-    rule.add_expr(&nft_expr!(payload tcp sport));
-    // TCP ports are stored in network byte order in the transport header;
-    // nftnl's integer serializer uses native-endian bytes.
-    rule.add_expr(&nft_expr!(cmp == port.to_be()));
-    rule.add_expr(&nft_expr!(payload_raw th 13, 1));
-    rule.add_expr(&nft_expr!(bitwise mask 0x04_u8, xor 0_u8));
-    rule.add_expr(&nft_expr!(cmp == 0x04_u8));
-    rule.add_expr(&nft_expr!(verdict drop));
-    batch.add(&rule, MsgType::Add);
-    batch
+fn build_rst_guard(
+    table: &str,
+    port: u16,
+    socket_mark: Option<u32>,
+) -> Result<Batch, PlatformError> {
+    replace_owned_tables(table, INET, |batch, [table]| {
+        let output = add_base_chain(batch, table, c"output", Hook::Out, 0, ChainType::Filter);
+        let mut rule = Rule::new(&output).meta(Meta::L4Proto, CmpOp::Eq, libc::IPPROTO_TCP as u8);
+        if let Some(socket_mark) = socket_mark {
+            rule = rule.meta(Meta::Mark { set: false }, CmpOp::Neq, socket_mark);
+        }
+        // TCP ports are stored in network byte order in the transport header;
+        // nftnl's integer serializer uses native-endian bytes. Match the RST
+        // bit explicitly: the nftnl payload API takes byte offsets despite the
+        // historical `*_bits` field names, and flags are byte 13 of the TCP
+        // header. A one-byte bitwise expression preserves all other flags
+        // (ACK, ECN, ...), matching both bare RST and RST|ACK.
+        let rule = rule
+            .with(&nft_expr!(payload tcp sport))
+            .with(&nft_expr!(cmp == port.to_be()))
+            .with(&nft_expr!(payload_raw th 13, 1))
+            .with(&nft_expr!(bitwise mask 0x04_u8, xor 0_u8))
+            .with(&nft_expr!(cmp == 0x04_u8))
+            .with(&nft_expr!(verdict drop));
+        batch.add(&rule, MsgType::Add);
+        Ok(())
+    })
 }
 
 fn cleanup_rst_guard(port: u16) -> Result<(), PlatformError> {
-    delete_nft_tables(&rst_table_name(port), &[nftnl::ProtoFamily::Inet])
+    rst_guard(port).delete()
 }
 
-fn rst_table_name(port: u16) -> String {
-    format!("tinect_quicp_rst_{port}")
+fn rst_guard(port: u16) -> OwnedTables {
+    OwnedTables::new(format!("tinect_quicp_rst_{port}"), &INET)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::linux::nft::{assert_replaces_owned_tables, send_nft_batch};
+    use crate::platform::linux::nft::{assert_replaces_owned_tables, batch_digest, send_nft_batch};
 
     #[test]
-    fn rst_guard_replaces_its_owned_table_atomically() {
-        assert_replaces_owned_tables(build_rst_guard(45681, Some(7)), &[nftnl::ProtoFamily::Inet]);
+    fn rst_guard_is_an_atomically_replaced_pinned_ruleset() {
+        let table = rst_guard(45681);
+        let build = |mark| build_rst_guard(table.name(), 45681, mark).unwrap();
+        assert_replaces_owned_tables(build(Some(7)), &INET);
+        // See `rulesets_are_pinned_to_their_netlink_transactions`.
+        assert_eq!(
+            [batch_digest(build(Some(7))), batch_digest(build(None))],
+            [
+                "2c99d8e0a413ece5c64bfce4e0f2c2a3a338dadcaf1e9f8870404f1232026274",
+                "a0d9ea05eec718210305efdd8653a5797ec0ff0deea41de4cf0efecca66fd884",
+            ]
+        );
     }
 
     #[test]
@@ -815,8 +817,8 @@ mod tests {
         let port = 45680_u16;
         // A leftover table holding a regular chain named "output" conflicts
         // with the guard's base chain; appending to it was rejected.
-        let table_name = CString::new(rst_table_name(port)).unwrap();
-        let table = nftnl::Table::new(table_name.as_c_str(), nftnl::ProtoFamily::Inet);
+        let table_name = std::ffi::CString::new(rst_guard(port).name()).unwrap();
+        let table = nftnl::Table::new(&table_name, nftnl::ProtoFamily::Inet);
         let chain = nftnl::Chain::new(c"output", &table);
         let mut batch = nftnl::Batch::new();
         batch.add(&table, nftnl::MsgType::Add);

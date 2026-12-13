@@ -2,66 +2,63 @@
 //! fallback prerouting and NAT tables.
 
 use super::nft::{
-    NftCtOriginalZoneSet, NftPayloadStore, commit_owned_tables, delete_nft_tables,
-    replace_owned_tables,
+    INET, IP_FAMILIES, IpFamily, NftCtOriginalZoneSet, NftPayloadStore, OwnedTables, RuleExt,
+    add_base_chain, c_string, replace_owned_tables,
 };
 use crate::config::{DirectConfig, TunConfig};
 use crate::platform::{PlatformError, forwarding::require_ip_forwarding};
 use ipnet::IpNet;
-use std::ffi::CString;
+use nftnl::expr::{CmpOp, Meta};
+use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Rule, nft_expr};
+use std::ffi::CStr;
 
-pub struct TunInputFirewall {
-    table_name: String,
-}
+/// The TUN input exception, owned once per IP family.
+pub type TunInputFirewall = OwnedTables;
+/// The exit forwarding and masquerade rules, owned once per IP family.
+pub type ExitNetwork = OwnedTables;
+/// The direct fallback mark table, owned only with a configured fwmark.
+pub type DirectFirewall = Option<OwnedTables>;
+/// The direct fallback conntrack-zone and masquerade table.
+pub type DirectNat = Option<OwnedTables>;
 
-pub struct DirectFirewall {
-    table_name: Option<String>,
-}
-
-pub struct DirectNat {
-    table_name: Option<String>,
-}
-
-pub struct ExitNetwork {
-    table_name: String,
-}
+const TUN_INPUT_TABLE: &str = "tinect_input";
+const EXIT_TABLE: &str = "tinect_exit";
+const DIRECT_TABLE: &str = "tinect_direct";
+const DIRECT_NAT_TABLE: &str = "tinect_direct_nat";
 
 pub fn apply_tun_input_firewall(tun: &TunConfig) -> Result<TunInputFirewall, PlatformError> {
-    let table_name = linux_tun_input_table_name(&tun.name);
-    install_linux_tun_input_firewall(&tun.name, &table_name)?;
-    Ok(TunInputFirewall { table_name })
+    let tables = OwnedTables::new(owned_table_name(TUN_INPUT_TABLE, &tun.name), &IP_FAMILIES);
+    let batch = build_tun_input_firewall(tables.name(), &tun.name);
+    tables.install(batch)
 }
 
 pub fn cleanup_tun_input_firewall(state: &TunInputFirewall) -> Result<(), PlatformError> {
-    delete_nft_tables(&state.table_name, &LINUX_PER_FAMILY_TABLES)
+    state.delete()
 }
 
 pub fn apply_direct_firewall(
     tun: &TunConfig,
     direct: Option<&DirectConfig>,
 ) -> Result<DirectFirewall, PlatformError> {
-    let owned_table_name = linux_direct_table_name(&tun.name);
+    let tables = OwnedTables::new(owned_table_name(DIRECT_TABLE, &tun.name), &INET);
     // A process crash leaves nftables objects behind. The install replaces
     // this whole daemon-owned table instead of appending duplicate ordered
     // rules, which could make an old marker rule clear DSCP before a new loop
     // guard evaluates it.
-    let table_name = match direct.and_then(|config| config.fwmark.map(|fwmark| (config, fwmark))) {
-        Some((config, fwmark)) => {
-            install_linux_direct_firewall(&tun.name, &owned_table_name, config.dscp, fwmark)?;
-            Some(owned_table_name)
+    match direct.and_then(|config| Some((config.dscp, config.fwmark?))) {
+        Some((dscp, fwmark)) => {
+            let batch = build_direct_firewall(tables.name(), &tun.name, dscp, fwmark);
+            tables.install(batch).map(Some)
         }
         None => {
-            let _ = delete_nft_tables(&owned_table_name, &[nftnl::ProtoFamily::Inet]);
-            None
+            let _ = tables.delete();
+            Ok(None)
         }
-    };
-    Ok(DirectFirewall { table_name })
+    }
 }
 
 pub fn cleanup_direct_firewall(state: &DirectFirewall) -> Result<(), PlatformError> {
-    state.table_name.as_deref().map_or(Ok(()), |table_name| {
-        delete_nft_tables(table_name, &[nftnl::ProtoFamily::Inet])
-    })
+    state.as_ref().map_or(Ok(()), OwnedTables::delete)
 }
 
 pub fn apply_direct_nat(
@@ -69,34 +66,31 @@ pub fn apply_direct_nat(
     direct: Option<&DirectConfig>,
     managed_routes: bool,
 ) -> Result<DirectNat, PlatformError> {
-    let owned_table_name = linux_direct_nat_table_name(&tun.name);
+    let tables = OwnedTables::new(owned_table_name(DIRECT_NAT_TABLE, &tun.name), &INET);
     // See the firewall reconciliation above. The zone table is also replaced
     // so a crash/restart cannot accumulate duplicate zone and masquerade
     // rules.
-    let table_name = match direct {
+    match direct {
         Some(config) => {
-            install_linux_direct_nat(
+            let batch = build_direct_nat(
+                tables.name(),
                 tun,
-                &owned_table_name,
                 config.dscp,
                 config.fwmark,
                 config.conntrack_zone,
                 managed_routes,
-            )?;
-            Some(owned_table_name)
+            );
+            tables.install(batch).map(Some)
         }
         None => {
-            let _ = delete_nft_tables(&owned_table_name, &[nftnl::ProtoFamily::Inet]);
-            None
+            let _ = tables.delete();
+            Ok(None)
         }
-    };
-    Ok(DirectNat { table_name })
+    }
 }
 
 pub fn cleanup_direct_nat(state: &DirectNat) -> Result<(), PlatformError> {
-    state.table_name.as_deref().map_or(Ok(()), |table_name| {
-        delete_nft_tables(table_name, &[nftnl::ProtoFamily::Inet])
-    })
+    state.as_ref().map_or(Ok(()), OwnedTables::delete)
 }
 
 pub fn apply_exit_network(
@@ -106,171 +100,183 @@ pub fn apply_exit_network(
     if forwarded_exit {
         require_ip_forwarding(&["net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"])?;
     }
-    let table_name = linux_exit_table_name(&tun.name);
-    install_linux_exit_firewall(tun, forwarded_exit, &table_name)?;
-    Ok(ExitNetwork { table_name })
+    let tables = OwnedTables::new(owned_table_name(EXIT_TABLE, &tun.name), &IP_FAMILIES);
+    let batch = build_exit_firewall(tables.name(), tun, forwarded_exit);
+    tables.install(batch)
 }
 
 pub fn cleanup_exit_network(state: &ExitNetwork) -> Result<(), PlatformError> {
-    delete_nft_tables(&state.table_name, &LINUX_PER_FAMILY_TABLES)
+    state.delete()
 }
 
-fn linux_owned_table_name(prefix: &str, tun_name: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(tun_name.len() * 2);
-    for byte in tun_name.bytes() {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    let suffix = if encoded.is_empty() { "tun" } else { &encoded };
+/// `<prefix>_<hex TUN name>`: unique per TUN and always a valid table name.
+fn owned_table_name(prefix: &str, tun_name: &str) -> String {
+    let suffix = if tun_name.is_empty() {
+        "tun".to_owned()
+    } else {
+        tun_name.bytes().map(|byte| format!("{byte:02x}")).collect()
+    };
     format!("{prefix}_{suffix}")
 }
 
-fn linux_exit_table_name(tun_name: &str) -> String {
-    linux_owned_table_name("tinect_exit", tun_name)
+fn build_tun_input_firewall(table: &str, tun_name: &str) -> Result<Batch, PlatformError> {
+    let tun = c_string(tun_name, "TUN name")?;
+    replace_owned_tables(table, IP_FAMILIES, |batch, tables| {
+        // Run before host-owned INPUT chains, so accepting the TUN packet here
+        // cannot be undone by a later base chain. This replaces the former
+        // textual `nft insert rule ... INPUT` path without inspecting host
+        // rules.
+        let chains = tables
+            .each_ref()
+            .map(|table| add_base_chain(batch, table, c"input", Hook::In, -200, ChainType::Filter));
+        for chain in &chains {
+            let rule = Rule::new(chain)
+                .meta(Meta::IifName, CmpOp::Eq, tun.as_c_str())
+                .with(&nft_expr!(verdict accept));
+            batch.add(&rule, MsgType::Add);
+        }
+        Ok(())
+    })
 }
 
-fn linux_tun_input_table_name(tun_name: &str) -> String {
-    linux_owned_table_name("tinect_input", tun_name)
+fn build_exit_firewall(
+    table: &str,
+    tun: &TunConfig,
+    forwarded_exit: bool,
+) -> Result<Batch, PlatformError> {
+    let tun_name = c_string(&tun.name, "TUN name")?;
+    let tun_name = tun_name.as_c_str();
+    replace_owned_tables(table, IP_FAMILIES, |batch, tables| {
+        let forward = tables.each_ref().map(|table| {
+            add_base_chain(
+                batch,
+                table,
+                c"forward",
+                Hook::Forward,
+                0,
+                ChainType::Filter,
+            )
+        });
+        let nat = tables.each_ref().map(|table| {
+            add_base_chain(
+                batch,
+                table,
+                c"postrouting",
+                Hook::PostRouting,
+                100,
+                ChainType::Nat,
+            )
+        });
+        if forwarded_exit {
+            for chain in &forward {
+                let rule = Rule::new(chain)
+                    .meta(Meta::IifName, CmpOp::Eq, tun_name)
+                    .meta(Meta::OifName, CmpOp::Neq, tun_name)
+                    .with(&nft_expr!(verdict accept));
+                batch.add(&rule, MsgType::Add);
+            }
+        }
+        // Keep the ingress-interface rule for encrypted exit traffic.  Local
+        // fallback packets are reinjected after route selection, so they no
+        // longer have the TUN as their ingress interface; the source-prefix
+        // rules below cover that second path.
+        for chain in &nat {
+            let rule = Rule::new(chain)
+                .meta(Meta::IifName, CmpOp::Eq, tun_name)
+                .masquerade_unless_into(tun_name);
+            batch.add(&rule, MsgType::Add);
+        }
+        for prefix in &tun.addresses {
+            let chain = match prefix {
+                IpNet::V4(_) => &nat[0],
+                IpNet::V6(_) => &nat[1],
+            };
+            // The configured TUN address is the common source for both
+            // encrypted exits and raw local fallback packets.  Keep an
+            // exact-address rule in addition to the prefix rule: it avoids
+            // architecture-specific netlink byte-order handling from making a
+            // host-prefix masquerade miss.
+            let exact = Rule::new(chain)
+                .source_is(prefix.addr())
+                .masquerade_unless_into(tun_name);
+            batch.add(&exact, MsgType::Add);
+            let rule = Rule::new(chain)
+                .source_in(*prefix)
+                .masquerade_unless_into(tun_name);
+            batch.add(&rule, MsgType::Add);
+        }
+        Ok(())
+    })
 }
 
-fn linux_direct_table_name(tun_name: &str) -> String {
-    linux_owned_table_name("tinect_direct", tun_name)
-}
-
-fn linux_direct_nat_table_name(tun_name: &str) -> String {
-    linux_owned_table_name("tinect_direct_nat", tun_name)
-}
-
-/// The exit and TUN-input tables exist once per IP family under one name.
-const LINUX_PER_FAMILY_TABLES: [nftnl::ProtoFamily; 2] =
-    [nftnl::ProtoFamily::Ipv4, nftnl::ProtoFamily::Ipv6];
-
-fn install_linux_direct_firewall(
+fn build_direct_firewall(
+    table: &str,
     tun_name: &str,
-    table_name: &str,
     dscp: u8,
     fwmark: u32,
-) -> Result<(), PlatformError> {
-    commit_owned_tables(
-        table_name,
-        &[nftnl::ProtoFamily::Inet],
-        build_linux_direct_firewall(tun_name, table_name, dscp, fwmark),
-    )
-}
+) -> Result<Batch, PlatformError> {
+    let tun = c_string(tun_name, "TUN name")?;
+    let tun = tun.as_c_str();
+    replace_owned_tables(table, INET, |batch, [table]| {
+        let prerouting = add_base_chain(
+            batch,
+            table,
+            c"prerouting",
+            Hook::PreRouting,
+            -150,
+            ChainType::Filter,
+        );
 
-fn build_linux_direct_firewall(
-    tun_name: &str,
-    table_name: &str,
-    dscp: u8,
-    fwmark: u32,
-) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, nft_expr};
+        // The mark is reserved by this feature. For every non-zero mark this
+        // guard is deliberately first. A daemon reinjection always writes a
+        // fresh skb whose mark is zero, and the prerouting rule clears DSCP
+        // before a marked packet could be delivered back to the TUN fd, so a
+        // prerouting check alone can never see the loop: the marked packet
+        // must be caught after the routing decision, before it is transmitted
+        // back into this TUN. The forward and output chains therefore drop
+        // any packet carrying the reserved mark whose next hop is this TUN,
+        // whether it is being forwarded or generated locally. Mark zero is
+        // the kernel default, so it cannot distinguish an unmarked packet from
+        // one carrying the configured mark; no safe kernel-side loop guard
+        // exists for that value without also dropping ordinary unmarked TUN
+        // traffic.
+        if fwmark != 0 {
+            batch.add(
+                &loop_guard(&prerouting, Meta::IifName, tun, fwmark),
+                MsgType::Add,
+            );
+            for (name, hook) in [(c"forward", Hook::Forward), (c"output", Hook::Out)] {
+                let chain = add_base_chain(batch, table, name, hook, -150, ChainType::Filter);
+                batch.add(
+                    &loop_guard(&chain, Meta::OifName, tun, fwmark),
+                    MsgType::Add,
+                );
+            }
+        }
 
-    let tun_name = CString::new(tun_name)
-        .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let mut batch = Batch::new();
-    let [table] = replace_owned_tables(&mut batch, &table_name, [ProtoFamily::Inet]);
-    let mut chain = Chain::new(c"prerouting", &table);
-    chain.set_hook(Hook::PreRouting, -150);
-    chain.set_type(ChainType::Filter);
-    chain.set_policy(Policy::Accept);
-    let mut forward = Chain::new(c"forward", &table);
-    forward.set_hook(Hook::Forward, -150);
-    forward.set_type(ChainType::Filter);
-    forward.set_policy(Policy::Accept);
-    let mut output = Chain::new(c"output", &table);
-    output.set_hook(Hook::Out, -150);
-    output.set_type(ChainType::Filter);
-    output.set_policy(Policy::Accept);
-    batch.add(&chain, MsgType::Add);
-
-    // The mark is reserved by this feature. For every non-zero mark this
-    // guard is deliberately first. A daemon reinjection always writes a fresh
-    // skb whose mark is zero, and the prerouting rule clears DSCP before a
-    // marked packet could be delivered back to the TUN fd, so a prerouting
-    // check alone can never see the loop: the marked packet must be caught
-    // after the routing decision, before it is transmitted back into this
-    // TUN. The forward and output chains therefore drop any packet carrying
-    // the reserved mark whose next hop is this TUN, whether it is being
-    // forwarded or generated locally. Mark zero is the kernel default, so it
-    // cannot distinguish an unmarked packet from one carrying the configured
-    // mark; no safe kernel-side loop guard exists for that value without also
-    // dropping ordinary unmarked TUN traffic.
-    if fwmark != 0 {
-        let mut loop_guard = Rule::new(&chain);
-        loop_guard.add_expr(&nft_expr!(meta iifname));
-        loop_guard.add_expr(&nft_expr!(cmp == tun_name.as_c_str()));
-        loop_guard.add_expr(&nft_expr!(meta mark));
-        loop_guard.add_expr(&nft_expr!(cmp == fwmark));
-        loop_guard.add_expr(&nft_expr!(counter));
-        loop_guard.add_expr(&nft_expr!(verdict drop));
-        batch.add(&loop_guard, MsgType::Add);
-        batch.add(&forward, MsgType::Add);
-        add_linux_loop_guard_rule(&mut batch, &forward, tun_name.as_c_str(), fwmark);
-        batch.add(&output, MsgType::Add);
-        add_linux_loop_guard_rule(&mut batch, &output, tun_name.as_c_str(), fwmark);
-    }
-
-    let mut ipv4_rule = Rule::new(&chain);
-    ipv4_rule.add_expr(&nft_expr!(meta iifname));
-    ipv4_rule.add_expr(&nft_expr!(cmp == tun_name.as_c_str()));
-    ipv4_rule.add_expr(&nft_expr!(meta nfproto));
-    ipv4_rule.add_expr(&nft_expr!(cmp == 2_u8));
-    // libnftnl's raw payload fields use byte offsets and lengths here, even
-    // though the public enum names them as bit offsets. IPv4 DSCP/ECN is the
-    // second byte of the network header.
-    ipv4_rule.add_expr(&nft_expr!(payload_raw nh 1, 1));
-    ipv4_rule.add_expr(&nft_expr!(bitwise mask 0xfc_u8, xor 0_u8));
-    ipv4_rule.add_expr(&nft_expr!(cmp == (dscp << 2)));
-    ipv4_rule.add_expr(&nft_expr!(counter));
-    ipv4_rule.add_expr(&nft_expr!(immediate data fwmark));
-    ipv4_rule.add_expr(&nft_expr!(meta mark set));
-    ipv4_rule.add_expr(&nft_expr!(payload_raw nh 0, 2));
-    ipv4_rule.add_expr(&nft_expr!(bitwise mask 0x03ff_u16, xor 0_u16));
-    ipv4_rule.add_expr(&NftPayloadStore::network(0, 2, Some((1, 10))));
-    batch.add(&ipv4_rule, MsgType::Add);
-
-    let mut ipv6_rule = Rule::new(&chain);
-    ipv6_rule.add_expr(&nft_expr!(meta iifname));
-    ipv6_rule.add_expr(&nft_expr!(cmp == tun_name.as_c_str()));
-    ipv6_rule.add_expr(&nft_expr!(meta nfproto));
-    ipv6_rule.add_expr(&nft_expr!(cmp == 10_u8));
-    ipv6_rule.add_expr(&nft_expr!(payload_raw nh 0, 2));
-    ipv6_rule.add_expr(&nft_expr!(bitwise mask 0xc00f_u16, xor 0_u16));
-    ipv6_rule.add_expr(&nft_expr!(cmp == ipv6_dscp_value(dscp)));
-    ipv6_rule.add_expr(&nft_expr!(counter));
-    ipv6_rule.add_expr(&nft_expr!(immediate data fwmark));
-    ipv6_rule.add_expr(&nft_expr!(meta mark set));
-    ipv6_rule.add_expr(&nft_expr!(payload_raw nh 0, 2));
-    ipv6_rule.add_expr(&nft_expr!(bitwise mask 0x3ff0_u16, xor 0_u16));
-    ipv6_rule.add_expr(&NftPayloadStore::network(0, 2, None));
-    batch.add(&ipv6_rule, MsgType::Add);
-    Ok(batch)
-}
-
-fn add_linux_loop_guard_rule(
-    batch: &mut nftnl::Batch,
-    chain: &nftnl::Chain,
-    tun_name: &std::ffi::CStr,
-    fwmark: u32,
-) {
-    use nftnl::{MsgType, Rule, nft_expr};
-
-    let mut loop_guard = Rule::new(chain);
-    loop_guard.add_expr(&nft_expr!(meta oifname));
-    loop_guard.add_expr(&nft_expr!(cmp == tun_name));
-    loop_guard.add_expr(&nft_expr!(meta mark));
-    loop_guard.add_expr(&nft_expr!(cmp == fwmark));
-    loop_guard.add_expr(&nft_expr!(counter));
-    loop_guard.add_expr(&nft_expr!(verdict drop));
-    batch.add(&loop_guard, MsgType::Add);
-}
-
-fn ipv6_dscp_value(dscp: u8) -> u16 {
-    (u16::from(dscp & 0x03) << 14) | u16::from(dscp >> 2)
+        // Mark the reinjected packet and clear its DSCP, so neither the
+        // marker nor a later pass matches it again.
+        for family in IpFamily::ALL {
+            let (dscp_mask, checksum) = match family {
+                // IPv4 header checksum, updated incrementally.
+                IpFamily::V4 => (0x03ff_u16, Some((libc::NFT_PAYLOAD_CSUM_INET as u32, 10))),
+                IpFamily::V6 => (0x3ff0_u16, None),
+            };
+            let rule = match_reinjected(Rule::new(&prerouting), tun, family, dscp)
+                .with(&nft_expr!(counter))
+                .with(&nft_expr!(immediate data fwmark))
+                .with(&nft_expr!(meta mark set))
+                .with(&nft_expr!(payload_raw nh 0, 2))
+                .with(&nft_expr!(bitwise mask dscp_mask, xor 0_u16))
+                .with(&NftPayloadStore {
+                    offset: 0,
+                    length: 2,
+                    checksum,
+                });
+            batch.add(&rule, MsgType::Add);
+        }
+        Ok(())
+    })
 }
 
 /// Owned NAT plumbing for reinjected fallback packets.
@@ -287,287 +293,102 @@ fn ipv6_dscp_value(dscp: u8) -> u16 {
 /// non-zero fwmark the reinjected packet is identified by that mark;
 /// otherwise it keeps the configured TUN source address (or the node-local
 /// FakeIP source anchor), which ordinary underlay traffic never has.
-fn install_linux_direct_nat(
+fn build_direct_nat(
+    table: &str,
     tun: &TunConfig,
-    table_name: &str,
     dscp: u8,
     fwmark: Option<u32>,
     conntrack_zone: u16,
     install_masquerade: bool,
-) -> Result<(), PlatformError> {
-    commit_owned_tables(
-        table_name,
-        &[nftnl::ProtoFamily::Inet],
-        build_linux_direct_nat(
-            tun,
-            table_name,
-            dscp,
-            fwmark,
-            conntrack_zone,
-            install_masquerade,
-        ),
-    )
-}
-
-fn build_linux_direct_nat(
-    tun: &TunConfig,
-    table_name: &str,
-    dscp: u8,
-    fwmark: Option<u32>,
-    conntrack_zone: u16,
-    install_masquerade: bool,
-) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, ProtoFamily, Rule, nft_expr};
-
-    let tun_name = CString::new(tun.name.as_str())
-        .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let mut batch = Batch::new();
-    let [table] = replace_owned_tables(&mut batch, &table_name, [ProtoFamily::Inet]);
-    let mut raw_prerouting = Chain::new(c"prerouting", &table);
-    // Run before conventional raw chains as well as conntrack (-200), so a
-    // reinjected packet cannot acquire a zone-zero entry first.
-    raw_prerouting.set_hook(Hook::PreRouting, -310);
-    raw_prerouting.set_type(ChainType::Filter);
-    raw_prerouting.set_policy(Policy::Accept);
-    batch.add(&raw_prerouting, MsgType::Add);
-
-    let mut ipv4_zone = Rule::new(&raw_prerouting);
-    ipv4_zone.add_expr(&nft_expr!(meta iifname));
-    ipv4_zone.add_expr(&nft_expr!(cmp == tun_name.as_c_str()));
-    ipv4_zone.add_expr(&nft_expr!(meta nfproto));
-    ipv4_zone.add_expr(&nft_expr!(cmp == 2_u8));
-    ipv4_zone.add_expr(&nft_expr!(payload_raw nh 1, 1));
-    ipv4_zone.add_expr(&nft_expr!(bitwise mask 0xfc_u8, xor 0_u8));
-    ipv4_zone.add_expr(&nft_expr!(cmp == dscp << 2));
-    ipv4_zone.add_expr(&nft_expr!(immediate data conntrack_zone));
-    ipv4_zone.add_expr(&NftCtOriginalZoneSet);
-    batch.add(&ipv4_zone, MsgType::Add);
-
-    let mut ipv6_zone = Rule::new(&raw_prerouting);
-    ipv6_zone.add_expr(&nft_expr!(meta iifname));
-    ipv6_zone.add_expr(&nft_expr!(cmp == tun_name.as_c_str()));
-    ipv6_zone.add_expr(&nft_expr!(meta nfproto));
-    ipv6_zone.add_expr(&nft_expr!(cmp == 10_u8));
-    ipv6_zone.add_expr(&nft_expr!(payload_raw nh 0, 2));
-    ipv6_zone.add_expr(&nft_expr!(bitwise mask 0xc00f_u16, xor 0_u16));
-    ipv6_zone.add_expr(&nft_expr!(cmp == ipv6_dscp_value(dscp)));
-    ipv6_zone.add_expr(&nft_expr!(immediate data conntrack_zone));
-    ipv6_zone.add_expr(&NftCtOriginalZoneSet);
-    batch.add(&ipv6_zone, MsgType::Add);
-
-    if install_masquerade {
-        let mut postrouting = Chain::new(c"postrouting", &table);
-        postrouting.set_hook(Hook::PostRouting, 150);
-        postrouting.set_type(ChainType::Nat);
-        postrouting.set_policy(Policy::Accept);
-        batch.add(&postrouting, MsgType::Add);
-        if let Some(fwmark) = fwmark.filter(|&mark| mark != 0) {
-            for nfproto in [2_u8, 10_u8] {
-                let mut rule = Rule::new(&postrouting);
-                rule.add_expr(&nft_expr!(meta nfproto));
-                rule.add_expr(&nft_expr!(cmp == nfproto));
-                rule.add_expr(&nft_expr!(meta mark));
-                rule.add_expr(&nft_expr!(cmp == fwmark));
-                rule.add_expr(&nft_expr!(meta oifname));
-                rule.add_expr(&nft_expr!(cmp != tun_name.as_c_str()));
-                rule.add_expr(&nft_expr!(masquerade));
-                batch.add(&rule, MsgType::Add);
-            }
-        } else {
-            for prefix in &tun.addresses {
-                let mut rule = Rule::new(&postrouting);
-                match prefix {
-                    IpNet::V4(prefix) => {
-                        rule.add_expr(&nft_expr!(meta nfproto));
-                        rule.add_expr(&nft_expr!(cmp == 2_u8));
-                        rule.add_expr(&nft_expr!(payload ipv4 saddr));
-                        rule.add_expr(&nft_expr!(cmp == prefix.addr()));
-                    }
-                    IpNet::V6(prefix) => {
-                        rule.add_expr(&nft_expr!(meta nfproto));
-                        rule.add_expr(&nft_expr!(cmp == 10_u8));
-                        rule.add_expr(&nft_expr!(payload ipv6 saddr));
-                        rule.add_expr(&nft_expr!(cmp == prefix.addr()));
-                    }
-                }
-                rule.add_expr(&nft_expr!(meta oifname));
-                rule.add_expr(&nft_expr!(cmp != tun_name.as_c_str()));
-                rule.add_expr(&nft_expr!(masquerade));
-                batch.add(&rule, MsgType::Add);
-            }
-        }
-    }
-    Ok(batch)
-}
-
-fn install_linux_exit_firewall(
-    tun: &TunConfig,
-    forwarded_exit: bool,
-    table_name: &str,
-) -> Result<(), PlatformError> {
-    commit_owned_tables(
-        table_name,
-        &LINUX_PER_FAMILY_TABLES,
-        build_linux_exit_firewall(tun, forwarded_exit, table_name),
-    )
-}
-
-fn build_linux_exit_firewall(
-    tun: &TunConfig,
-    forwarded_exit: bool,
-    table_name: &str,
-) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, Rule, nft_expr};
-
-    let tun_name = CString::new(tun.name.as_str())
-        .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let mut batch = Batch::new();
-    let [ipv4, ipv6] = replace_owned_tables(&mut batch, &table_name, LINUX_PER_FAMILY_TABLES);
-
-    let mut ipv4_forward = Chain::new(c"forward", &ipv4);
-    ipv4_forward.set_hook(Hook::Forward, 0);
-    ipv4_forward.set_type(ChainType::Filter);
-    let mut ipv6_forward = Chain::new(c"forward", &ipv6);
-    ipv6_forward.set_hook(Hook::Forward, 0);
-    ipv6_forward.set_type(ChainType::Filter);
-    batch.add(&ipv4_forward, MsgType::Add);
-    batch.add(&ipv6_forward, MsgType::Add);
-
-    let mut ipv4_nat = Chain::new(c"postrouting", &ipv4);
-    ipv4_nat.set_hook(Hook::PostRouting, 100);
-    ipv4_nat.set_type(ChainType::Nat);
-    ipv4_nat.set_policy(Policy::Accept);
-    let mut ipv6_nat = Chain::new(c"postrouting", &ipv6);
-    ipv6_nat.set_hook(Hook::PostRouting, 100);
-    ipv6_nat.set_type(ChainType::Nat);
-    ipv6_nat.set_policy(Policy::Accept);
-    batch.add(&ipv4_nat, MsgType::Add);
-    batch.add(&ipv6_nat, MsgType::Add);
-
-    if forwarded_exit {
-        for chain in [&ipv4_forward, &ipv6_forward] {
-            let mut rule = Rule::new(chain);
-            rule.add_expr(&nft_expr!(meta iifname));
-            rule.add_expr(&nft_expr!(cmp == tun_name.as_c_str()));
-            rule.add_expr(&nft_expr!(meta oifname));
-            rule.add_expr(&nft_expr!(cmp != tun_name.as_c_str()));
-            rule.add_expr(&nft_expr!(verdict accept));
+) -> Result<Batch, PlatformError> {
+    let tun_name = c_string(&tun.name, "TUN name")?;
+    let tun_name = tun_name.as_c_str();
+    replace_owned_tables(table, INET, |batch, [table]| {
+        // Run before conventional raw chains as well as conntrack (-200), so
+        // a reinjected packet cannot acquire a zone-zero entry first.
+        let raw_prerouting = add_base_chain(
+            batch,
+            table,
+            c"prerouting",
+            Hook::PreRouting,
+            -310,
+            ChainType::Filter,
+        );
+        for family in IpFamily::ALL {
+            let rule = match_reinjected(Rule::new(&raw_prerouting), tun_name, family, dscp)
+                .with(&nft_expr!(immediate data conntrack_zone))
+                .with(&NftCtOriginalZoneSet);
             batch.add(&rule, MsgType::Add);
         }
-    }
-    // Keep the ingress-interface rule for encrypted exit traffic.  Local
-    // fallback packets are reinjected after route selection, so they no
-    // longer have the TUN as their ingress interface; the source-prefix rules
-    // below cover that second path.
-    for chain in [&ipv4_nat, &ipv6_nat] {
-        let mut rule = Rule::new(chain);
-        rule.add_expr(&nft_expr!(meta iifname));
-        rule.add_expr(&nft_expr!(cmp == tun_name.as_c_str()));
-        rule.add_expr(&nft_expr!(meta oifname));
-        rule.add_expr(&nft_expr!(cmp != tun_name.as_c_str()));
-        rule.add_expr(&nft_expr!(masquerade));
-        batch.add(&rule, MsgType::Add);
-    }
-    for prefix in &tun.addresses {
-        let chain = if prefix.addr().is_ipv4() {
-            &ipv4_nat
-        } else {
-            &ipv6_nat
+        if !install_masquerade {
+            return Ok(());
+        }
+        let postrouting = add_base_chain(
+            batch,
+            table,
+            c"postrouting",
+            Hook::PostRouting,
+            150,
+            ChainType::Nat,
+        );
+        let fallback_rule = |family: IpFamily| {
+            Rule::new(&postrouting).meta(Meta::NfProto, CmpOp::Eq, family.nfproto())
         };
-        // The configured TUN address is the common source for both encrypted
-        // exits and raw local fallback packets.  Keep an exact-address rule in
-        // addition to the prefix rule below: it avoids architecture-specific
-        // netlink byte-order handling from making a host-prefix masquerade
-        // miss.
-        let mut exact_rule = Rule::new(chain);
-        match prefix {
-            IpNet::V4(prefix) => {
-                exact_rule.add_expr(&nft_expr!(payload ipv4 saddr));
-                exact_rule.add_expr(&nft_expr!(cmp == prefix.addr()));
+        match fwmark.filter(|&mark| mark != 0) {
+            Some(fwmark) => {
+                for family in IpFamily::ALL {
+                    let rule = fallback_rule(family)
+                        .meta(Meta::Mark { set: false }, CmpOp::Eq, fwmark)
+                        .masquerade_unless_into(tun_name);
+                    batch.add(&rule, MsgType::Add);
+                }
             }
-            IpNet::V6(prefix) => {
-                exact_rule.add_expr(&nft_expr!(payload ipv6 saddr));
-                exact_rule.add_expr(&nft_expr!(cmp == prefix.addr()));
-            }
-        }
-        exact_rule.add_expr(&nft_expr!(meta oifname));
-        exact_rule.add_expr(&nft_expr!(cmp != tun_name.as_c_str()));
-        exact_rule.add_expr(&nft_expr!(masquerade));
-        batch.add(&exact_rule, MsgType::Add);
-        let mut rule = Rule::new(chain);
-        match prefix {
-            IpNet::V4(prefix) => {
-                rule.add_expr(&nft_expr!(payload ipv4 saddr));
-                rule.add_expr(&nft_expr!(
-                    bitwise mask prefix.netmask(),
-                    xor std::net::Ipv4Addr::UNSPECIFIED
-                ));
-                rule.add_expr(&nft_expr!(cmp == prefix.network()));
-            }
-            IpNet::V6(prefix) => {
-                rule.add_expr(&nft_expr!(payload ipv6 saddr));
-                rule.add_expr(&nft_expr!(
-                    bitwise mask prefix.netmask(),
-                    xor std::net::Ipv6Addr::UNSPECIFIED
-                ));
-                rule.add_expr(&nft_expr!(cmp == prefix.network()));
+            None => {
+                for prefix in &tun.addresses {
+                    let rule = fallback_rule(IpFamily::of(prefix.addr()))
+                        .source_is(prefix.addr())
+                        .masquerade_unless_into(tun_name);
+                    batch.add(&rule, MsgType::Add);
+                }
             }
         }
-        rule.add_expr(&nft_expr!(meta oifname));
-        rule.add_expr(&nft_expr!(cmp != tun_name.as_c_str()));
-        rule.add_expr(&nft_expr!(masquerade));
-        batch.add(&rule, MsgType::Add);
-    }
-    Ok(batch)
+        Ok(())
+    })
 }
 
-fn install_linux_tun_input_firewall(tun_name: &str, table_name: &str) -> Result<(), PlatformError> {
-    commit_owned_tables(
-        table_name,
-        &LINUX_PER_FAMILY_TABLES,
-        build_linux_tun_input_firewall(tun_name, table_name),
-    )
+/// Drops a packet carrying the reserved `fwmark` on `interface == tun`.
+fn loop_guard<'a>(chain: &'a Chain, interface: Meta, tun: &CStr, fwmark: u32) -> Rule<'a> {
+    Rule::new(chain)
+        .meta(interface, CmpOp::Eq, tun)
+        .meta(Meta::Mark { set: false }, CmpOp::Eq, fwmark)
+        .with(&nft_expr!(counter))
+        .with(&nft_expr!(verdict drop))
 }
 
-fn build_linux_tun_input_firewall(
-    tun_name: &str,
-    table_name: &str,
-) -> Result<nftnl::Batch, PlatformError> {
-    use nftnl::{Batch, Chain, ChainType, Hook, MsgType, Policy, Rule, nft_expr};
-
-    let tun_name_c = CString::new(tun_name)
-        .map_err(|_| PlatformError::Command("TUN name contains a NUL byte".into()))?;
-    let table_name = CString::new(table_name)
-        .map_err(|_| PlatformError::Command("nft table name contains a NUL byte".into()))?;
-    let mut batch = Batch::new();
-    let [ipv4, ipv6] = replace_owned_tables(&mut batch, &table_name, LINUX_PER_FAMILY_TABLES);
-
-    let mut ipv4_input = Chain::new(c"input", &ipv4);
-    // Run before host-owned INPUT chains, so accepting the TUN packet here
-    // cannot be undone by a later base chain. This replaces the former
-    // textual `nft insert rule ... INPUT` path without inspecting host rules.
-    ipv4_input.set_hook(Hook::In, -200);
-    ipv4_input.set_type(ChainType::Filter);
-    ipv4_input.set_policy(Policy::Accept);
-    let mut ipv6_input = Chain::new(c"input", &ipv6);
-    ipv6_input.set_hook(Hook::In, -200);
-    ipv6_input.set_type(ChainType::Filter);
-    ipv6_input.set_policy(Policy::Accept);
-    batch.add(&ipv4_input, MsgType::Add);
-    batch.add(&ipv6_input, MsgType::Add);
-
-    for chain in [&ipv4_input, &ipv6_input] {
-        let mut rule = Rule::new(chain);
-        rule.add_expr(&nft_expr!(meta iifname));
-        rule.add_expr(&nft_expr!(cmp == tun_name_c.as_c_str()));
-        rule.add_expr(&nft_expr!(verdict accept));
-        batch.add(&rule, MsgType::Add);
+/// Extends `rule` to match a `family` packet entering from `tun` whose DSCP
+/// is `dscp`: the marker the data plane sets on reinjected fallback packets.
+fn match_reinjected<'a>(rule: Rule<'a>, tun: &CStr, family: IpFamily, dscp: u8) -> Rule<'a> {
+    let rule =
+        rule.meta(Meta::IifName, CmpOp::Eq, tun)
+            .meta(Meta::NfProto, CmpOp::Eq, family.nfproto());
+    // libnftnl's raw payload fields use byte offsets and lengths here, even
+    // though the public enum names them as bit offsets. IPv4 DSCP is the top
+    // of the second header byte; IPv6 DSCP straddles the first two.
+    match family {
+        IpFamily::V4 => rule
+            .with(&nft_expr!(payload_raw nh 1, 1))
+            .with(&nft_expr!(bitwise mask 0xfc_u8, xor 0_u8))
+            .with(&nft_expr!(cmp == dscp << 2)),
+        IpFamily::V6 => rule
+            .with(&nft_expr!(payload_raw nh 0, 2))
+            .with(&nft_expr!(bitwise mask 0xc00f_u16, xor 0_u16))
+            .with(&nft_expr!(cmp == ipv6_dscp_value(dscp))),
     }
-    Ok(batch)
+}
+
+/// The first two IPv6 header bytes, in native order, with only `dscp` set.
+fn ipv6_dscp_value(dscp: u8) -> u16 {
+    (u16::from(dscp & 0x03) << 14) | u16::from(dscp >> 2)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -576,201 +397,175 @@ mod tests {
     use super::*;
     use crate::platform::{
         effective_uid,
-        linux::nft::{assert_replaces_owned_tables, send_nft_batch},
+        linux::nft::{
+            assert_replaces_owned_tables, batch_digest, delete_nft_tables, send_nft_batch,
+        },
         test_tun,
     };
 
+    fn tun() -> TunConfig {
+        test_tun(
+            "tinect0",
+            &[
+                "100.64.0.10/32",
+                "fd74:696e:6563:7400::10/128",
+                "10.1.0.0/16",
+            ],
+        )
+    }
+
+    fn table(prefix: &str) -> String {
+        owned_table_name(prefix, &tun().name)
+    }
+
+    fn digest(batch: Result<Batch, PlatformError>) -> String {
+        batch_digest(batch.unwrap())
+    }
+
     #[test]
-    fn nft_table_names_are_isolated_per_tun() {
+    fn owned_table_names_are_isolated_per_tun() {
         assert_eq!(
-            linux_tun_input_table_name("tinect0"),
+            owned_table_name(TUN_INPUT_TABLE, "tinect0"),
             "tinect_input_74696e65637430"
         );
         assert_eq!(
-            linux_exit_table_name("tinect0"),
+            owned_table_name(EXIT_TABLE, "tinect0"),
             "tinect_exit_74696e65637430"
         );
-        assert_ne!(
-            linux_tun_input_table_name("tinect0"),
-            linux_tun_input_table_name("tinect1")
-        );
-        assert_eq!(linux_exit_table_name(""), "tinect_exit_tun");
+        assert_eq!(owned_table_name(EXIT_TABLE, ""), "tinect_exit_tun");
         assert_eq!(
-            linux_direct_table_name("tinect0"),
+            owned_table_name(DIRECT_TABLE, "tinect0"),
             "tinect_direct_74696e65637430"
         );
         assert_eq!(
-            linux_direct_nat_table_name("tinect0"),
+            owned_table_name(DIRECT_NAT_TABLE, "tinect0"),
             "tinect_direct_nat_74696e65637430"
         );
         assert_ne!(
-            linux_direct_table_name("tinect0"),
-            linux_direct_table_name("tinect1")
-        );
-        assert_ne!(
-            linux_direct_nat_table_name("tinect0"),
-            linux_direct_nat_table_name("tinect1")
+            owned_table_name(DIRECT_TABLE, "tinect0"),
+            owned_table_name(DIRECT_TABLE, "tinect1")
         );
     }
 
+    /// Pins every ruleset variant to the exact bytes of its install
+    /// transaction, so a builder change cannot silently alter a table,
+    /// chain, rule, or expression the kernel receives. A deliberate ruleset
+    /// change must update these digests.
     #[test]
-    fn direct_without_fwmark_has_no_owned_firewall() {
-        let state = apply_direct_firewall(
-            &test_tun("tinect0", &["100.64.0.10/32"]),
-            Some(&DirectConfig {
-                fallback: true,
-                dscp: 46,
-                fwmark: None,
-                conntrack_zone: 32123,
-                routes: Vec::new(),
-            }),
-        )
-        .unwrap();
-        assert!(state.table_name.is_none());
-        cleanup_direct_firewall(&state).unwrap();
-    }
-
-    #[test]
-    fn direct_firewall_and_nat_without_config_own_no_tables() {
-        let tun = test_tun("tinectcov0", &["100.64.0.10/32"]);
-        let firewall = apply_direct_firewall(&tun, None).unwrap();
-        assert!(firewall.table_name.is_none());
-        cleanup_direct_firewall(&firewall).unwrap();
-        let nat = apply_direct_nat(&tun, None, true).unwrap();
-        assert!(nat.table_name.is_none());
-        cleanup_direct_nat(&nat).unwrap();
-    }
-
-    #[test]
-    fn nft_rule_builders_cover_mark_and_address_family_variants_without_kernel_io() {
-        let tun = test_tun(
-            "tinect0",
-            &["100.64.0.10/32", "fd74:696e:6563:7400::10/128"],
-        );
-        for fwmark in [0, 0x100] {
-            let _ = build_linux_direct_firewall(
-                &tun.name,
-                &linux_direct_table_name(&tun.name),
-                46,
-                fwmark,
-            )
-            .unwrap()
-            .finalize();
-        }
-        for (fwmark, install_masquerade) in [(Some(0x100), true), (Some(0), true), (None, false)] {
-            let _ = build_linux_direct_nat(
+    fn rulesets_are_pinned_to_their_netlink_transactions() {
+        let tun = tun();
+        let mut actual = vec![digest(build_tun_input_firewall(
+            &table(TUN_INPUT_TABLE),
+            &tun.name,
+        ))];
+        for forwarded_exit in [true, false] {
+            actual.push(digest(build_exit_firewall(
+                &table(EXIT_TABLE),
                 &tun,
-                &linux_direct_nat_table_name(&tun.name),
+                forwarded_exit,
+            )));
+        }
+        for (dscp, fwmark) in [(46, 0x100), (46, 0), (0, 7), (63, u32::MAX)] {
+            actual.push(digest(build_direct_firewall(
+                &table(DIRECT_TABLE),
+                &tun.name,
+                dscp,
+                fwmark,
+            )));
+        }
+        for (fwmark, masquerade) in [
+            (Some(0x100), true),
+            (Some(0), true),
+            (None, true),
+            (None, false),
+        ] {
+            actual.push(digest(build_direct_nat(
+                &table(DIRECT_NAT_TABLE),
+                &tun,
                 46,
                 fwmark,
                 32123,
-                install_masquerade,
-            )
-            .unwrap()
-            .finalize();
+                masquerade,
+            )));
         }
-        for forwarded_exit in [false, true] {
-            let _ =
-                build_linux_exit_firewall(&tun, forwarded_exit, &linux_exit_table_name(&tun.name))
-                    .unwrap()
-                    .finalize();
-        }
-        let _ = build_linux_tun_input_firewall(&tun.name, &linux_tun_input_table_name(&tun.name))
-            .unwrap()
-            .finalize();
-        assert_eq!(ipv6_dscp_value(0), 0);
+        assert_eq!(
+            actual,
+            [
+                "c4309c976a6d94bed79452eafc055621856a644b783c968de0b709e626135125",
+                "5e57874d4d1824103e3ceec0a9d51d2c9af4ec08fcf5acfaa41ec19a4ebdfabb",
+                "87abfff9c5d1633eacd1728f1b2775e7012e52eaa1e5ec7b23ae33aba4dce25b",
+                "0cb71fb947bfe75935e6c521b97ab66a18a519b9fa86b463672c87d9fa59cb7e",
+                "d0b5bf7bace2d6851440af45082df7d523798edd765e168918f5d9fa37362f48",
+                "ff9509c243a17590c39725a149d7e860732394e1e73ea2ffaf78357ccf0bae58",
+                "d0894fbe6029a7b950b0b4674018000fa2cd9ebaf08fd2d73d34bb3561a55d84",
+                "a290c0d4b50d33b0f7216790aa2ca6f6c94f60d9dce4211e8beb9267eb1fb62e",
+                "aef1daa0f3b3b90c5d606413eb321d1d5ba059cd89aea2ae4be1118b36a56616",
+                "aef1daa0f3b3b90c5d606413eb321d1d5ba059cd89aea2ae4be1118b36a56616",
+                "1a0f820b2c987f31219f850bd5412e15dcf7afbf0ac56613790c86ca8867fdd2",
+            ]
+        );
         assert_eq!(ipv6_dscp_value(46), 0x800b);
     }
 
     #[test]
-    fn direct_nat_builder_covers_source_address_masquerade_rules() {
-        let tun = test_tun(
-            "tinect0",
-            &["100.64.0.10/32", "fd74:696e:6563:7400::10/128"],
-        );
-        let _ = build_linux_direct_nat(
-            &tun,
-            &linux_direct_nat_table_name(&tun.name),
-            46,
-            None,
-            32123,
-            true,
-        )
-        .unwrap()
-        .finalize();
-    }
-
-    #[test]
     fn owned_nft_tables_are_replaced_atomically_inside_their_install_batch() {
-        use nftnl::ProtoFamily::{Inet, Ipv4, Ipv6};
-
-        let tun = test_tun("tinect0", &["100.64.0.10/32"]);
+        let tun = tun();
         assert_replaces_owned_tables(
-            build_linux_exit_firewall(&tun, true, "exit").unwrap(),
-            &[Ipv4, Ipv6],
+            build_exit_firewall("exit", &tun, true).unwrap(),
+            &IP_FAMILIES,
         );
         assert_replaces_owned_tables(
-            build_linux_tun_input_firewall(&tun.name, "input").unwrap(),
-            &[Ipv4, Ipv6],
+            build_tun_input_firewall("input", &tun.name).unwrap(),
+            &IP_FAMILIES,
         );
         assert_replaces_owned_tables(
-            build_linux_direct_firewall(&tun.name, "direct", 46, 0x100).unwrap(),
-            &[Inet],
+            build_direct_firewall("direct", &tun.name, 46, 0x100).unwrap(),
+            &INET,
         );
         assert_replaces_owned_tables(
-            build_linux_direct_nat(&tun, "nat", 46, Some(0x100), 32123, true).unwrap(),
-            &[Inet],
+            build_direct_nat("nat", &tun, 46, Some(0x100), 32123, true).unwrap(),
+            &INET,
         );
     }
 
     #[test]
-    fn nft_rule_builders_reject_nul_names_before_allocation() {
-        assert!(build_linux_direct_firewall("bad\0name", "table", 1, 1).is_err());
-        assert!(build_linux_direct_firewall("tun", "bad\0table", 1, 1).is_err());
-        assert!(
-            build_linux_direct_nat(
-                &test_tun("bad\0tun", &["100.64.0.10/32"]),
-                "table",
-                1,
-                None,
-                1,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            build_linux_exit_firewall(&test_tun("tun", &["100.64.0.10/32"]), false, "bad\0table",)
-                .is_err()
-        );
-        assert!(build_linux_tun_input_firewall("bad\0tun", "table").is_err());
-        assert!(build_linux_tun_input_firewall("tun", "bad\0table").is_err());
-    }
-
-    #[test]
-    fn firewall_wrappers_reject_nul_names_before_kernel_io() {
-        assert!(install_linux_direct_firewall("tun", "bad\0table", 0, 0).is_err());
-        let tun = test_tun("tun", &["100.64.0.1/32"]);
-        assert!(install_linux_direct_nat(&tun, "bad\0table", 0, None, 1, false).is_err());
-        assert!(install_linux_exit_firewall(&tun, false, "bad\0table").is_err());
-        assert!(install_linux_tun_input_firewall("bad\0tun", "table").is_err());
-        assert!(delete_nft_tables("bad\0table", &LINUX_PER_FAMILY_TABLES).is_err());
-
+    fn rulesets_reject_nul_names_before_kernel_io() {
+        let tun = tun();
         let bad_tun = test_tun("bad\0tun", &["100.64.0.1/32"]);
+        assert!(build_tun_input_firewall("table", &bad_tun.name).is_err());
+        assert!(build_tun_input_firewall("bad\0table", &tun.name).is_err());
+        assert!(build_exit_firewall("table", &bad_tun, true).is_err());
+        assert!(build_exit_firewall("bad\0table", &tun, true).is_err());
+        assert!(build_direct_firewall("table", &bad_tun.name, 1, 1).is_err());
+        assert!(build_direct_firewall("bad\0table", &tun.name, 1, 1).is_err());
+        assert!(build_direct_nat("table", &bad_tun, 1, None, 1, true).is_err());
+        assert!(build_direct_nat("bad\0table", &tun, 1, None, 1, true).is_err());
+
         assert!(apply_tun_input_firewall(&bad_tun).is_err());
         assert!(apply_exit_network(&bad_tun, false).is_err());
-        let bad_table = || "bad\0table".to_owned();
-        assert!(
-            cleanup_tun_input_firewall(&TunInputFirewall {
-                table_name: bad_table()
-            })
-            .is_err()
-        );
-        assert!(
-            cleanup_exit_network(&ExitNetwork {
-                table_name: bad_table()
-            })
-            .is_err()
-        );
+        let bad_table = OwnedTables::new("bad\0table".into(), &IP_FAMILIES);
+        assert!(cleanup_tun_input_firewall(&bad_table).is_err());
+        assert!(delete_nft_tables("bad\0table", &INET).is_err());
+    }
+
+    #[test]
+    fn direct_rulesets_without_their_config_own_no_tables() {
+        let tun = tun();
+        let unmarked = DirectConfig {
+            fallback: true,
+            dscp: 46,
+            fwmark: None,
+            conntrack_zone: 32123,
+            routes: Vec::new(),
+        };
+        for direct in [None, Some(&unmarked)] {
+            let firewall = apply_direct_firewall(&tun, direct).unwrap();
+            assert!(firewall.is_none());
+            cleanup_direct_firewall(&firewall).unwrap();
+        }
+        let nat = apply_direct_nat(&tun, None, true).unwrap();
+        assert!(nat.is_none());
+        cleanup_direct_nat(&nat).unwrap();
     }
 
     #[test]
@@ -824,16 +619,9 @@ mod tests {
         let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
         };
-        install_linux_exit_firewall(
-            &test_tun("lo", &["127.0.0.1/8"]),
-            true,
-            &linux_exit_table_name("lo"),
-        )
-        .unwrap();
-        cleanup_exit_network(&ExitNetwork {
-            table_name: linux_exit_table_name("lo"),
-        })
-        .unwrap();
+        let tables = OwnedTables::new(owned_table_name(EXIT_TABLE, "lo"), &IP_FAMILIES);
+        let batch = build_exit_firewall(tables.name(), &test_tun("lo", &["127.0.0.1/8"]), true);
+        cleanup_exit_network(&tables.install(batch).unwrap()).unwrap();
         let state = apply_tun_input_firewall(&test_tun("lo", &["127.0.0.1/8"])).unwrap();
         cleanup_tun_input_firewall(&state).unwrap();
 
@@ -846,14 +634,16 @@ mod tests {
         };
         let direct_state =
             apply_direct_firewall(&test_tun("lo", &["127.0.0.1/8"]), Some(&direct_config)).unwrap();
-        assert!(direct_state.table_name.is_some());
+        assert!(direct_state.is_some());
         // Re-applying the same owned configuration, as a restart after a
         // crash does, replaces the table rather than failing or appending
         // duplicate rules; ownership cleanup still removes the whole table.
         let second_state =
             apply_direct_firewall(&test_tun("lo", &["127.0.0.1/8"]), Some(&direct_config)).unwrap();
-        assert!(second_state.table_name.is_some());
-        assert_eq!(direct_state.table_name, second_state.table_name);
+        assert_eq!(
+            direct_state.as_ref().map(OwnedTables::name),
+            second_state.as_ref().map(OwnedTables::name)
+        );
         cleanup_direct_firewall(&direct_state).unwrap();
 
         let zero_config = DirectConfig {
@@ -876,14 +666,14 @@ mod tests {
         };
         let nat_state =
             apply_direct_nat(&test_tun("lo", &["127.0.0.1/8"]), Some(&nat_config), true).unwrap();
-        assert!(nat_state.table_name.is_some());
+        assert!(nat_state.is_some());
         cleanup_direct_nat(&nat_state).unwrap();
 
         // Without managed_routes the daemon still owns the directional-zone
         // table, but it leaves masquerade to the operator.
         let unmanaged =
             apply_direct_nat(&test_tun("lo", &["127.0.0.1/8"]), Some(&nat_config), false).unwrap();
-        assert!(unmanaged.table_name.is_some());
+        assert!(unmanaged.is_some());
         cleanup_direct_nat(&unmanaged).unwrap();
     }
 
@@ -894,18 +684,19 @@ mod tests {
         };
         let table_name = "tinect_failed_install";
         // A crashed predecessor left the daemon-owned table behind.
-        let name = CString::new(table_name).unwrap();
-        let mut batch = nftnl::Batch::new();
+        let mut batch = Batch::new();
         batch.add(
-            &nftnl::Table::new(name.as_c_str(), nftnl::ProtoFamily::Inet),
-            nftnl::MsgType::Add,
+            &nftnl::Table::new(c"tinect_failed_install", nftnl::ProtoFamily::Inet),
+            MsgType::Add,
         );
         send_nft_batch(batch.finalize()).unwrap();
 
         // The install fails before any rollback state exists, so it must
         // not leave the predecessor's rules in force.
-        assert!(install_linux_direct_firewall("bad\0tun", table_name, 46, 7).is_err());
-        assert!(delete_nft_tables(table_name, &[nftnl::ProtoFamily::Inet]).is_err());
+        let tables = OwnedTables::new(table_name.into(), &INET);
+        let batch = build_direct_firewall(table_name, "bad\0tun", 46, 7);
+        assert!(tables.install(batch).is_err());
+        assert!(delete_nft_tables(table_name, &INET).is_err());
     }
 
     #[test]

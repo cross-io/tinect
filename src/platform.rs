@@ -713,7 +713,11 @@ pub mod quicp {
 /// the guard retains the legacy behavior of dropping all matching RSTs.
 #[cfg(target_os = "linux")]
 pub fn install_quicp_rst_guard(port: u16, socket_mark: Option<u32>) -> Result<(), PlatformError> {
-    send_linux_nft_batch(build_quicp_rst_guard(port, socket_mark).finalize())
+    commit_owned_tables(
+        &quicp_rst_table_name(port),
+        &[nftnl::ProtoFamily::Inet],
+        Ok(build_quicp_rst_guard(port, socket_mark)),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2428,6 +2432,25 @@ fn replace_owned_tables<const N: usize>(
     })
 }
 
+/// Commits an install batch built on [`replace_owned_tables`].
+///
+/// A rejected transaction changes nothing, so a table left by a crashed
+/// predecessor would keep its stale rules alive while no rollback state
+/// owns it yet.  Any build or commit failure therefore deletes the owned
+/// tables best-effort before returning the original error.
+#[cfg(target_os = "linux")]
+fn commit_owned_tables(
+    name: &str,
+    families: &[nftnl::ProtoFamily],
+    batch: Result<nftnl::Batch, PlatformError>,
+) -> Result<(), PlatformError> {
+    let result = batch.and_then(|batch| send_linux_nft_batch(batch.finalize()));
+    if result.is_err() {
+        let _ = delete_nft_tables(name, families);
+    }
+    result
+}
+
 /// Deletes table `name` from each family, attempting every family even after
 /// a failure so one missing table cannot strand the others.
 #[cfg(target_os = "linux")]
@@ -2547,8 +2570,10 @@ fn install_linux_direct_firewall(
     dscp: u8,
     fwmark: u32,
 ) -> Result<(), PlatformError> {
-    send_linux_nft_batch(
-        build_linux_direct_firewall(tun_name, table_name, dscp, fwmark)?.finalize(),
+    commit_owned_tables(
+        table_name,
+        &[nftnl::ProtoFamily::Inet],
+        build_linux_direct_firewall(tun_name, table_name, dscp, fwmark),
     )
 }
 
@@ -2692,7 +2717,9 @@ fn install_linux_direct_nat(
     conntrack_zone: u16,
     install_masquerade: bool,
 ) -> Result<(), PlatformError> {
-    send_linux_nft_batch(
+    commit_owned_tables(
+        table_name,
+        &[nftnl::ProtoFamily::Inet],
         build_linux_direct_nat(
             tun,
             table_name,
@@ -2700,8 +2727,7 @@ fn install_linux_direct_nat(
             fwmark,
             conntrack_zone,
             install_masquerade,
-        )?
-        .finalize(),
+        ),
     )
 }
 
@@ -2805,7 +2831,11 @@ fn install_linux_exit_firewall(
     forwarded_exit: bool,
     table_name: &str,
 ) -> Result<(), PlatformError> {
-    send_linux_nft_batch(build_linux_exit_firewall(tun, forwarded_exit, table_name)?.finalize())
+    commit_owned_tables(
+        table_name,
+        &LINUX_PER_FAMILY_TABLES,
+        build_linux_exit_firewall(tun, forwarded_exit, table_name),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2922,7 +2952,11 @@ fn build_linux_exit_firewall(
 
 #[cfg(target_os = "linux")]
 fn install_linux_tun_input_firewall(tun_name: &str, table_name: &str) -> Result<(), PlatformError> {
-    send_linux_nft_batch(build_linux_tun_input_firewall(tun_name, table_name)?.finalize())
+    commit_owned_tables(
+        table_name,
+        &LINUX_PER_FAMILY_TABLES,
+        build_linux_tun_input_firewall(tun_name, table_name),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -5501,6 +5535,30 @@ mod tests {
         cleanup_quicp_rst_guard(port).unwrap();
         // One delete removed the whole table.
         assert!(cleanup_quicp_rst_guard(port).is_err());
+    }
+
+    #[test]
+    fn failed_owned_table_install_removes_a_crash_left_table() {
+        if unsafe { libc::geteuid() } != 0
+            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+        {
+            return;
+        }
+        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        let table_name = "tinect_failed_install";
+        // A crashed predecessor left the daemon-owned table behind.
+        let name = CString::new(table_name).unwrap();
+        let mut batch = nftnl::Batch::new();
+        batch.add(
+            &nftnl::Table::new(name.as_c_str(), nftnl::ProtoFamily::Inet),
+            nftnl::MsgType::Add,
+        );
+        send_linux_nft_batch(batch.finalize()).unwrap();
+
+        // The install fails before any rollback state exists, so it must
+        // not leave the predecessor's rules in force.
+        assert!(install_linux_direct_firewall("bad\0tun", table_name, 46, 7).is_err());
+        assert!(delete_nft_tables(table_name, &[nftnl::ProtoFamily::Inet]).is_err());
     }
 
     #[tokio::test]

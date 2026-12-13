@@ -152,11 +152,18 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
             .await
             .unwrap();
     });
-    let authorizations = crate::circuit::CircuitAuthorizations::default();
-    authorizations
-        .install(server_link.instance(), circuit_id, source_public)
-        .await
-        .unwrap();
+    let circuit_router = Arc::new(crate::circuit::Router::new(
+        crate::test_support::node("receiver"),
+        crate::circuit::RouterPolicy {
+            transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+            ..Default::default()
+        },
+        Arc::new(parking_lot::Mutex::new(HashMap::new())),
+    ));
+    circuit_router.bind_test_exit(
+        crate::circuit::BindingKey::new(server_link.instance(), circuit_id),
+        source_public,
+    );
     let sessions = SessionManager::default();
     sessions.install_open(
         server_link.instance(),
@@ -217,17 +224,8 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
             metrics.clone(),
         ),
         metrics: metrics.clone(),
-        authorizations: authorizations.clone(),
-        relay_labels: Default::default(),
         sessions: sessions.clone(),
-        circuit_router: Arc::new(crate::circuit::Router::new(
-            crate::test_support::node("receiver"),
-            crate::circuit::RouterPolicy {
-                transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
-                ..Default::default()
-            },
-            Arc::new(parking_lot::Mutex::new(HashMap::new())),
-        )),
+        circuit_router,
         circuit_opens: opens,
         return_flows,
         circuit_dns: CircuitDnsClient::default(),
@@ -464,8 +462,6 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
     direct.activate();
     let inbound = InboundDispatch {
         identity: identity.clone(),
-        authorizations: crate::circuit::CircuitAuthorizations::default(),
-        relay_labels: Default::default(),
         sessions: SessionManager::default(),
         cancellation: CancellationToken::new(),
         circuit_opens: CircuitOpenManager::default(),
@@ -1018,8 +1014,6 @@ fn test_receive_context(
         egress: EgressPolicy::allow_all_for_test(metrics.clone()),
         source_policy: SourceAddressPolicy::default(),
         metrics,
-        authorizations: CircuitAuthorizations::default(),
-        relay_labels: RelayLabelTables::default(),
         sessions: SessionManager::default(),
         circuit_router: Arc::new(crate::circuit::Router::new(
             crate::test_support::node("receiver"),
@@ -1040,8 +1034,6 @@ fn test_receive_context(
 fn test_inbound_dispatch(identity: Arc<SigningKey>) -> InboundDispatch {
     InboundDispatch {
         identity,
-        authorizations: CircuitAuthorizations::default(),
-        relay_labels: RelayLabelTables::default(),
         sessions: SessionManager::default(),
         cancellation: CancellationToken::new(),
         circuit_opens: CircuitOpenManager::default(),
@@ -1283,16 +1275,15 @@ async fn secure_receive_relays_frames_and_reports_unknown_sessions() {
     let dispatcher = spawn_forward_dispatcher(server_link.clone());
 
     let relay_circuit = CircuitId([251; 16]);
-    let relay_labels = RelayLabelTables::default();
-    let table = Arc::new(parking_lot::RwLock::new(LabelTable::default()));
-    let outgoing: crate::link::LinkRef = relay_client.clone();
-    table.write().install(relay_circuit, outgoing).unwrap();
-    relay_labels.write().insert(server_link.instance(), table);
 
     let metrics = Arc::new(Observability::new(0));
     let supervisor = DaemonSupervisor::default();
-    let mut context = test_receive_context(metrics.clone(), &supervisor);
-    context.relay_labels = relay_labels;
+    let context = test_receive_context(metrics.clone(), &supervisor);
+    context.circuit_router.bind_test_relay(
+        server_link.clone(),
+        relay_circuit,
+        relay_client.clone(),
+    );
     let receive_task = tokio::spawn(receive_secure_link(
         device.clone(),
         server_link.clone(),
@@ -1404,7 +1395,6 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     let metrics = Arc::new(Observability::new(0));
     let supervisor = DaemonSupervisor::default();
     let sessions = SessionManager::default();
-    let authorizations = CircuitAuthorizations::default();
     let return_flows = crate::return_path::ReturnFlowTable::default();
     let mut context = test_receive_context(metrics.clone(), &supervisor);
     context.egress = EgressPolicy {
@@ -1422,7 +1412,7 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         metrics: metrics.clone(),
     };
     context.sessions = sessions.clone();
-    context.authorizations = authorizations.clone();
+    let circuit_router = context.circuit_router.clone();
     context.return_flows = return_flows.clone();
     let receive_task = tokio::spawn(receive_secure_link(
         device.clone(),
@@ -1444,10 +1434,10 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         source_key.verifying_key(),
         track_key,
     );
-    authorizations
-        .install(server_link.instance(), track_circuit, source_public)
-        .await
-        .unwrap();
+    circuit_router.bind_test_exit(
+        crate::circuit::BindingKey::new(server_link.instance(), track_circuit),
+        source_public,
+    );
     let mut track_sender = crypto::SenderSession::from_key(track_circuit, track_key);
     // The IPv4 header claims UDP but the datagram ends before the transport
     // header: the egress ACL can still authorize it, while return-path
@@ -1488,10 +1478,10 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         source_key.verifying_key(),
         dns_key,
     );
-    authorizations
-        .install(server_link.instance(), dns_circuit, source_public)
-        .await
-        .unwrap();
+    circuit_router.bind_test_exit(
+        crate::circuit::BindingKey::new(server_link.instance(), dns_circuit),
+        source_public,
+    );
     return_flows.install_circuit(server_link.instance(), dns_circuit, dns_key);
     let mut dns_sender = crypto::SenderSession::dns_from_key(dns_circuit, dns_key);
     let dead_upstream =
@@ -1527,10 +1517,10 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         source_key.verifying_key(),
         keyless_key,
     );
-    authorizations
-        .install(server_link.instance(), keyless_circuit, source_public)
-        .await
-        .unwrap();
+    circuit_router.bind_test_exit(
+        crate::circuit::BindingKey::new(server_link.instance(), keyless_circuit),
+        source_public,
+    );
     let mut keyless_sender = crypto::SenderSession::dns_from_key(keyless_circuit, keyless_key);
     let query = encode_dns_query(42, &dead_upstream, &dns_query_wire(10, "dead.test.")).unwrap();
     send_encrypted(&client_link, &mut keyless_sender, &query).await;
@@ -1562,10 +1552,10 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
         source_key.verifying_key(),
         closed_key,
     );
-    authorizations
-        .install(server_link.instance(), closed_circuit, source_public)
-        .await
-        .unwrap();
+    circuit_router.bind_test_exit(
+        crate::circuit::BindingKey::new(server_link.instance(), closed_circuit),
+        source_public,
+    );
     return_flows.install_circuit(server_link.instance(), closed_circuit, closed_key);
     let mut closed_sender = crypto::SenderSession::dns_from_key(closed_circuit, closed_key);
     let slow_upstream_server =
@@ -2221,11 +2211,6 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         source_key.verifying_key(),
         data_key,
     );
-    let authorizations_b = CircuitAuthorizations::default();
-    authorizations_b
-        .install(server_link.instance(), circuit_id, source_public)
-        .await
-        .unwrap();
     let return_flows_b = crate::return_path::ReturnFlowTable::default();
     return_flows_b.install_circuit(server_link.instance(), circuit_id, data_key);
     let mut context_b = test_receive_context(metrics_b.clone(), &supervisor_b);
@@ -2244,7 +2229,10 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         metrics: metrics_b.clone(),
     };
     context_b.sessions = sessions_b;
-    context_b.authorizations = authorizations_b;
+    context_b.circuit_router.bind_test_exit(
+        crate::circuit::BindingKey::new(server_link.instance(), circuit_id),
+        source_public,
+    );
     context_b.return_flows = return_flows_b;
     let receive_b = tokio::spawn(receive_secure_link(
         device_b,

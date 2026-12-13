@@ -296,17 +296,13 @@ pub(crate) async fn start_links(
                         // state that points at this Link immediately so old
                         // relay labels cannot forward DATAGRAMs into a
                         // closed connection after reconnect.
-                        outbound_router
-                            .authorizations()
-                            .remove_link(link.instance())
-                            .await;
                         outbound_control_plane.sessions.remove_link(link.instance());
                         outbound_control_plane.return_flows.remove_link(link.instance());
                         outbound_control_plane.circuit_dns.remove_link(link.instance());
                         outbound_control_plane
                             .opens
                             .remove_link(link.instance(), link.lifecycle_token());
-                        let broken = outbound_router.remove_link(link.instance());
+                        let broken = outbound_router.release_link(link.instance());
                         notify_broken(&outbound_links, outbound_key.as_ref(), broken).await;
                         remove_link_if_current(
                             &outbound_links,

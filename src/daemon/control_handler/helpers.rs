@@ -108,9 +108,13 @@ pub(crate) fn prune_expired_snapshot_assemblies(
 pub(crate) async fn notify_broken(
     links: &LinkRegistry,
     identity: &ed25519_dalek::SigningKey,
-    broken: Vec<(u64, crate::circuit::CircuitId)>,
+    broken: Vec<crate::circuit::BindingKey>,
 ) {
-    for (incoming, circuit_id) in broken {
+    for crate::circuit::BindingKey {
+        incoming,
+        circuit: circuit_id,
+    } in broken
+    {
         // Do not keep the registry read lock while waiting for QUIC stream
         // admission.  A saturated control stream must not block link
         // replacement/cleanup, and a single failed notification must not

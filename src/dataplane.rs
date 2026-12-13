@@ -2,7 +2,7 @@
 use crate::config::RouteImport;
 use crate::{
     carrier::{CarrierError, Link},
-    circuit::{CircuitAuthorizations, RelayLabelTables, Router},
+    circuit::{BindingKey, Router},
     link::{LinkError, LinkRef},
     observability::Observability,
     platform::{ConntrackFlowKey, DirectConntrack, PlatformError, TunDevice},
@@ -25,8 +25,6 @@ use std::{
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(test)]
-use crate::circuit::LabelTable;
 #[cfg(test)]
 use crate::reconcile::{CapacityEdge, CapacityVector};
 
@@ -163,9 +161,8 @@ mod rfc8_tests {
         let frame = sender.encrypt(b"opaque").unwrap().to_vec();
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(frame.clone()).await.unwrap();
-        let labels = parking_lot::RwLock::new(LabelTable::default());
         assert!(matches!(
-            relay_once(&mut rx, &labels).await,
+            relay_once(&mut rx, |_| None).await,
             Err(RelayError::UnknownLabel(unknown)) if unknown == id
         ));
         assert_eq!(crypto::frame_circuit_id(&frame).unwrap(), id);
@@ -1893,8 +1890,6 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
 
     let rx_device = device;
     let receiver_identity = inbound.identity;
-    let receiver_relay_labels = inbound.relay_labels;
-    let receiver_authorizations = inbound.authorizations;
     #[cfg(test)]
     let router_sessions = inbound.sessions.clone();
     let receiver_sessions = inbound.sessions;
@@ -1917,8 +1912,6 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                 egress: egress.remote.clone(),
                 source_policy: egress.source_policy.clone(),
                 metrics: metrics.clone(),
-                authorizations: receiver_authorizations.clone(),
-                relay_labels: receiver_relay_labels.clone(),
                 sessions: receiver_sessions.clone(),
                 circuit_router: receiver_circuit_router.clone(),
                 circuit_opens: inbound.circuit_opens.clone(),
@@ -2016,15 +2009,10 @@ async fn receive_secure_link<F: FakeIpMode>(
             return;
         };
         let circuit_id = crypto::frame_circuit_id(frame.as_ref()).ok();
-        let relay = circuit_id.and_then(|circuit_id| {
-            context
-                .relay_labels
-                .read()
-                .get(&link.instance())
-                .and_then(|table| table.read().forward(circuit_id))
-        });
-        if let Some(binding) = relay {
-            if let Err(error) = binding.outgoing.send_forward(frame.as_ref())
+        let relay = circuit_id
+            .and_then(|circuit_id| context.circuit_router.next_hop(link.instance(), circuit_id));
+        if let Some(outgoing) = relay {
+            if let Err(error) = outgoing.send_forward(frame.as_ref())
                 && link.should_log_dataplane_warning()
             {
                 tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "relay DATAGRAM forwarding failed (further failures are rate-limited)");
@@ -2142,11 +2130,8 @@ async fn receive_secure_link<F: FakeIpMode>(
             context.metrics.tun_tx(packet.len());
             continue;
         }
-        if !context
-            .authorizations
-            .permits(link.instance(), circuit_id, &source)
-            .await
-        {
+        let key = BindingKey::new(link.instance(), circuit_id);
+        if !context.circuit_router.permits(key, &source) {
             context.metrics.reject("egress:unopened_circuit");
             if link.should_log_dataplane_warning() {
                 tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, circuit_id = ?circuit_id, "encrypted DATAGRAM rejected for unopened circuit (further rejections are rate-limited)");
@@ -2158,9 +2143,7 @@ async fn receive_secure_link<F: FakeIpMode>(
         {
             continue;
         }
-        context
-            .circuit_router
-            .refresh_binding(link.instance(), circuit_id);
+        context.circuit_router.refresh_binding(key);
         let source_name = context
             .egress
             .names
@@ -4854,15 +4837,18 @@ mod path_mtu_tests {
         let source_key = identity::generate();
         let circuit_id = CircuitId([101; 16]);
         let circuit_key = chacha20poly1305::Key::from([102; 32]);
-        let authorizations = crate::circuit::CircuitAuthorizations::default();
-        authorizations
-            .install(
-                server_link.instance(),
-                circuit_id,
-                source_key.verifying_key(),
-            )
-            .await
-            .unwrap();
+        let circuit_router = Arc::new(crate::circuit::Router::new(
+            crate::test_support::node("receiver"),
+            crate::circuit::RouterPolicy {
+                transit: crate::policy::TransitPolicy::new(false, std::collections::HashMap::new()),
+                ..Default::default()
+            },
+            Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+        ));
+        circuit_router.bind_test_exit(
+            crate::circuit::BindingKey::new(server_link.instance(), circuit_id),
+            source_key.verifying_key(),
+        );
         let sessions = super::SessionManager::default();
         sessions.install_open(
             server_link.instance(),
@@ -4916,20 +4902,8 @@ mod path_mtu_tests {
             },
             source_policy: SourceAddressPolicy::default(),
             metrics: metrics.clone(),
-            authorizations,
-            relay_labels: Default::default(),
             sessions: sessions.clone(),
-            circuit_router: Arc::new(crate::circuit::Router::new(
-                crate::test_support::node("receiver"),
-                crate::circuit::RouterPolicy {
-                    transit: crate::policy::TransitPolicy::new(
-                        false,
-                        std::collections::HashMap::new(),
-                    ),
-                    ..Default::default()
-                },
-                Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
-            )),
+            circuit_router,
             circuit_opens,
             return_flows: crate::return_path::ReturnFlowTable::default(),
             circuit_dns: super::CircuitDnsClient::default(),

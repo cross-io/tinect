@@ -1448,7 +1448,7 @@ async fn notify_broken_logs_when_link_send_fails() {
     notify_broken(
         &harness.runtime.links,
         &harness.server_key,
-        vec![(instance, circuit_id)],
+        vec![crate::circuit::BindingKey::new(instance, circuit_id)],
     )
     .await;
     harness.shutdown().await;
@@ -1747,21 +1747,21 @@ async fn control_handler_ignores_forged_signed_messages() {
 async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
     let harness = LiveControlHarness::new_relay(0).await;
     harness.acknowledge_initial_snapshot().await;
-    // Fill the incoming Link's relay label table to capacity so the
-    // post-OPEN forward label install fails.
-    let labels = harness
-        .router
-        .relay_labels_for(harness.server_link.instance());
+    // Fill the incoming Link's relay labels to capacity so the post-OPEN
+    // label install fails.
+    let filler: crate::link::LinkRef = Arc::new(crate::test_support::TestLink::new(
+        "filler",
+        crate::test_support::node("filler"),
+        u64::MAX,
+    ));
     for index in 0..4096u32 {
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&index.to_le_bytes());
-        labels
-            .write()
-            .install(
-                crate::circuit::CircuitId(bytes),
-                harness.client_link.clone(),
-            )
-            .expect("label table fill");
+        harness.router.bind_test_relay(
+            filler.clone(),
+            crate::circuit::CircuitId(bytes),
+            harness.server_link.clone(),
+        );
     }
     let circuit_id = crate::circuit::CircuitId([171; 16]);
     let open = crate::circuit::OpenRequest::new(
@@ -2152,16 +2152,21 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     let x1 = crate::circuit::CircuitId([141; 16]);
     let x2 = crate::circuit::CircuitId([142; 16]);
     let x3 = crate::circuit::CircuitId([143; 16]);
-    // Fill the downstream Link's reverse label table so the reverse
-    // install of a relayed OPEN fails after the forward install.
-    let downstream_labels = router.relay_labels_for(server_downstream_link.instance());
+    // Fill the downstream Link's relay labels so the reverse label install
+    // of a relayed OPEN fails.
+    let filler: crate::link::LinkRef = Arc::new(crate::test_support::TestLink::new(
+        "filler",
+        crate::test_support::node("filler"),
+        u64::MAX,
+    ));
     for index in 0..4096u32 {
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&index.to_le_bytes());
-        downstream_labels
-            .write()
-            .install(crate::circuit::CircuitId(bytes), server_client_link.clone())
-            .expect("reverse label table fill");
+        router.bind_test_relay(
+            filler.clone(),
+            crate::circuit::CircuitId(bytes),
+            server_downstream_link.clone(),
+        );
     }
     client_link
         .send_control(&ControlMessage::Open(open(x1, 144)))
@@ -2171,8 +2176,8 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         recv_control_with_timeout(&client_link).await,
         ControlMessage::OpenReject { circuit_id, .. } if circuit_id == x1
     ));
-    // Drop the full table so the remaining OPENs install normally.
-    router.remove_relay_labels(server_downstream_link.instance());
+    // Release the fillers so the remaining OPENs install normally.
+    router.release_link(filler.instance());
     client_link
         .send_control(&ControlMessage::Open(open(x2, 145)))
         .await
@@ -3266,7 +3271,10 @@ async fn notify_broken_retries_send_timeouts_and_logs_terminal_failures() {
     let harness = LiveControlHarness::new_without_handler(0).await;
     saturate_control_streams(&harness.server_link).await;
     let circuit_id = crate::circuit::CircuitId([79; 16]);
-    let broken = vec![(harness.server_link.instance(), circuit_id)];
+    let broken = vec![crate::circuit::BindingKey::new(
+        harness.server_link.instance(),
+        circuit_id,
+    )];
     // Each attempt times out after 500 ms while the stream backlog stays
     // full; three attempts plus backoff bound the notification effort.
     let started = std::time::Instant::now();
@@ -3589,19 +3597,11 @@ impl ThreeNodeHarness {
         let binding = self
             .router
             .handle_open(self.server_client_link.as_ref(), &open)
-            .await
             .expect("relay open accepted")
             .expect("relay binding installed");
         self.router
-            .relay_labels_for(self.server_client_link.instance())
-            .write()
-            .install(circuit_id, binding.outgoing.clone())
-            .expect("forward label install");
-        self.router
-            .relay_labels_for(binding.outgoing.instance())
-            .write()
-            .install(circuit_id, self.server_client_link.clone())
-            .expect("reverse label install");
+            .install_relay_open(self.server_client_link.clone(), &binding)
+            .expect("relay labels installed");
     }
 
     /// Wait until the relay binding for `circuit_id` has been aborted.
@@ -3610,8 +3610,7 @@ impl ThreeNodeHarness {
             loop {
                 if self
                     .router
-                    .reverse_relay(self.server_downstream_link.instance(), circuit_id)
-                    .await
+                    .upstream(self.server_downstream_link.instance(), circuit_id)
                     .is_none()
                 {
                     break;
@@ -3675,8 +3674,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
     assert!(
         harness
             .router
-            .reverse_relay(harness.server_downstream_link.instance(), ack_circuit)
-            .await
+            .upstream(harness.server_downstream_link.instance(), ack_circuit)
             .is_some()
     );
 
@@ -3784,8 +3782,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
     assert!(
         harness
             .router
-            .reverse_relay(harness.server_downstream_link.instance(), circuit_id)
-            .await
+            .upstream(harness.server_downstream_link.instance(), circuit_id)
             .is_some()
     );
 
@@ -4355,7 +4352,10 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     crate::daemon::control_handler::notify_broken(
         &runtime.links,
         &server_key,
-        vec![(server_link.instance(), notified_circuit_id)],
+        vec![crate::circuit::BindingKey::new(
+            server_link.instance(),
+            notified_circuit_id,
+        )],
     )
     .await;
     assert!(matches!(

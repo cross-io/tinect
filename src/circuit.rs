@@ -7,13 +7,9 @@ use crate::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::RwLock;
 
 pub mod lease;
 
@@ -60,21 +56,16 @@ fn monotonic_millis() -> u64 {
 #[derive(Default)]
 struct LeaseDeadlines {
     heap: Vec<LeaseDeadline>,
-    positions: HashMap<LeaseKey, usize>,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct LeaseKey {
-    incoming_instance: u64,
-    circuit_id: CircuitId,
+    positions: HashMap<BindingKey, usize>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LeaseDeadline {
     at: Instant,
-    key: LeaseKey,
+    key: BindingKey,
     generation: u64,
 }
 impl LeaseDeadlines {
-    fn insert_or_reset(&mut self, key: LeaseKey, at: Instant, generation: u64) {
+    fn insert_or_reset(&mut self, key: BindingKey, at: Instant, generation: u64) {
         if let Some(&index) = self.positions.get(&key) {
             self.heap[index].at = at;
             self.heap[index].generation = generation;
@@ -91,7 +82,7 @@ impl LeaseDeadlines {
         self.sift_up(index);
     }
 
-    fn remove(&mut self, key: LeaseKey) -> bool {
+    fn remove(&mut self, key: BindingKey) -> bool {
         let Some(index) = self.positions.remove(&key) else {
             return false;
         };
@@ -356,66 +347,26 @@ pub fn validate_manual_path(
         .then_some(())
         .ok_or(CircuitError::ManualPathDenied)
 }
-#[derive(Default)]
-pub struct LabelTable {
-    forwards: HashMap<CircuitId, RelayBinding>,
-}
-pub type RelayLabelTables =
-    Arc<parking_lot::RwLock<HashMap<u64, Arc<parking_lot::RwLock<LabelTable>>>>>;
-
-const MAX_CIRCUIT_AUTHORIZATIONS: usize = 4096;
+/// Bound on exit bindings; each one authorizes decrypted egress here.
+const MAX_EXIT_BINDINGS: usize = 4096;
+/// Bound on relay labels per arrival Link.
 const MAX_LABEL_BINDINGS: usize = 4096;
+/// Upper bound for teardown tombstones per router. Tombstones are pruned only
+/// with their incoming Link, so an unbounded set is a RAM DoS via sequential
+/// open/close on one Link.
+pub const MAX_CLOSED_BINDINGS: usize = 4096;
 
-/// Authorizations installed only after a signed OPEN reaches its final node.
-/// A data frame must arrive on the same authenticated Link instance and carry
-/// the same label and source public key.  This prevents a configured peer
-/// from injecting a frame directly into an exit without a circuit.
-#[derive(Clone, Default)]
-pub struct CircuitAuthorizations {
-    allowed: Arc<RwLock<HashMap<(u64, CircuitId), VerifyingKey>>>,
+/// One circuit hop at this node: the Link its OPEN arrived on and the
+/// CircuitId the OPEN carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BindingKey {
+    pub incoming: u64,
+    pub circuit: CircuitId,
 }
 
-impl CircuitAuthorizations {
-    pub async fn install(
-        &self,
-        link_instance: u64,
-        circuit_id: CircuitId,
-        source_key: VerifyingKey,
-    ) -> Result<(), CircuitError> {
-        let mut allowed = self.allowed.write().await;
-        if !allowed.contains_key(&(link_instance, circuit_id))
-            && allowed.len() >= MAX_CIRCUIT_AUTHORIZATIONS
-        {
-            return Err(CircuitError::Capacity);
-        }
-        allowed.insert((link_instance, circuit_id), source_key);
-        Ok(())
-    }
-
-    pub async fn permits(
-        &self,
-        link_instance: u64,
-        circuit_id: CircuitId,
-        source_key: &VerifyingKey,
-    ) -> bool {
-        self.allowed
-            .read()
-            .await
-            .get(&(link_instance, circuit_id))
-            .is_some_and(|expected| expected == source_key)
-    }
-
-    pub async fn remove_link(&self, link_instance: u64) {
-        self.allowed
-            .write()
-            .await
-            .retain(|(instance, _), _| *instance != link_instance);
-    }
-    pub async fn remove(&self, link_instance: u64, circuit_id: CircuitId) {
-        self.allowed
-            .write()
-            .await
-            .remove(&(link_instance, circuit_id));
+impl BindingKey {
+    pub fn new(incoming: u64, circuit: CircuitId) -> Self {
+        Self { incoming, circuit }
     }
 }
 
@@ -425,43 +376,234 @@ struct CircuitBinding {
     path: Vec<NodeId>,
     public_key: VerifyingKey,
     ephemeral_public_key: [u8; 32],
+    /// The next hop of a relay binding; `None` at the exit.
     outgoing: Option<LinkRef>,
     renewal_counter: u64,
-    close_counter: u64,
     lease_deadline: Instant,
     lease_generation: u64,
-    last_refresh_millis: AtomicU64,
+    last_refresh_millis: u64,
 }
 
-#[derive(Default)]
-struct BindingState {
-    bindings: HashMap<(u64, CircuitId), CircuitBinding>,
-    deadlines: LeaseDeadlines,
-}
-impl Clone for CircuitBinding {
-    fn clone(&self) -> Self {
+impl CircuitBinding {
+    fn new(request: &OpenRequest, outgoing: Option<LinkRef>) -> Self {
         Self {
-            source: self.source,
-            destination: self.destination,
-            path: self.path.clone(),
-            public_key: self.public_key,
-            ephemeral_public_key: self.ephemeral_public_key,
-            outgoing: self.outgoing.clone(),
-            renewal_counter: self.renewal_counter,
-            close_counter: self.close_counter,
-            lease_deadline: self.lease_deadline,
-            lease_generation: self.lease_generation,
-            last_refresh_millis: AtomicU64::new(self.last_refresh_millis.load(Ordering::Relaxed)),
+            source: request.source,
+            destination: request.destination,
+            path: request.path.clone(),
+            public_key: request.public_key,
+            ephemeral_public_key: request.ephemeral_public_key,
+            outgoing,
+            renewal_counter: 0,
+            lease_deadline: Instant::now() + circuit_lease(),
+            lease_generation: 1,
+            last_refresh_millis: 0,
         }
     }
-}
-impl CircuitBinding {
+
     fn matches(&self, request: &OpenRequest) -> bool {
         self.source == request.source
             && self.destination == request.destination
             && self.path == request.path
             && self.public_key == request.public_key
             && self.ephemeral_public_key == request.ephemeral_public_key
+    }
+
+    fn relays_to(&self, outgoing: u64) -> bool {
+        self.outgoing
+            .as_ref()
+            .is_some_and(|link| link.instance() == outgoing)
+    }
+
+    fn relay(&self, circuit_id: CircuitId) -> Option<RelayBinding> {
+        self.outgoing.clone().map(|outgoing| RelayBinding {
+            circuit_id,
+            outgoing,
+        })
+    }
+
+    fn refresh_due(&self, now_millis: u64) -> bool {
+        now_millis.saturating_sub(self.last_refresh_millis) >= lease_refresh_throttle_millis()
+    }
+}
+
+/// Every binding of a Router with the state derived from it: lease
+/// deadlines, relay labels, exit authorizations and teardown tombstones.
+/// Each transition below runs under the Router's single binding lock, so no
+/// reader observes a half-installed or half-removed binding.
+#[derive(Default)]
+struct BindingTable {
+    live: HashMap<BindingKey, CircuitBinding>,
+    deadlines: LeaseDeadlines,
+    /// Torn-down bindings that a late duplicate OPEN must not resurrect.
+    closed: HashSet<BindingKey>,
+    /// Installed relay labels by arrival Link. A relay binding owns a forward
+    /// label on its incoming Link and a reverse label on its outgoing Link,
+    /// each naming the opposite Link as the next hop.
+    labels: HashMap<u64, HashMap<CircuitId, LinkRef>>,
+    /// Live exit bindings, bounded by `MAX_EXIT_BINDINGS`.
+    exits: usize,
+}
+
+impl BindingTable {
+    fn get(&self, key: BindingKey) -> Option<&CircuitBinding> {
+        self.live.get(&key)
+    }
+
+    fn bind(&mut self, key: BindingKey, binding: CircuitBinding) -> Result<(), CircuitError> {
+        if self.live.contains_key(&key) || self.closed.contains(&key) {
+            return Err(CircuitError::Rebinding);
+        }
+        let exit = binding.outgoing.is_none();
+        if exit && self.exits >= MAX_EXIT_BINDINGS {
+            return Err(CircuitError::Capacity);
+        }
+        self.exits += usize::from(exit);
+        self.deadlines
+            .insert_or_reset(key, binding.lease_deadline, binding.lease_generation);
+        self.live.insert(key, binding);
+        Ok(())
+    }
+
+    /// Publish both labels of the live relay binding `key`.
+    fn install_labels(&mut self, key: BindingKey, incoming: LinkRef) -> Result<(), CircuitError> {
+        let outgoing = self
+            .get(key)
+            .and_then(|binding| binding.outgoing.clone())
+            .ok_or(CircuitError::Rebinding)?;
+        self.check_label(outgoing.instance(), key.circuit, key.incoming)?;
+        self.check_label(key.incoming, key.circuit, outgoing.instance())?;
+        self.labels
+            .entry(outgoing.instance())
+            .or_default()
+            .insert(key.circuit, incoming);
+        self.labels
+            .entry(key.incoming)
+            .or_default()
+            .insert(key.circuit, outgoing);
+        Ok(())
+    }
+
+    /// A label slot that already names another Link belongs to another
+    /// binding and must not be displaced.
+    fn check_label(&self, arrival: u64, circuit: CircuitId, next: u64) -> Result<(), CircuitError> {
+        let Some(labels) = self.labels.get(&arrival) else {
+            return Ok(());
+        };
+        match labels.get(&circuit) {
+            Some(existing) if existing.instance() != next => Err(CircuitError::Rebinding),
+            None if labels.len() >= MAX_LABEL_BINDINGS => Err(CircuitError::Capacity),
+            _ => Ok(()),
+        }
+    }
+
+    fn next_hop(&self, arrival: u64, circuit: CircuitId) -> Option<&LinkRef> {
+        self.labels.get(&arrival)?.get(&circuit)
+    }
+
+    fn remove_label(&mut self, arrival: u64, circuit: CircuitId, next: u64) {
+        if let Some(labels) = self.labels.get_mut(&arrival)
+            && labels
+                .get(&circuit)
+                .is_some_and(|label| label.instance() == next)
+        {
+            labels.remove(&circuit);
+            if labels.is_empty() {
+                self.labels.remove(&arrival);
+            }
+        }
+    }
+
+    /// Remove a binding with its lease and labels, leaving no tombstone.
+    fn unbind(&mut self, key: BindingKey) -> Option<CircuitBinding> {
+        let binding = self.live.remove(&key)?;
+        self.deadlines.remove(key);
+        match &binding.outgoing {
+            None => self.exits -= 1,
+            Some(outgoing) => {
+                self.remove_label(key.incoming, key.circuit, outgoing.instance());
+                self.remove_label(outgoing.instance(), key.circuit, key.incoming);
+            }
+        }
+        Some(binding)
+    }
+
+    /// Remove a binding and tombstone it in the same critical section, so a
+    /// late duplicate OPEN or CLOSE cannot resurrect it.
+    fn teardown(&mut self, key: BindingKey) -> Option<CircuitBinding> {
+        let binding = self.unbind(key)?;
+        self.tombstone(key);
+        Some(binding)
+    }
+
+    /// At capacity one tombstone is evicted first, preferring the same
+    /// incoming Link so a churning Link keeps its pressure off other Links'
+    /// tombstones.
+    fn tombstone(&mut self, key: BindingKey) {
+        if self.closed.len() >= MAX_CLOSED_BINDINGS
+            && !self.closed.contains(&key)
+            && let Some(victim) = self
+                .closed
+                .iter()
+                .find(|closed| closed.incoming == key.incoming)
+                .or_else(|| self.closed.iter().next())
+                .copied()
+        {
+            self.closed.remove(&victim);
+        }
+        self.closed.insert(key);
+    }
+
+    /// Release every binding that arrives on or leaves through `link`, and
+    /// the Link's tombstones. Returns the released bindings that arrived on
+    /// another Link, whose previous hop must learn the circuit broke.
+    fn release_link(&mut self, link: u64) -> Vec<BindingKey> {
+        let keys = self
+            .live
+            .iter()
+            .filter(|(key, binding)| key.incoming == link || binding.relays_to(link))
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
+        for key in &keys {
+            self.unbind(*key);
+        }
+        self.closed.retain(|key| key.incoming != link);
+        keys.into_iter()
+            .filter(|key| key.incoming != link)
+            .collect()
+    }
+
+    fn expire(&mut self, now: Instant) -> Vec<BindingKey> {
+        let mut expired = Vec::new();
+        for due in self.deadlines.pop_due(now) {
+            let Some(binding) = self.live.get(&due.key) else {
+                continue;
+            };
+            if binding.lease_generation != due.generation || binding.lease_deadline > now {
+                let (at, generation) = (binding.lease_deadline, binding.lease_generation);
+                self.deadlines.insert_or_reset(due.key, at, generation);
+                continue;
+            }
+            self.teardown(due.key);
+            expired.push(due.key);
+        }
+        expired
+    }
+
+    /// Restart the lease unless it already restarted within the refresh
+    /// throttle. Returns whether the deadline moved.
+    fn extend_lease(&mut self, key: BindingKey, now_millis: u64) -> bool {
+        let Some(binding) = self.live.get_mut(&key) else {
+            return false;
+        };
+        if !binding.refresh_due(now_millis) {
+            return false;
+        }
+        binding.last_refresh_millis = now_millis;
+        binding.lease_deadline = Instant::now() + circuit_lease();
+        binding.lease_generation = binding.lease_generation.saturating_add(1);
+        self.deadlines
+            .insert_or_reset(key, binding.lease_deadline, binding.lease_generation);
+        true
     }
 }
 
@@ -482,57 +624,19 @@ pub struct Router {
     pub local: NodeId,
     policy: RouterPolicy,
     links: LinkDirectoryRef,
-    authorizations: CircuitAuthorizations,
-    relay_labels: RelayLabelTables,
     secure_dataplane: bool,
-    binding_state: Arc<parking_lot::RwLock<BindingState>>,
-    relay_commit: Arc<parking_lot::RwLock<()>>,
-    closed: Arc<parking_lot::RwLock<HashSet<(u64, CircuitId)>>>,
-    lease_notify: Arc<tokio::sync::Notify>,
+    bindings: parking_lot::RwLock<BindingTable>,
+    lease_notify: tokio::sync::Notify,
 }
 /// Upper bound for OPEN path hops. Wire `count` is a `u16`, but paths are
 /// short node lists; bounding decode/verify/validate together prevents a
 /// ~4k-hop path from amplifying per-relay clone/forward work.
 pub const MAX_OPEN_PATH_HOPS: usize = 16;
-/// Upper bound for authenticated-close tombstones per router. `closed` is
-/// only pruned on `remove_bindings`, so an unbounded set is a RAM DoS via
-/// sequential open/close on one Link.
-pub const MAX_CLOSED_BINDINGS: usize = 4096;
 
-/// Records an authenticated teardown so a late duplicate OPEN/CLOSE for the
-/// same `(incoming, circuit)` cannot resurrect the binding. The set is
-/// bounded: at capacity one tombstone is evicted before insert, so
-/// sequential open/close on one Link cannot grow memory without bound.
-/// Eviction prefers a tombstone from the same incoming Link, keeping a
-/// churning link's pressure off other links' tombstones.
-fn insert_closed_tombstone(
-    closed: &Arc<parking_lot::RwLock<HashSet<(u64, CircuitId)>>>,
-    key: (u64, CircuitId),
-) {
-    let mut guard = closed.write();
-    if guard.len() >= MAX_CLOSED_BINDINGS
-        && !guard.contains(&key)
-        && let Some(victim) = guard
-            .iter()
-            .find(|(incoming, _)| *incoming == key.0)
-            .or_else(|| guard.iter().next())
-            .copied()
-    {
-        guard.remove(&victim);
-    }
-    guard.insert(key);
-}
 #[derive(Clone)]
 pub struct RelayBinding {
     pub circuit_id: CircuitId,
     pub outgoing: LinkRef,
-}
-
-/// An authenticated rejection that already reclaimed its exact relay state.
-pub struct RejectedRelay {
-    pub incoming_instance: u64,
-    pub previous: Option<LinkRef>,
-    pub circuit_id: CircuitId,
 }
 
 /// A binding that was authenticated and removed by `CircuitClose`.  The
@@ -557,554 +661,193 @@ impl Router {
             local,
             policy,
             links: Arc::new(links),
-            authorizations: CircuitAuthorizations::default(),
-            relay_labels: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             secure_dataplane: false,
-            binding_state: Arc::new(parking_lot::RwLock::new(BindingState::default())),
-            relay_commit: Arc::new(parking_lot::RwLock::new(())),
-            closed: Arc::new(parking_lot::RwLock::new(HashSet::new())),
-            lease_notify: Arc::new(tokio::sync::Notify::new()),
+            bindings: parking_lot::RwLock::new(BindingTable::default()),
+            lease_notify: tokio::sync::Notify::new(),
         }
     }
-    pub fn authorizations(&self) -> CircuitAuthorizations {
-        self.authorizations.clone()
+
+    /// The Link a frame arriving on `arrival` for `circuit_id` is relayed to.
+    pub fn next_hop(&self, arrival: u64, circuit_id: CircuitId) -> Option<LinkRef> {
+        self.bindings.read().next_hop(arrival, circuit_id).cloned()
     }
-    pub fn relay_labels(&self) -> RelayLabelTables {
-        self.relay_labels.clone()
+
+    /// Whether `source` opened the exit circuit `key`, which is what entitles
+    /// its DATA to leave this node.
+    pub fn permits(&self, key: BindingKey, source: &VerifyingKey) -> bool {
+        self.bindings
+            .read()
+            .get(key)
+            .is_some_and(|binding| binding.outgoing.is_none() && binding.public_key == *source)
     }
-    pub fn relay_labels_for(&self, link_instance: u64) -> Arc<parking_lot::RwLock<LabelTable>> {
-        self.relay_labels
-            .write()
-            .entry(link_instance)
-            .or_default()
-            .clone()
-    }
+
     /// Commit both relay directions only while their exact binding and Links
-    /// are still live. Link teardown uses the same commit gate below.
+    /// are still live.
     pub fn install_relay_open(
         &self,
         incoming: LinkRef,
         binding: &RelayBinding,
     ) -> Result<(), CircuitError> {
-        let _commit = self.relay_commit.write();
-        let current = self
-            .binding_state
-            .read()
-            .bindings
-            .get(&(incoming.instance(), binding.circuit_id))
-            .and_then(|current| current.outgoing.clone());
-        if current.as_ref().map(|link| link.instance()) != Some(binding.outgoing.instance())
-            || current.is_none_or(|link| link.is_closed())
-            || incoming.is_closed()
+        let key = BindingKey::new(incoming.instance(), binding.circuit_id);
+        let mut bindings = self.bindings.write();
+        let current = bindings
+            .get(key)
+            .and_then(|current| current.outgoing.as_ref());
+        if current.is_none_or(|current| {
+            current.instance() != binding.outgoing.instance() || current.is_closed()
+        }) || incoming.is_closed()
         {
             return Err(CircuitError::Rebinding);
         }
-        if self
-            .closed
-            .read()
-            .contains(&(incoming.instance(), binding.circuit_id))
-        {
-            return Err(CircuitError::Rebinding);
-        }
-        let conflicting_reverse = self
-            .relay_labels
-            .read()
-            .get(&binding.outgoing.instance())
-            .and_then(|table| table.read().forward(binding.circuit_id))
-            .is_some_and(|existing| existing.outgoing.instance() != incoming.instance());
-        if conflicting_reverse {
-            return Err(CircuitError::Rebinding);
-        }
-        let forward = self.relay_labels_for(incoming.instance());
-        forward
-            .write()
-            .install(binding.circuit_id, binding.outgoing.clone())?;
-        let reverse = self.relay_labels_for(binding.outgoing.instance());
-        if let Err(error) = reverse.write().install(binding.circuit_id, incoming) {
-            forward.write().remove(binding.circuit_id);
-            return Err(error);
-        }
-        Ok(())
+        bindings.install_labels(key, incoming)
     }
 
-    /// Atomically reclaim all state pointing at a closing Link before
-    /// best-effort CircuitBroken feedback is emitted by the caller.
-    pub fn remove_link(&self, link_instance: u64) -> Vec<(u64, CircuitId)> {
-        let _commit = self.relay_commit.write();
-        self.remove_relay_labels(link_instance);
-        self.remove_relay_labels_for_outgoing(link_instance);
-        self.remove_bindings(link_instance)
+    /// Atomically reclaim every binding, label, exit authorization and
+    /// tombstone that uses a closing Link. The caller sends best-effort
+    /// CircuitBroken feedback for the returned upstream bindings.
+    pub fn release_link(&self, link_instance: u64) -> Vec<BindingKey> {
+        self.bindings.write().release_link(link_instance)
     }
 
-    pub fn remove_relay_labels(&self, link_instance: u64) {
-        let mut tables = self.relay_labels.write();
-        tables.remove(&link_instance);
-        // A relay table is keyed by the incoming Link, but each binding also
-        // owns an outgoing Link.  When the outgoing Link reconnects, remove
-        // those bindings too; otherwise an old Circuit can keep forwarding
-        // DATAGRAMs into the closed connection and poison the new session.
-        for table in tables.values() {
-            table.write().remove_outgoing(link_instance);
-        }
+    /// Abort the relay binding `key` if it still relays to `outgoing`, so a
+    /// replacement binding is never removed. This is deliberately separate
+    /// from authenticated CLOSE: the source may not have received an ACK
+    /// yet, so no source-signed CLOSE exists to authenticate this cleanup.
+    /// The tombstone still stops an immediate re-OPEN of the same CircuitId
+    /// from resurrecting the relay state the failure just removed.
+    pub fn abort_relay(&self, key: BindingKey, outgoing: u64) -> bool {
+        let mut bindings = self.bindings.write();
+        bindings
+            .get(key)
+            .is_some_and(|binding| binding.relays_to(outgoing))
+            && bindings.teardown(key).is_some()
     }
 
-    pub fn remove_relay_labels_for_outgoing(&self, link_instance: u64) {
-        let tables = self.relay_labels.write();
-        for table in tables.values() {
-            table.write().remove_outgoing(link_instance);
-        }
-    }
-    pub fn remove_bindings(&self, link_instance: u64) -> Vec<(u64, CircuitId)> {
-        let mut state = self.binding_state.write();
-        let keys = state
-            .bindings
-            .iter()
-            .filter_map(|(key, binding)| {
-                (key.0 != link_instance
-                    && binding
-                        .outgoing
-                        .as_ref()
-                        .is_some_and(|link| link.instance() == link_instance))
-                .then_some(*key)
-            })
-            .collect::<Vec<_>>();
-        let broken: Vec<(u64, CircuitId)> = keys
-            .iter()
-            .filter_map(|key| state.bindings.remove(key).map(|_| (key.0, key.1)))
-            .collect();
-        let removed_incoming = state
-            .bindings
-            .keys()
-            .filter(|(incoming, _)| *incoming == link_instance)
-            .copied()
-            .collect::<Vec<_>>();
-        state
-            .bindings
-            .retain(|(incoming, _), _| *incoming != link_instance);
-        for (incoming_instance, circuit_id) in &broken {
-            state.deadlines.remove(LeaseKey {
-                incoming_instance: *incoming_instance,
-                circuit_id: *circuit_id,
-            });
-        }
-        for (incoming_instance, circuit_id) in removed_incoming {
-            state.deadlines.remove(LeaseKey {
-                incoming_instance,
-                circuit_id,
-            });
-        }
-        drop(state);
-        self.closed
-            .write()
-            .retain(|(incoming, _)| *incoming != link_instance);
-        broken
-    }
-
-    /// Abort a relay OPEN after its binding has been installed but before the
-    /// circuit lifecycle has completed. This is deliberately separate from
-    /// authenticated CLOSE: the source may not have received an ACK yet, so
-    /// there is no source-signed CLOSE that can authenticate this cleanup.
-    /// Only relay bindings are removed; an exit authorization is never
-    /// mistaken for a transit binding.
-    pub async fn abort_relay_binding(
-        &self,
-        incoming_instance: u64,
-        circuit_id: CircuitId,
-    ) -> Option<RelayBinding> {
-        let outgoing = {
-            let mut state = self.binding_state.write();
-            let binding = state.bindings.get(&(incoming_instance, circuit_id))?;
-            let outgoing = binding.outgoing.clone()?;
-            let _binding = state
-                .bindings
-                .remove(&(incoming_instance, circuit_id))
-                .expect("binding checked while holding state lock");
-            state.deadlines.remove(LeaseKey {
-                incoming_instance,
-                circuit_id,
-            });
-            outgoing
+    /// The relay binding whose next hop for `circuit_id` is `outgoing`,
+    /// together with its previous hop.
+    pub fn upstream(&self, outgoing: u64, circuit_id: CircuitId) -> Option<(BindingKey, LinkRef)> {
+        let key = {
+            let bindings = self.bindings.read();
+            let relays = |key: &BindingKey| {
+                key.circuit == circuit_id
+                    && bindings
+                        .get(*key)
+                        .is_some_and(|binding| binding.relays_to(outgoing))
+            };
+            bindings
+                .next_hop(outgoing, circuit_id)
+                .map(|previous| BindingKey::new(previous.instance(), circuit_id))
+                .filter(relays)
+                .or_else(|| bindings.live.keys().copied().find(relays))?
         };
-        // Abort is unauthenticated local cleanup (no source-signed CLOSE
-        // exists yet), but the tombstone still prevents an immediate
-        // re-OPEN of the same CircuitId with different path/key material
-        // from resurrecting relay state the failure just removed.
-        insert_closed_tombstone(&self.closed, (incoming_instance, circuit_id));
-        self.authorizations
-            .remove(incoming_instance, circuit_id)
-            .await;
-        if let Some(table) = self.relay_labels.read().get(&incoming_instance) {
-            table.write().remove(circuit_id);
-        }
-        if let Some(table) = self.relay_labels.read().get(&outgoing.instance()) {
-            table.write().remove(circuit_id);
-        }
-        Some(RelayBinding {
-            circuit_id,
-            outgoing,
-        })
+        Some((key, self.links.by_instance(key.incoming)?))
     }
 
-    /// Abort the relay binding whose outgoing Link carried a failed or stale
-    /// lifecycle message. The lookup is exact on Link instance and CircuitId,
-    /// so a replacement Link cannot remove a newer binding.
-    /// Authenticate a downstream rejection and reclaim its exact old relay
-    /// state before the caller performs any fallible forwarding.
-    pub async fn abort_relay_reject(
+    /// Authenticate a downstream OPEN rejection and reclaim the relay binding
+    /// it rejects before the caller performs any fallible forwarding. Returns
+    /// the previous hop to forward the rejection to, or `None` when no relay
+    /// binding for `circuit_id` leaves through `outgoing`.
+    pub fn abort_relay_reject(
         &self,
-        outgoing_instance: u64,
+        outgoing: u64,
         circuit_id: CircuitId,
         public_key: &VerifyingKey,
-    ) -> Result<Option<RejectedRelay>, CircuitError> {
+    ) -> Result<Option<LinkRef>, CircuitError> {
         let signer = NodeId::of(public_key);
-        let rejected = {
-            let _commit = self.relay_commit.write();
-            let state = self.binding_state.read();
-            let candidates = state
-                .bindings
-                .iter()
-                .filter(|((_, bound_circuit), binding)| {
-                    *bound_circuit == circuit_id
-                        && binding
-                            .outgoing
-                            .as_ref()
-                            .is_some_and(|outgoing| outgoing.instance() == outgoing_instance)
-                })
-                .map(|((incoming_instance, _), binding)| {
-                    let downstream = binding
-                        .path
-                        .iter()
-                        .position(|node| node == &self.local)
-                        .and_then(|position| binding.path.get(position + 1..));
-                    (
-                        downstream.is_some_and(|suffix| suffix.contains(&signer)),
-                        *incoming_instance,
-                    )
-                })
-                .collect::<Vec<_>>();
-            drop(state);
-            if candidates.is_empty() {
-                return Ok(None);
-            }
-            let previous = self
-                .relay_labels
-                .read()
-                .get(&outgoing_instance)
-                .and_then(|table| {
-                    table
-                        .read()
-                        .forward(circuit_id)
-                        .map(|binding| binding.outgoing)
-                })
-                .ok_or(CircuitError::Rebinding)?;
-            // The reverse label proves which OPEN has actually been installed.
-            // An uninstalled duplicate neither authorizes nor suppresses a
-            // rejection for that exact owner, and vice versa.
-            let (authorized, incoming_instance) = candidates
-                .into_iter()
-                .find(|(_, incoming_instance)| *incoming_instance == previous.instance())
-                .ok_or(CircuitError::Rebinding)?;
-            if !authorized {
-                return Err(CircuitError::Denied);
-            }
-            let mut state = self.binding_state.write();
-            let current_outgoing = state
-                .bindings
-                .get(&(incoming_instance, circuit_id))
-                .and_then(|binding| binding.outgoing.as_ref())
-                .map(|outgoing| outgoing.instance());
-            if current_outgoing != Some(outgoing_instance) {
-                return Ok(None);
-            }
-            state
-                .bindings
-                .remove(&(incoming_instance, circuit_id))
-                .expect("matched relay binding");
-            state.deadlines.remove(LeaseKey {
-                incoming_instance,
-                circuit_id,
-            });
-            drop(state);
-            insert_closed_tombstone(&self.closed, (incoming_instance, circuit_id));
-            if let Some(table) = self.relay_labels.read().get(&incoming_instance) {
-                table.write().remove(circuit_id);
-            }
-            if let Some(table) = self.relay_labels.read().get(&outgoing_instance) {
-                table.write().remove(circuit_id);
-            }
-            Some(RejectedRelay {
-                incoming_instance,
-                previous: Some(previous),
-                circuit_id,
-            })
-        };
-        if let Some(rejected) = &rejected {
-            self.authorizations
-                .remove(rejected.incoming_instance, rejected.circuit_id)
-                .await;
+        let mut bindings = self.bindings.write();
+        if !bindings
+            .live
+            .iter()
+            .any(|(key, binding)| key.circuit == circuit_id && binding.relays_to(outgoing))
+        {
+            return Ok(None);
         }
-        Ok(rejected)
+        // The reverse label proves which OPEN has actually been installed.
+        // An uninstalled duplicate neither authorizes nor suppresses a
+        // rejection for that exact owner, and vice versa.
+        let previous = bindings
+            .next_hop(outgoing, circuit_id)
+            .cloned()
+            .ok_or(CircuitError::Rebinding)?;
+        let key = BindingKey::new(previous.instance(), circuit_id);
+        let binding = bindings
+            .get(key)
+            .filter(|binding| binding.relays_to(outgoing))
+            .ok_or(CircuitError::Rebinding)?;
+        let downstream = binding
+            .path
+            .iter()
+            .position(|node| node == &self.local)
+            .and_then(|position| binding.path.get(position + 1..));
+        if !downstream.is_some_and(|suffix| suffix.contains(&signer)) {
+            return Err(CircuitError::Denied);
+        }
+        bindings.teardown(key);
+        Ok(Some(previous))
     }
 
-    pub async fn abort_relay_binding_from_outgoing(
-        &self,
-        outgoing_instance: u64,
-        circuit_id: CircuitId,
-    ) -> Option<RelayBinding> {
-        let incoming_instance = self.binding_state.read().bindings.iter().find_map(
-            |((incoming_instance, bound_circuit_id), binding)| {
-                (*bound_circuit_id == circuit_id
-                    && binding
-                        .outgoing
-                        .as_ref()
-                        .is_some_and(|outgoing| outgoing.instance() == outgoing_instance))
-                .then_some(*incoming_instance)
-            },
-        )?;
-        self.abort_relay_binding(incoming_instance, circuit_id)
-            .await
-    }
-    /// Abort an OPEN whose exact expected outgoing path may already have been
-    /// removed by Link teardown. Label cleanup still runs for that path.
-    pub async fn abort_relay_open(
-        &self,
-        incoming_instance: u64,
-        circuit_id: CircuitId,
-        outgoing_instance: u64,
-    ) -> Option<RelayBinding> {
-        let binding = {
-            let _commit = self.relay_commit.write();
-            let matches = self
-                .binding_state
-                .read()
-                .bindings
-                .get(&(incoming_instance, circuit_id))
-                .is_none_or(|binding| {
-                    binding
-                        .outgoing
-                        .as_ref()
-                        .is_some_and(|outgoing| outgoing.instance() == outgoing_instance)
-                });
-            if !matches {
-                return None;
-            }
-            let mut state = self.binding_state.write();
-            let binding = state.bindings.remove(&(incoming_instance, circuit_id));
-            if binding.is_some() {
-                state.deadlines.remove(LeaseKey {
-                    incoming_instance,
-                    circuit_id,
-                });
-                insert_closed_tombstone(&self.closed, (incoming_instance, circuit_id));
-            }
-            drop(state);
-            if let Some(table) = self.relay_labels.read().get(&incoming_instance) {
-                let mut table = table.write();
-                if table
-                    .forward(circuit_id)
-                    .is_none_or(|label| label.outgoing.instance() == outgoing_instance)
-                {
-                    table.remove(circuit_id);
-                }
-            }
-            if let Some(table) = self.relay_labels.read().get(&outgoing_instance) {
-                let mut table = table.write();
-                if table
-                    .forward(circuit_id)
-                    .is_none_or(|label| label.outgoing.instance() == incoming_instance)
-                {
-                    table.remove(circuit_id);
-                }
-            }
-            binding
-        };
-        if binding.is_some() {
-            self.authorizations
-                .remove(incoming_instance, circuit_id)
-                .await;
-        }
-        binding.and_then(|binding| {
-            binding.outgoing.map(|outgoing| RelayBinding {
-                circuit_id,
-                outgoing,
-            })
-        })
-    }
-
-    /// Refresh after authenticated DATA or a validated renewal.  Returns
-    /// false if the binding has already been removed.
+    /// Refresh after authenticated DATA.  Returns false if the binding has
+    /// already been removed.
     ///
     /// Most packets arrive much faster than the lease granularity, so the
-    /// per-packet caller only takes a read lock and an atomic load; the
-    /// writer lock and deadline-heap update run at most once per configured
-    /// lease refresh throttle per circuit.
-    pub fn refresh_binding(&self, incoming_instance: u64, circuit_id: CircuitId) -> bool {
+    /// per-packet caller only takes the read lock; the write lock and
+    /// deadline-heap update run at most once per configured lease refresh
+    /// throttle per circuit.
+    pub fn refresh_binding(&self, key: BindingKey) -> bool {
         let now = monotonic_millis();
-        let last_refresh = {
-            let state = self.binding_state.read();
-            state
-                .bindings
-                .get(&(incoming_instance, circuit_id))
-                .map(|binding| binding.last_refresh_millis.load(Ordering::Relaxed))
-        };
-        let Some(last_refresh) = last_refresh else {
+        match self.bindings.read().get(key) {
+            None => return false,
+            Some(binding) if !binding.refresh_due(now) => return true,
+            Some(_) => {}
+        }
+        let mut bindings = self.bindings.write();
+        if bindings.get(key).is_none() {
             return false;
-        };
-        let throttle = lease_refresh_throttle_millis();
-        if now.saturating_sub(last_refresh) < throttle {
-            return true;
         }
-        {
-            let mut state = self.binding_state.write();
-            let Some(binding) = state.bindings.get_mut(&(incoming_instance, circuit_id)) else {
-                return false;
-            };
-            if now.saturating_sub(binding.last_refresh_millis.load(Ordering::Relaxed)) < throttle {
-                return true;
-            }
-            binding.last_refresh_millis.store(now, Ordering::Relaxed);
-            binding.lease_deadline = Instant::now() + circuit_lease();
-            binding.lease_generation = binding.lease_generation.saturating_add(1);
-            let deadline = binding.lease_deadline;
-            let generation = binding.lease_generation;
-            state.deadlines.insert_or_reset(
-                LeaseKey {
-                    incoming_instance,
-                    circuit_id,
-                },
-                deadline,
-                generation,
-            );
+        if bindings.extend_lease(key, now) {
+            self.lease_notify.notify_one();
         }
-        self.lease_notify.notify_one();
         true
     }
     pub fn next_lease_deadline(&self) -> Option<Instant> {
-        self.binding_state.read().deadlines.next()
+        self.bindings.read().deadlines.next()
     }
-    pub async fn expire_due_bindings(&self, now: Instant) -> Vec<(u64, CircuitId)> {
-        let expired_bindings = {
-            let _commit = self.relay_commit.write();
-            let expired_bindings = {
-                let mut state = self.binding_state.write();
-                let due = state.deadlines.pop_due(now);
-                due.into_iter()
-                    .filter_map(|deadline| {
-                        let key = deadline.key;
-                        let (lease_deadline, lease_generation) = state
-                            .bindings
-                            .get(&(key.incoming_instance, key.circuit_id))
-                            .map(|binding| (binding.lease_deadline, binding.lease_generation))?;
-                        if lease_generation != deadline.generation || lease_deadline > now {
-                            state
-                                .deadlines
-                                .insert_or_reset(key, lease_deadline, lease_generation);
-                            return None;
-                        }
-                        state
-                            .bindings
-                            .remove(&(key.incoming_instance, key.circuit_id))
-                            .map(|binding| (key, binding))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            for (key, binding) in &expired_bindings {
-                // Keep binding invalidation and label removal atomic with a
-                // concurrent final OPEN installation.
-                insert_closed_tombstone(&self.closed, (key.incoming_instance, key.circuit_id));
-                if let Some(table) = self.relay_labels.read().get(&key.incoming_instance) {
-                    let mut table = table.write();
-                    if table.forward(key.circuit_id).is_some_and(|label| {
-                        binding.outgoing.as_ref().is_some_and(|outgoing| {
-                            outgoing.instance() == label.outgoing.instance()
-                        })
-                    }) {
-                        table.remove(key.circuit_id);
-                    }
-                }
-                if let Some(outgoing) = &binding.outgoing
-                    && let Some(table) = self.relay_labels.read().get(&outgoing.instance())
-                {
-                    let mut table = table.write();
-                    if table
-                        .forward(key.circuit_id)
-                        .is_none_or(|label| label.outgoing.instance() == key.incoming_instance)
-                    {
-                        table.remove(key.circuit_id);
-                    }
-                }
-            }
-            expired_bindings
-        };
-        let mut expired = Vec::with_capacity(expired_bindings.len());
-        for (key, _) in expired_bindings {
-            self.authorizations
-                .remove(key.incoming_instance, key.circuit_id)
-                .await;
-            expired.push((key.incoming_instance, key.circuit_id));
-        }
-        expired
+    pub fn expire_due_bindings(&self, now: Instant) -> Vec<BindingKey> {
+        self.bindings.write().expire(now)
     }
     pub async fn wait_for_lease_change(&self) {
         self.lease_notify.notified().await;
     }
     /// Remove one established binding and every capability derived from it.
     /// Callers must first authenticate the source-signed lifecycle message.
-    pub async fn close_binding(
+    pub fn close_binding(
         &self,
-        incoming_instance: u64,
-        circuit_id: CircuitId,
+        key: BindingKey,
         source_public_key: &VerifyingKey,
         counter: u64,
     ) -> Option<ClosedBinding> {
-        let binding = {
-            let mut state = self.binding_state.write();
-            let binding = state.bindings.get(&(incoming_instance, circuit_id))?;
-            if binding.public_key != *source_public_key || counter <= binding.close_counter {
-                return None;
-            }
-            let binding = state
-                .bindings
-                .remove(&(incoming_instance, circuit_id))
-                .expect("binding checked while holding state lock");
-            state.deadlines.remove(LeaseKey {
-                incoming_instance,
-                circuit_id,
-            });
-            binding
-        };
-        insert_closed_tombstone(&self.closed, (incoming_instance, circuit_id));
-        self.authorizations
-            .remove(incoming_instance, circuit_id)
-            .await;
-        if let Some(table) = self.relay_labels.read().get(&incoming_instance) {
-            table.write().remove(circuit_id);
+        let mut bindings = self.bindings.write();
+        // Sources number CLOSE from 1; a binding has never seen a CLOSE.
+        if counter == 0 || bindings.get(key)?.public_key != *source_public_key {
+            return None;
         }
-        if let Some(outgoing) = &binding.outgoing
-            && let Some(table) = self.relay_labels.read().get(&outgoing.instance())
-        {
-            table.write().remove(circuit_id);
-        }
+        let binding = bindings.teardown(key)?;
         Some(ClosedBinding {
-            outgoing: binding.outgoing.map(|outgoing| RelayBinding {
-                circuit_id,
-                outgoing,
-            }),
+            outgoing: binding.relay(key.circuit),
         })
     }
     /// Validate and record a strictly monotonic source renewal. The returned
     /// link is the next hop for relays; `None` means this node is the exit.
     pub fn renew_binding(
         &self,
-        incoming_instance: u64,
-        circuit_id: CircuitId,
+        key: BindingKey,
         source_public_key: &VerifyingKey,
         counter: u64,
     ) -> Result<Option<LinkRef>, CircuitError> {
-        let mut state = self.binding_state.write();
-        let binding = state
-            .bindings
-            .get_mut(&(incoming_instance, circuit_id))
+        let mut bindings = self.bindings.write();
+        let binding = bindings
+            .live
+            .get_mut(&key)
             .ok_or(CircuitError::InvalidPath)?;
         if binding.public_key != *source_public_key {
             return Err(CircuitError::Rebinding);
@@ -1116,61 +859,14 @@ impl Router {
         if counter < binding.renewal_counter {
             return Err(CircuitError::StaleRenewal);
         }
-        let is_new = counter > binding.renewal_counter;
-        binding.renewal_counter = binding.renewal_counter.max(counter);
         let outgoing = binding.outgoing.clone();
-        if !is_new {
-            return Ok(outgoing);
-        }
-        let now_millis = monotonic_millis();
-        if now_millis.saturating_sub(binding.last_refresh_millis.load(Ordering::Relaxed))
-            >= lease_refresh_throttle_millis()
-        {
-            binding
-                .last_refresh_millis
-                .store(now_millis, Ordering::Relaxed);
-            binding.lease_deadline = Instant::now() + circuit_lease();
-            binding.lease_generation = binding.lease_generation.saturating_add(1);
-            let deadline = binding.lease_deadline;
-            let generation = binding.lease_generation;
-            state.deadlines.insert_or_reset(
-                LeaseKey {
-                    incoming_instance,
-                    circuit_id,
-                },
-                deadline,
-                generation,
-            );
-            self.lease_notify.notify_one();
+        if counter > binding.renewal_counter {
+            binding.renewal_counter = counter;
+            if bindings.extend_lease(key, monotonic_millis()) {
+                self.lease_notify.notify_one();
+            }
         }
         Ok(outgoing)
-    }
-    pub async fn reverse_relay(
-        &self,
-        outgoing_instance: u64,
-        circuit_id: CircuitId,
-    ) -> Option<LinkRef> {
-        let incoming_instance =
-            self.relay_labels
-                .read()
-                .iter()
-                .find_map(|(incoming_instance, table)| {
-                    let binding = table.read().forward(circuit_id)?;
-                    (binding.outgoing.instance() == outgoing_instance).then_some(*incoming_instance)
-                });
-        let incoming_instance = incoming_instance.or_else(|| {
-            self.binding_state.read().bindings.iter().find_map(
-                |((incoming_instance, bound_circuit_id), binding)| {
-                    (*bound_circuit_id == circuit_id
-                        && binding
-                            .outgoing
-                            .as_ref()
-                            .is_some_and(|link| link.instance() == outgoing_instance))
-                    .then_some(*incoming_instance)
-                },
-            )
-        })?;
-        self.links.by_instance(incoming_instance)
     }
     pub fn set_secure_dataplane(&mut self, enabled: bool) {
         self.secure_dataplane = enabled;
@@ -1178,7 +874,7 @@ impl Router {
     pub fn has_secure_dataplane(&self) -> bool {
         self.secure_dataplane
     }
-    pub async fn handle_open(
+    pub fn handle_open(
         &self,
         incoming: &dyn LinkHandle,
         request: &OpenRequest,
@@ -1205,133 +901,94 @@ impl Router {
         if position == 0 || request.path[position - 1] != incoming.peer_identity() {
             return Err(RouterError::Circuit(CircuitError::UnexpectedPreviousHop));
         }
-        if let Some(binding) = self
-            .binding_state
-            .read()
-            .bindings
-            .get(&(incoming.instance(), request.circuit_id))
-            .cloned()
+        let key = BindingKey::new(incoming.instance(), request.circuit_id);
         {
-            if !binding.matches(request) {
+            let bindings = self.bindings.read();
+            if let Some(binding) = bindings.get(key) {
+                if !binding.matches(request) {
+                    return Err(RouterError::Circuit(CircuitError::Rebinding));
+                }
+                return Ok(binding.relay(key.circuit));
+            }
+            if bindings.closed.contains(&key) {
                 return Err(RouterError::Circuit(CircuitError::Rebinding));
             }
-            return Ok(binding.outgoing.map(|outgoing| RelayBinding {
-                circuit_id: request.circuit_id,
-                outgoing,
-            }));
-        }
-        if self
-            .closed
-            .read()
-            .contains(&(incoming.instance(), request.circuit_id))
-        {
-            return Err(RouterError::Circuit(CircuitError::Rebinding));
         }
         validate_manual_path(&request.as_open(), &self.local, &self.policy.paths)?;
-        if request.destination == self.local {
-            self.authorizations
-                .install(incoming.instance(), request.circuit_id, request.public_key)
-                .await?;
-            let deadline = Instant::now() + circuit_lease();
-            {
-                let mut state = self.binding_state.write();
-                state.bindings.insert(
-                    (incoming.instance(), request.circuit_id),
-                    CircuitBinding {
-                        source: request.source,
-                        destination: request.destination,
-                        path: request.path.clone(),
-                        public_key: request.public_key,
-                        ephemeral_public_key: request.ephemeral_public_key,
-                        outgoing: None,
-                        renewal_counter: 0,
-                        close_counter: 0,
-                        lease_deadline: deadline,
-                        lease_generation: 1,
-                        last_refresh_millis: AtomicU64::new(0),
-                    },
-                );
-                state.deadlines.insert_or_reset(
-                    LeaseKey {
-                        incoming_instance: incoming.instance(),
-                        circuit_id: request.circuit_id,
-                    },
-                    deadline,
-                    1,
-                );
-            }
-            self.lease_notify.notify_one();
-            return Ok(None);
-        }
-        let next = *request
-            .path
-            .get(position + 1)
-            .ok_or(CircuitError::InvalidPath)?;
-        let outgoing: LinkRef = self
-            .links
-            .by_peer(next)
-            .ok_or(RouterError::MissingNextHop(next))?;
-        let deadline = Instant::now() + circuit_lease();
-        {
-            let mut state = self.binding_state.write();
-            state.bindings.insert(
-                (incoming.instance(), request.circuit_id),
-                CircuitBinding {
-                    source: request.source,
-                    destination: request.destination,
-                    path: request.path.clone(),
-                    public_key: request.public_key,
-                    ephemeral_public_key: request.ephemeral_public_key,
-                    outgoing: Some(outgoing.clone()),
-                    renewal_counter: 0,
-                    close_counter: 0,
-                    lease_deadline: deadline,
-                    lease_generation: 1,
-                    last_refresh_millis: AtomicU64::new(0),
-                },
-            );
-            state.deadlines.insert_or_reset(
-                LeaseKey {
-                    incoming_instance: incoming.instance(),
-                    circuit_id: request.circuit_id,
-                },
-                deadline,
-                1,
-            );
-        }
+        let outgoing = if request.destination == self.local {
+            None
+        } else {
+            let next = *request
+                .path
+                .get(position + 1)
+                .ok_or(CircuitError::InvalidPath)?;
+            Some(
+                self.links
+                    .by_peer(next)
+                    .ok_or(RouterError::MissingNextHop(next))?,
+            )
+        };
+        let binding = CircuitBinding::new(request, outgoing);
+        let relay = binding.relay(key.circuit);
+        self.bindings.write().bind(key, binding)?;
         self.lease_notify.notify_one();
-        Ok(Some(RelayBinding {
-            circuit_id: request.circuit_id,
-            outgoing,
-        }))
+        Ok(relay)
     }
 }
-impl LabelTable {
-    pub fn install(&mut self, circuit_id: CircuitId, link: LinkRef) -> Result<(), CircuitError> {
-        if !self.forwards.contains_key(&circuit_id) && self.forwards.len() >= MAX_LABEL_BINDINGS {
-            return Err(CircuitError::Capacity);
-        }
-        self.forwards.insert(
-            circuit_id,
-            RelayBinding {
-                circuit_id,
-                outgoing: link,
-            },
-        );
-        Ok(())
-    }
-    pub fn forward(&self, circuit_id: CircuitId) -> Option<RelayBinding> {
-        self.forwards.get(&circuit_id).cloned()
+
+#[cfg(test)]
+impl Router {
+    /// Bind an exit circuit for `source` without a signed OPEN.
+    pub(crate) fn bind_test_exit(&self, key: BindingKey, source: VerifyingKey) {
+        self.bindings
+            .write()
+            .bind(key, CircuitBinding::for_test(source, None))
+            .unwrap();
     }
 
-    fn remove_outgoing(&mut self, link_instance: u64) {
-        self.forwards
-            .retain(|_, binding| binding.outgoing.instance() != link_instance);
-    }
-    pub fn remove(&mut self, circuit_id: CircuitId) {
-        self.forwards.remove(&circuit_id);
+    /// Bind a relay circuit and install its labels without a signed OPEN.
+    pub(crate) fn bind_test_relay(
+        &self,
+        incoming: LinkRef,
+        circuit_id: CircuitId,
+        outgoing: LinkRef,
+    ) {
+        let key = BindingKey::new(incoming.instance(), circuit_id);
+        let mut bindings = self.bindings.write();
+        bindings
+            .bind(
+                key,
+                CircuitBinding::for_test(
+                    crate::test_support::verifying_key("source-key"),
+                    Some(outgoing),
+                ),
+            )
+            .unwrap();
+        bindings.install_labels(key, incoming).unwrap();
     }
 }
+
+#[cfg(test)]
+impl CircuitBinding {
+    fn for_test(public_key: VerifyingKey, outgoing: Option<LinkRef>) -> Self {
+        Self {
+            source: crate::test_support::node("source"),
+            destination: crate::test_support::node("exit"),
+            path: vec![
+                crate::test_support::node("source"),
+                crate::test_support::node("exit"),
+            ],
+            public_key,
+            ephemeral_public_key: [0; 32],
+            outgoing,
+            renewal_counter: 0,
+            lease_deadline: Instant::now() + circuit_lease(),
+            lease_generation: 1,
+            last_refresh_millis: 0,
+        }
+    }
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod tests {
@@ -1370,31 +1027,14 @@ mod tests {
         deadline: Instant,
         generation: u64,
     ) {
-        let mut state = router.binding_state.write();
-        state.bindings.insert(
-            (incoming_instance, circuit_id),
-            CircuitBinding {
-                source: node("source"),
-                destination: node("exit"),
-                path: vec![node("source"), node("exit")],
-                public_key: verifying_key("source-key"),
-                ephemeral_public_key: [0; 32],
-                outgoing: None,
-                renewal_counter: 0,
-                close_counter: 0,
-                lease_deadline: deadline,
-                lease_generation: generation,
-                last_refresh_millis: AtomicU64::new(0),
-            },
-        );
-        state.deadlines.insert_or_reset(
-            LeaseKey {
-                incoming_instance,
-                circuit_id,
-            },
-            deadline,
-            generation,
-        );
+        let mut binding = CircuitBinding::for_test(verifying_key("source-key"), None);
+        binding.lease_deadline = deadline;
+        binding.lease_generation = generation;
+        router
+            .bindings
+            .write()
+            .bind(BindingKey::new(incoming_instance, circuit_id), binding)
+            .unwrap();
     }
 
     #[test]
@@ -1402,10 +1042,7 @@ mod tests {
         let now = Instant::now();
         let id = CircuitId([1; 16]);
         let mut deadlines = LeaseDeadlines::default();
-        let key = LeaseKey {
-            incoming_instance: 7,
-            circuit_id: id,
-        };
+        let key = BindingKey::new(7, id);
         deadlines.insert_or_reset(key, now + Duration::from_secs(20), 1);
         deadlines.insert_or_reset(key, now + Duration::from_secs(10), 2);
         assert_eq!(deadlines.heap.len(), 1);
@@ -1425,40 +1062,22 @@ mod tests {
         assert!(deadlines.next().is_none());
     }
 
-    #[tokio::test]
-    async fn authorization_binds_link_circuit_and_source_and_is_removed_with_link() {
+    #[test]
+    fn authorization_binds_link_circuit_and_source_and_is_removed_with_link() {
+        let router = Router::new(
+            node("exit"),
+            RouterPolicy::default(),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
         let id = CircuitId([7; 16]);
-        let authorizations = CircuitAuthorizations::default();
-        authorizations
-            .install(11, id, verifying_key("source-key"))
-            .await
-            .unwrap();
-        assert!(
-            authorizations
-                .permits(11, id, &verifying_key("source-key"))
-                .await
-        );
-        assert!(
-            !authorizations
-                .permits(12, id, &verifying_key("source-key"))
-                .await
-        );
-        assert!(
-            !authorizations
-                .permits(11, CircuitId([8; 16]), &verifying_key("source-key"))
-                .await
-        );
-        assert!(
-            !authorizations
-                .permits(11, id, &verifying_key("other-key"))
-                .await
-        );
-        authorizations.remove_link(11).await;
-        assert!(
-            !authorizations
-                .permits(11, id, &verifying_key("source-key"))
-                .await
-        );
+        let source = verifying_key("source-key");
+        router.bind_test_exit(BindingKey::new(11, id), source);
+        assert!(router.permits(BindingKey::new(11, id), &source));
+        assert!(!router.permits(BindingKey::new(12, id), &source));
+        assert!(!router.permits(BindingKey::new(11, CircuitId([8; 16])), &source));
+        assert!(!router.permits(BindingKey::new(11, id), &verifying_key("other-key")));
+        router.release_link(11);
+        assert!(!router.permits(BindingKey::new(11, id), &source));
     }
 
     #[tokio::test]
@@ -1470,36 +1089,23 @@ mod tests {
         );
         let id = CircuitId([9; 16]);
         install_test_binding(&router, 11, id, Instant::now() + circuit_lease(), 1);
-        router
-            .authorizations()
-            .install(11, id, verifying_key("source-key"))
-            .await
-            .unwrap();
 
         assert!(
             router
-                .close_binding(11, id, &verifying_key("wrong-key"), 1)
-                .await
+                .close_binding(BindingKey::new(11, id), &verifying_key("wrong-key"), 1)
                 .is_none()
         );
-        assert_eq!(router.binding_state.read().deadlines.heap.len(), 1);
+        assert_eq!(router.bindings.read().deadlines.heap.len(), 1);
 
         let closed = router
-            .close_binding(11, id, &verifying_key("source-key"), 1)
-            .await
+            .close_binding(BindingKey::new(11, id), &verifying_key("source-key"), 1)
             .expect("first valid close removes the binding");
         assert!(closed.outgoing.is_none());
-        assert!(
-            !router
-                .authorizations()
-                .permits(11, id, &verifying_key("source-key"))
-                .await
-        );
+        assert!(!router.permits(BindingKey::new(11, id), &verifying_key("source-key")));
         assert!(router.next_lease_deadline().is_none());
         assert!(
             router
-                .close_binding(11, id, &verifying_key("source-key"), 2)
-                .await
+                .close_binding(BindingKey::new(11, id), &verifying_key("source-key"), 2)
                 .is_none()
         );
     }
@@ -1515,9 +1121,9 @@ mod tests {
         let id = CircuitId([11; 16]);
         install_test_binding(&router, 13, id, Instant::now() + circuit_lease(), 1);
         for _ in 0..10_000 {
-            assert!(router.refresh_binding(13, id));
+            assert!(router.refresh_binding(BindingKey::new(13, id)));
         }
-        assert_eq!(router.binding_state.read().deadlines.heap.len(), 1);
+        assert_eq!(router.bindings.read().deadlines.heap.len(), 1);
     }
 
     #[test]
@@ -1532,27 +1138,31 @@ mod tests {
         install_test_binding(&router, 14, id, Instant::now() + circuit_lease(), 1);
 
         assert!(matches!(
-            router.renew_binding(14, id, &verifying_key("wrong-source-key"), 1),
+            router.renew_binding(
+                BindingKey::new(14, id),
+                &verifying_key("wrong-source-key"),
+                1
+            ),
             Err(CircuitError::Rebinding)
         ));
         assert!(
             router
-                .renew_binding(14, id, &verifying_key("source-key"), 1)
+                .renew_binding(BindingKey::new(14, id), &verifying_key("source-key"), 1)
                 .expect("first authenticated renewal is accepted")
                 .is_none()
         );
         assert!(
             router
-                .renew_binding(14, id, &verifying_key("source-key"), 1)
+                .renew_binding(BindingKey::new(14, id), &verifying_key("source-key"), 1)
                 .expect("duplicate renewal is idempotent")
                 .is_none()
         );
         assert!(matches!(
-            router.renew_binding(14, id, &verifying_key("source-key"), 0),
+            router.renew_binding(BindingKey::new(14, id), &verifying_key("source-key"), 0),
             Err(CircuitError::StaleRenewal)
         ));
-        let state = router.binding_state.read();
-        assert_eq!(state.bindings[&(14, id)].renewal_counter, 1);
+        let state = router.bindings.read();
+        assert_eq!(state.live[&BindingKey::new(14, id)].renewal_counter, 1);
         assert_eq!(state.deadlines.heap.len(), 1);
     }
 
@@ -1573,21 +1183,26 @@ mod tests {
             Instant::now() + circuit_lease(),
             1,
         );
-        router.closed.write().insert((15, CircuitId([15; 16])));
+        router
+            .bindings
+            .write()
+            .closed
+            .insert(BindingKey::new(15, CircuitId([15; 16])));
 
-        assert!(router.remove_bindings(15).is_empty());
-        let state = router.binding_state.read();
-        assert!(!state.bindings.contains_key(&(15, removed_id)));
-        assert!(state.bindings.contains_key(&(16, retained_id)));
+        assert!(router.release_link(15).is_empty());
+        let state = router.bindings.read();
+        assert!(!state.live.contains_key(&BindingKey::new(15, removed_id)));
+        assert!(state.live.contains_key(&BindingKey::new(16, retained_id)));
         assert_eq!(state.deadlines.heap.len(), 1);
-        assert_eq!(state.deadlines.heap[0].key.circuit_id, retained_id);
+        assert_eq!(state.deadlines.heap[0].key.circuit, retained_id);
         drop(state);
         assert!(
             router
-                .closed
+                .bindings
                 .read()
+                .closed
                 .iter()
-                .all(|(incoming, _)| *incoming != 15)
+                .all(|key| key.incoming != 15)
         );
     }
 
@@ -1602,22 +1217,15 @@ mod tests {
         let id = CircuitId([10; 16]);
         let now = Instant::now();
         install_test_binding(&router, 12, id, now - Duration::from_secs(1), 3);
-        router
-            .authorizations()
-            .install(12, id, verifying_key("source-key"))
-            .await
-            .unwrap();
 
-        assert_eq!(router.expire_due_bindings(now).await, vec![(12, id)]);
-        assert!(
-            !router
-                .authorizations()
-                .permits(12, id, &verifying_key("source-key"))
-                .await
+        assert_eq!(
+            router.expire_due_bindings(now),
+            vec![BindingKey::new(12, id)]
         );
+        assert!(!router.permits(BindingKey::new(12, id), &verifying_key("source-key")));
         assert!(
             router
-                .renew_binding(12, id, &verifying_key("source-key"), 1)
+                .renew_binding(BindingKey::new(12, id), &verifying_key("source-key"), 1)
                 .is_err()
         );
     }
@@ -1634,20 +1242,17 @@ mod tests {
         let renewed_deadline = now + Duration::from_secs(60);
         install_test_binding(&router, 17, id, renewed_deadline, 2);
         {
-            let mut state = router.binding_state.write();
+            let mut state = router.bindings.write();
             state.deadlines.insert_or_reset(
-                LeaseKey {
-                    incoming_instance: 17,
-                    circuit_id: id,
-                },
+                BindingKey::new(17, id),
                 now - Duration::from_secs(1),
                 1,
             );
         }
 
-        assert!(router.expire_due_bindings(now).await.is_empty());
-        let state = router.binding_state.read();
-        assert!(state.bindings.contains_key(&(17, id)));
+        assert!(router.expire_due_bindings(now).is_empty());
+        let state = router.bindings.read();
+        assert!(state.live.contains_key(&BindingKey::new(17, id)));
         assert_eq!(state.deadlines.next(), Some(renewed_deadline));
         assert_eq!(state.deadlines.heap[0].generation, 2);
     }
@@ -1820,18 +1425,9 @@ mod tests {
         let now = Instant::now();
         let mut deadlines = LeaseDeadlines::default();
         let keys = [
-            LeaseKey {
-                incoming_instance: 1,
-                circuit_id: CircuitId([1; 16]),
-            },
-            LeaseKey {
-                incoming_instance: 2,
-                circuit_id: CircuitId([2; 16]),
-            },
-            LeaseKey {
-                incoming_instance: 3,
-                circuit_id: CircuitId([3; 16]),
-            },
+            BindingKey::new(1, CircuitId([1; 16])),
+            BindingKey::new(2, CircuitId([2; 16])),
+            BindingKey::new(3, CircuitId([3; 16])),
         ];
         deadlines.insert_or_reset(keys[0], now + Duration::from_secs(30), 1);
         deadlines.insert_or_reset(keys[1], now + Duration::from_secs(10), 1);
@@ -1896,14 +1492,12 @@ mod tests {
         );
         let binding = router
             .handle_open(incoming.as_ref(), &request)
-            .await
             .unwrap()
             .unwrap();
         assert_eq!(binding.outgoing.instance(), 2);
         assert!(
             router
                 .handle_open(incoming.as_ref(), &request)
-                .await
                 .unwrap()
                 .is_some()
         );
@@ -1912,64 +1506,55 @@ mod tests {
         rebound.ephemeral_public_key = [23; 32];
         rebound.signature = source_key.sign(&rebound.signing_bytes());
         assert!(matches!(
-            router.handle_open(incoming.as_ref(), &rebound).await,
+            router.handle_open(incoming.as_ref(), &rebound),
             Err(RouterError::Circuit(CircuitError::Rebinding))
         ));
 
-        let incoming_table = router.relay_labels_for(1);
-        let outgoing_table = router.relay_labels_for(2);
-        incoming_table
-            .write()
-            .install(request.circuit_id, outgoing.clone())
+        router
+            .install_relay_open(incoming.clone(), &binding)
             .unwrap();
-        outgoing_table
-            .write()
-            .install(request.circuit_id, incoming.clone())
-            .unwrap();
-        router.remove_relay_labels_for_outgoing(2);
-        assert!(incoming_table.read().forward(request.circuit_id).is_none());
+        assert_eq!(
+            router.next_hop(1, request.circuit_id).unwrap().instance(),
+            2
+        );
+        assert_eq!(
+            router.next_hop(2, request.circuit_id).unwrap().instance(),
+            1
+        );
 
         let closed = router
-            .close_binding(1, request.circuit_id, &request.public_key, 1)
-            .await
+            .close_binding(
+                BindingKey::new(1, request.circuit_id),
+                &request.public_key,
+                1,
+            )
             .unwrap();
         assert_eq!(closed.outgoing.unwrap().outgoing.instance(), 2);
+        assert!(router.next_hop(1, request.circuit_id).is_none());
+        assert!(router.next_hop(2, request.circuit_id).is_none());
 
         let aborted_id = CircuitId([24; 16]);
         let mut aborted = request.clone();
         aborted.circuit_id = aborted_id;
         aborted.signature = source_key.sign(&aborted.signing_bytes());
-        router
-            .handle_open(incoming.as_ref(), &aborted)
-            .await
-            .unwrap();
-        assert!(router.abort_relay_binding(1, aborted_id).await.is_some());
+        router.handle_open(incoming.as_ref(), &aborted).unwrap();
+        assert!(router.abort_relay(BindingKey::new(1, aborted_id), 2));
 
         let replaced_id = CircuitId([25; 16]);
         let mut replaced = request.clone();
         replaced.circuit_id = replaced_id;
         replaced.signature = source_key.sign(&replaced.signing_bytes());
-        router
-            .handle_open(incoming.as_ref(), &replaced)
-            .await
-            .unwrap();
-        assert!(
-            router
-                .abort_relay_binding_from_outgoing(2, replaced_id)
-                .await
-                .is_some()
-        );
+        router.handle_open(incoming.as_ref(), &replaced).unwrap();
+        let (key, previous) = router.upstream(2, replaced_id).unwrap();
+        assert_eq!(previous.instance(), 1);
+        assert!(router.abort_relay(key, 2));
 
         let removed_id = CircuitId([26; 16]);
         let mut removed = request;
         removed.circuit_id = removed_id;
         removed.signature = source_key.sign(&removed.signing_bytes());
-        router
-            .handle_open(incoming.as_ref(), &removed)
-            .await
-            .unwrap();
-        assert_eq!(router.remove_bindings(2), vec![(1, removed_id)]);
-        router.remove_relay_labels(1);
+        router.handle_open(incoming.as_ref(), &removed).unwrap();
+        assert_eq!(router.release_link(2), vec![BindingKey::new(1, removed_id)]);
     }
 
     #[test]
@@ -2040,24 +1625,23 @@ mod tests {
             TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([31; 16]);
-        assert!(!router.refresh_binding(1, id));
+        assert!(!router.refresh_binding(BindingKey::new(1, id)));
         assert!(matches!(
-            router.renew_binding(1, id, &verifying_key("source-key"), 1),
+            router.renew_binding(BindingKey::new(1, id), &verifying_key("source-key"), 1),
             Err(CircuitError::InvalidPath)
         ));
-        assert!(router.reverse_relay(2, id).await.is_none());
+        assert!(router.upstream(2, id).is_none());
 
         let relay = NodeId::from_bytes([0xaa; 16]);
         let exit = NodeId::from_bytes([0xbb; 16]);
-        let outgoing = test_link("exit", exit, 2);
-        let incoming = test_link("source", node("source"), 1);
         let source_key = crate::identity::generate();
         let source = crate::identity::NodeId::of(&source_key.verifying_key());
+        let outgoing = test_link("exit", exit, 2);
+        let incoming = test_link("source", source, 1);
         let router = Router::new(
             relay,
             RouterPolicy {
                 known_sources: HashSet::from([source]),
-                transit: TransitPolicy::new(true, HashMap::from([(node("source"), Some(true))])),
                 ..Default::default()
             },
             TestDirectory {
@@ -2072,33 +1656,20 @@ mod tests {
             id,
             [32; 32],
         );
-        let _ = router.handle_open(incoming.as_ref(), &request).await;
-        router
-            .relay_labels_for(incoming.instance())
-            .write()
-            .install(id, outgoing.clone())
+        let binding = router
+            .handle_open(incoming.as_ref(), &request)
+            .unwrap()
             .unwrap();
-        assert_eq!(
-            router
-                .reverse_relay(outgoing.instance(), id)
-                .await
-                .unwrap()
-                .instance(),
-            incoming.instance()
-        );
-        router.remove_relay_labels_for_outgoing(outgoing.instance());
-        assert!(
-            router
-                .reverse_relay(outgoing.instance(), id)
-                .await
-                .is_none()
-        );
-        assert!(
-            router
-                .abort_relay_binding_from_outgoing(outgoing.instance(), id)
-                .await
-                .is_none()
-        );
+        router
+            .install_relay_open(incoming.clone(), &binding)
+            .unwrap();
+        let (key, previous) = router.upstream(outgoing.instance(), id).unwrap();
+        assert_eq!(key, BindingKey::new(incoming.instance(), id));
+        assert_eq!(previous.instance(), incoming.instance());
+        router.release_link(outgoing.instance());
+        assert!(router.upstream(outgoing.instance(), id).is_none());
+        assert!(router.next_hop(incoming.instance(), id).is_none());
+        assert!(!router.abort_relay(key, outgoing.instance()));
     }
 
     #[tokio::test]
@@ -2125,30 +1696,26 @@ mod tests {
         assert!(
             router
                 .handle_open(incoming.as_ref(), &request)
-                .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             router
                 .handle_open(incoming.as_ref(), &request)
-                .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             router
                 .close_binding(
-                    incoming.instance(),
-                    request.circuit_id,
+                    BindingKey::new(incoming.instance(), request.circuit_id),
                     &request.public_key,
                     1
                 )
-                .await
                 .is_some()
         );
         assert!(matches!(
-            router.handle_open(incoming.as_ref(), &request).await,
+            router.handle_open(incoming.as_ref(), &request),
             Err(RouterError::Circuit(CircuitError::Rebinding))
         ));
     }
@@ -2180,49 +1747,41 @@ mod tests {
             id,
             [32; 32],
         );
-        assert!(
-            router
-                .handle_open(incoming.as_ref(), &request)
-                .await
-                .is_ok()
-        );
-        assert!(
-            router
-                .abort_relay_binding(incoming.instance(), id)
-                .await
-                .is_some()
-        );
+        assert!(router.handle_open(incoming.as_ref(), &request).is_ok());
+        assert!(router.abort_relay(
+            BindingKey::new(incoming.instance(), id),
+            outgoing.instance()
+        ));
         assert!(matches!(
-            router.handle_open(incoming.as_ref(), &request).await,
+            router.handle_open(incoming.as_ref(), &request),
             Err(RouterError::Circuit(CircuitError::Rebinding))
         ));
     }
 
     #[test]
     fn closed_tombstones_are_bounded() {
-        let closed = Arc::new(parking_lot::RwLock::new(HashSet::new()));
+        let mut table = BindingTable::default();
         for index in 0..(MAX_CLOSED_BINDINGS + 500) {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            insert_closed_tombstone(&closed, (1, CircuitId(id)));
+            table.tombstone(BindingKey::new(1, CircuitId(id)));
         }
-        assert!(closed.read().len() <= MAX_CLOSED_BINDINGS);
+        assert!(table.closed.len() <= MAX_CLOSED_BINDINGS);
     }
 
     #[test]
     fn closed_tombstone_eviction_prefers_the_churning_link() {
-        let closed = Arc::new(parking_lot::RwLock::new(HashSet::new()));
-        let sheltered = (1, CircuitId([0xaa; 16]));
-        insert_closed_tombstone(&closed, sheltered);
+        let mut table = BindingTable::default();
+        let sheltered = BindingKey::new(1, CircuitId([0xaa; 16]));
+        table.tombstone(sheltered);
         for index in 0..(MAX_CLOSED_BINDINGS + 100) {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            insert_closed_tombstone(&closed, (2, CircuitId(id)));
+            table.tombstone(BindingKey::new(2, CircuitId(id)));
         }
-        let guard = closed.read();
-        assert!(guard.len() <= MAX_CLOSED_BINDINGS);
+        assert!(table.closed.len() <= MAX_CLOSED_BINDINGS);
         // Churn on link 2 must not evict link 1's tombstone.
-        assert!(guard.contains(&sheltered));
+        assert!(table.closed.contains(&sheltered));
     }
 
     #[test]
@@ -2265,11 +1824,8 @@ mod tests {
         let now = Instant::now();
         let mut deadlines = LeaseDeadlines::default();
         let at = |seconds: u64| now + Duration::from_secs(seconds);
-        let keys: Vec<LeaseKey> = (0..6)
-            .map(|index| LeaseKey {
-                incoming_instance: 1,
-                circuit_id: CircuitId([index as u8; 16]),
-            })
+        let keys: Vec<BindingKey> = (0..6)
+            .map(|index| BindingKey::new(1, CircuitId([index as u8; 16])))
             .collect();
         for (key, seconds) in keys.iter().zip([10u64, 50, 20, 60, 70, 30]) {
             deadlines.insert_or_reset(*key, at(seconds), 1);
@@ -2303,103 +1859,80 @@ mod tests {
         assert!(matches!(request.verify(), Err(CircuitError::Signature(_))));
     }
 
-    #[tokio::test]
-    async fn authorization_capacity_is_bounded() {
-        let authorizations = CircuitAuthorizations::default();
-        for index in 0..MAX_CIRCUIT_AUTHORIZATIONS {
-            authorizations
-                .install(
-                    index as u64,
-                    CircuitId([index as u8; 16]),
-                    verifying_key("source-key"),
-                )
-                .await
-                .unwrap();
+    #[test]
+    fn exit_binding_capacity_is_bounded() {
+        let mut table = BindingTable::default();
+        let exit = || CircuitBinding::for_test(verifying_key("source-key"), None);
+        for index in 0..MAX_EXIT_BINDINGS {
+            let key = BindingKey::new(index as u64, CircuitId([index as u8; 16]));
+            table.bind(key, exit()).unwrap();
         }
-        assert!(matches!(
-            authorizations
-                .install(
-                    MAX_CIRCUIT_AUTHORIZATIONS as u64,
-                    CircuitId([255; 16]),
-                    verifying_key("source-key"),
-                )
-                .await,
-            Err(CircuitError::Capacity)
-        ));
-        // Re-installing an existing key does not hit the capacity limit.
-        assert!(
-            authorizations
-                .install(0, CircuitId([0; 16]), verifying_key("source-key"))
-                .await
-                .is_ok()
+        let extra = BindingKey::new(MAX_EXIT_BINDINGS as u64, CircuitId([255; 16]));
+        assert_eq!(table.bind(extra, exit()), Err(CircuitError::Capacity));
+        // Relay bindings do not authorize egress and are not counted.
+        let relay = CircuitBinding::for_test(
+            verifying_key("source-key"),
+            Some(test_link("exit", node("exit"), 1)),
         );
+        assert!(table.bind(extra, relay).is_ok());
+        // Tearing an exit binding down frees its slot.
+        table.teardown(BindingKey::new(0, CircuitId([0; 16])));
+        let another = BindingKey::new(MAX_EXIT_BINDINGS as u64 + 1, CircuitId([255; 16]));
+        assert!(table.bind(another, exit()).is_ok());
     }
 
     #[test]
-    fn label_table_capacity_is_bounded() {
-        let mut table = LabelTable::default();
-        for index in 0..MAX_LABEL_BINDINGS {
-            let link = test_link("peer", node("identity"), index as u64);
+    fn relay_label_capacity_is_bounded_per_arrival_link() {
+        let mut table = BindingTable::default();
+        let incoming = test_link("source", node("source"), 1);
+        let install = |table: &mut BindingTable, index: u64| {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&index.to_be_bytes());
+            let key = BindingKey::new(incoming.instance(), CircuitId(id));
+            let outgoing = test_link("exit", node("exit"), 2 + index);
             table
-                .install(
-                    CircuitId([
-                        index as u8,
-                        (index >> 8) as u8,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]),
-                    link,
+                .bind(
+                    key,
+                    CircuitBinding::for_test(verifying_key("source-key"), Some(outgoing)),
                 )
                 .unwrap();
+            table.install_labels(key, incoming.clone())
+        };
+        for index in 0..MAX_LABEL_BINDINGS as u64 {
+            install(&mut table, index).unwrap();
         }
-        assert!(matches!(
-            table.install(
-                CircuitId([0xff; 16]),
-                test_link("peer", node("identity"), 9999)
-            ),
+        assert_eq!(
+            install(&mut table, MAX_LABEL_BINDINGS as u64),
             Err(CircuitError::Capacity)
-        ));
+        );
     }
 
     #[tokio::test]
     async fn wait_for_lease_change_wakes_on_binding_refresh() {
-        let router = Router::new(
+        let router = Arc::new(Router::new(
             node("exit"),
             RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
-        );
+        ));
         backdate_monotonic_epoch();
         let id = CircuitId([22; 16]);
         install_test_binding(&router, 20, id, Instant::now() + circuit_lease(), 1);
-        let notify = router.lease_notify.clone();
+        let waiter = router.clone();
         let wake = tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(2), notify.notified()).await
+            tokio::time::timeout(Duration::from_secs(2), waiter.wait_for_lease_change()).await
         });
         // A refresh past the throttle notifies lease waiters.
         let now = monotonic_millis();
         let throttle = lease_refresh_throttle_millis();
         {
-            let mut state = router.binding_state.write();
+            let mut state = router.bindings.write();
             state
-                .bindings
-                .get_mut(&(20, id))
+                .live
+                .get_mut(&BindingKey::new(20, id))
                 .unwrap()
-                .last_refresh_millis
-                .store(now.saturating_sub(throttle + 1), Ordering::Relaxed);
+                .last_refresh_millis = now.saturating_sub(throttle + 1);
         }
-        assert!(router.refresh_binding(20, id));
+        assert!(router.refresh_binding(BindingKey::new(20, id)));
         assert!(wake.await.unwrap().is_ok());
     }
 
@@ -2413,22 +1946,21 @@ mod tests {
         );
         let id = CircuitId([17; 16]);
         install_test_binding(&router, 18, id, Instant::now() + circuit_lease(), 1);
-        assert!(!router.refresh_binding(18, CircuitId([99; 16])));
+        assert!(!router.refresh_binding(BindingKey::new(18, CircuitId([99; 16]))));
 
         let now = monotonic_millis();
         let throttle = lease_refresh_throttle_millis();
         {
-            let mut state = router.binding_state.write();
+            let mut state = router.bindings.write();
             state
-                .bindings
-                .get_mut(&(18, id))
+                .live
+                .get_mut(&BindingKey::new(18, id))
                 .unwrap()
-                .last_refresh_millis
-                .store(now.saturating_sub(throttle + 1), Ordering::Relaxed);
+                .last_refresh_millis = now.saturating_sub(throttle + 1);
         }
-        assert!(router.refresh_binding(18, id));
-        let state = router.binding_state.read();
-        assert_eq!(state.bindings[&(18, id)].lease_generation, 2);
+        assert!(router.refresh_binding(BindingKey::new(18, id)));
+        let state = router.bindings.read();
+        assert_eq!(state.live[&BindingKey::new(18, id)].lease_generation, 2);
         assert_eq!(state.deadlines.heap.len(), 1);
     }
 
@@ -2445,19 +1977,18 @@ mod tests {
         let now = monotonic_millis();
         let throttle = lease_refresh_throttle_millis();
         {
-            let mut state = router.binding_state.write();
+            let mut state = router.bindings.write();
             state
-                .bindings
-                .get_mut(&(19, id))
+                .live
+                .get_mut(&BindingKey::new(19, id))
                 .unwrap()
-                .last_refresh_millis
-                .store(now.saturating_sub(throttle + 1), Ordering::Relaxed);
+                .last_refresh_millis = now.saturating_sub(throttle + 1);
         }
         router
-            .renew_binding(19, id, &verifying_key("source-key"), 1)
+            .renew_binding(BindingKey::new(19, id), &verifying_key("source-key"), 1)
             .expect("renewal after throttle extends the lease");
-        let state = router.binding_state.read();
-        assert_eq!(state.bindings[&(19, id)].lease_generation, 2);
+        let state = router.bindings.read();
+        assert_eq!(state.live[&BindingKey::new(19, id)].lease_generation, 2);
     }
 
     #[tokio::test]
@@ -2473,32 +2004,21 @@ mod tests {
             },
         );
         let id = CircuitId([19; 16]);
-        install_test_binding(&router, 21, id, Instant::now() - Duration::from_secs(1), 1);
-        {
-            let mut state = router.binding_state.write();
-            state.bindings.get_mut(&(21, id)).unwrap().outgoing = Some(outgoing.clone());
-        }
-        let incoming_table = router.relay_labels_for(21);
-        incoming_table
-            .write()
-            .install(id, outgoing.clone())
-            .unwrap();
-        let outgoing_table = router.relay_labels_for(22);
-        outgoing_table
-            .write()
-            .install(id, incoming.clone())
-            .unwrap();
+        router.bind_test_relay(incoming.clone(), id, outgoing.clone());
+        assert_eq!(router.next_hop(21, id).unwrap().instance(), 22);
+        assert_eq!(router.next_hop(22, id).unwrap().instance(), 21);
 
+        let later = Instant::now() + circuit_lease() + Duration::from_secs(1);
         assert_eq!(
-            router.expire_due_bindings(Instant::now()).await,
-            vec![(21, id)]
+            router.expire_due_bindings(later),
+            vec![BindingKey::new(21, id)]
         );
-        assert!(incoming_table.read().forward(id).is_none());
-        assert!(outgoing_table.read().forward(id).is_none());
+        assert!(router.next_hop(21, id).is_none());
+        assert!(router.next_hop(22, id).is_none());
     }
 
     #[tokio::test]
-    async fn reverse_relay_falls_back_to_binding_state_without_labels() {
+    async fn upstream_falls_back_to_bindings_without_labels() {
         let exit = node("exit-identity");
         let incoming = test_link("source", node("source-identity"), 23);
         let outgoing = test_link("exit", exit, 24);
@@ -2510,13 +2030,15 @@ mod tests {
             },
         );
         let id = CircuitId([20; 16]);
-        install_test_binding(&router, 23, id, Instant::now() + circuit_lease(), 1);
-        {
-            let mut state = router.binding_state.write();
-            state.bindings.get_mut(&(23, id)).unwrap().outgoing = Some(outgoing.clone());
-        }
-        let reversed = router.reverse_relay(24, id).await;
-        assert_eq!(reversed.unwrap().instance(), 23);
+        let relay = CircuitBinding::for_test(verifying_key("source-key"), Some(outgoing.clone()));
+        router
+            .bindings
+            .write()
+            .bind(BindingKey::new(23, id), relay)
+            .unwrap();
+        let (key, previous) = router.upstream(24, id).unwrap();
+        assert_eq!(key, BindingKey::new(23, id));
+        assert_eq!(previous.instance(), 23);
     }
 
     #[tokio::test]
@@ -2560,7 +2082,6 @@ mod tests {
         );
         let first_binding = router
             .handle_open(first.as_ref(), &first_open)
-            .await
             .unwrap()
             .unwrap();
         router
@@ -2576,43 +2097,38 @@ mod tests {
         );
         let second_binding = router
             .handle_open(second.as_ref(), &second_open)
-            .await
             .unwrap()
             .unwrap();
         assert_eq!(
             router.install_relay_open(second.clone(), &second_binding),
             Err(CircuitError::Rebinding)
         );
-        let table = router.relay_labels_for(outgoing.instance());
         assert_eq!(
-            table.read().forward(id).unwrap().outgoing.instance(),
+            router.next_hop(outgoing.instance(), id).unwrap().instance(),
             first.instance()
         );
         let exit_public = exit_key.verifying_key();
 
         // The losing OPEN's abort must not reclaim the winning source's
         // reverse path just because it shares the outgoing label key.
-        router
-            .abort_relay_open(second.instance(), id, outgoing.instance())
-            .await
-            .unwrap();
+        assert!(router.abort_relay(BindingKey::new(second.instance(), id), outgoing.instance()));
         assert_eq!(
-            table.read().forward(id).unwrap().outgoing.instance(),
+            router.next_hop(outgoing.instance(), id).unwrap().instance(),
             first.instance()
         );
         assert!(
             router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(first.instance(), id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(first.instance(), id))
         );
         assert!(
             !router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(second.instance(), id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(second.instance(), id))
         );
 
         let third_open = OpenRequest::new(
@@ -2625,45 +2141,41 @@ mod tests {
         );
         router
             .handle_open(third.as_ref(), &third_open)
-            .await
             .unwrap()
             .unwrap();
         let rejected = router
             .abort_relay_reject(outgoing.instance(), id, &exit_public)
-            .await
             .unwrap()
             .unwrap();
-        assert_eq!(rejected.previous.unwrap().instance(), first.instance());
+        assert_eq!(rejected.instance(), first.instance());
         assert!(
             !router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(first.instance(), id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(first.instance(), id))
         );
         assert!(
             router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(third.instance(), id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(third.instance(), id))
         );
-        assert!(table.read().forward(id).is_none());
+        assert!(router.next_hop(outgoing.instance(), id).is_none());
 
         // A stale rejection has no installed owner to act on. The directory
         // entry for a pending OPEN must not substitute for that proof.
         assert!(matches!(
-            router
-                .abort_relay_reject(outgoing.instance(), id, &exit_public)
-                .await,
+            router.abort_relay_reject(outgoing.instance(), id, &exit_public),
             Err(CircuitError::Rebinding)
         ));
         assert!(
             router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(third.instance(), id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(third.instance(), id))
         );
     }
 
@@ -2700,7 +2212,6 @@ mod tests {
         );
         let binding = router
             .handle_open(first.as_ref(), &first_open)
-            .await
             .unwrap()
             .unwrap();
         router.install_relay_open(first.clone(), &binding).unwrap();
@@ -2714,40 +2225,38 @@ mod tests {
         );
         router
             .handle_open(pending.as_ref(), &pending_open)
-            .await
             .unwrap()
             .unwrap();
 
         let deadline = Instant::now() - std::time::Duration::from_secs(1);
-        let key = LeaseKey {
-            incoming_instance: pending.instance(),
-            circuit_id: id,
-        };
+        let key = BindingKey::new(pending.instance(), id);
         {
-            let mut state = router.binding_state.write();
+            let mut state = router.bindings.write();
             let generation = {
-                let binding = state.bindings.get_mut(&(pending.instance(), id)).unwrap();
+                let binding = state
+                    .live
+                    .get_mut(&BindingKey::new(pending.instance(), id))
+                    .unwrap();
                 binding.lease_deadline = deadline;
                 binding.lease_generation
             };
             state.deadlines.insert_or_reset(key, deadline, generation);
         }
         assert_eq!(
-            router.expire_due_bindings(Instant::now()).await,
-            vec![(pending.instance(), id)]
+            router.expire_due_bindings(Instant::now()),
+            vec![BindingKey::new(pending.instance(), id)]
         );
 
-        let labels = router.relay_labels_for(outgoing.instance());
         assert_eq!(
-            labels.read().forward(id).unwrap().outgoing.instance(),
+            router.next_hop(outgoing.instance(), id).unwrap().instance(),
             first.instance()
         );
         assert!(
             router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(first.instance(), id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(first.instance(), id))
         );
     }
 
@@ -2780,7 +2289,6 @@ mod tests {
         );
         let binding = router
             .handle_open(incoming.as_ref(), &request)
-            .await
             .unwrap()
             .unwrap();
         router
@@ -2789,36 +2297,33 @@ mod tests {
         let unrelated = crate::identity::generate();
         let wrong = unrelated.verifying_key();
         assert!(matches!(
-            router
-                .abort_relay_reject(outgoing.instance(), request.circuit_id, &wrong)
-                .await,
+            router.abort_relay_reject(outgoing.instance(), request.circuit_id, &wrong),
             Err(CircuitError::Denied)
         ));
         assert!(
             router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(incoming.instance(), request.circuit_id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(incoming.instance(), request.circuit_id))
         );
         let exit_public = exit_key.verifying_key();
         let rejected = router
             .abort_relay_reject(outgoing.instance(), request.circuit_id, &exit_public)
-            .await
             .unwrap()
             .unwrap();
-        assert_eq!(rejected.previous.unwrap().instance(), incoming.instance());
+        assert_eq!(rejected.instance(), incoming.instance());
         assert!(
             !router
-                .binding_state
-                .read()
                 .bindings
-                .contains_key(&(incoming.instance(), request.circuit_id))
+                .read()
+                .live
+                .contains_key(&BindingKey::new(incoming.instance(), request.circuit_id))
         );
     }
 
     #[tokio::test]
-    async fn abort_reclaim_late_labels_even_after_link_teardown_removed_binding() {
+    async fn late_relay_install_after_link_teardown_is_refused() {
         let source_key = crate::identity::generate();
         let source = crate::identity::NodeId::of(&source_key.verifying_key());
         let relay = crate::identity::NodeId::of(&crate::identity::generate().verifying_key());
@@ -2845,35 +2350,30 @@ mod tests {
         );
         let binding = router
             .handle_open(incoming.as_ref(), &request)
-            .await
             .unwrap()
             .unwrap();
-        let _ = router.remove_link(outgoing.instance());
-        // Simulate an OPEN worker that installs labels after teardown already
-        // reclaimed the binding. The expected outgoing instance must still be
-        // enough for abort to reclaim both late tables.
-        let incoming_table = router.relay_labels_for(incoming.instance());
-        let outgoing_table = router.relay_labels_for(outgoing.instance());
-        incoming_table
-            .write()
-            .install(request.circuit_id, outgoing.clone())
-            .unwrap();
-        outgoing_table
-            .write()
-            .install(request.circuit_id, incoming.clone())
-            .unwrap();
-        assert!(
-            router
-                .abort_relay_open(incoming.instance(), request.circuit_id, outgoing.instance())
-                .await
-                .is_none()
-        );
-        assert!(incoming_table.read().forward(request.circuit_id).is_none());
-        assert!(outgoing_table.read().forward(request.circuit_id).is_none());
+        let _ = router.release_link(outgoing.instance());
+        // An OPEN worker that finishes forwarding after teardown reclaimed
+        // its binding cannot publish labels for it, so nothing is left for
+        // its abort to reclaim.
         assert_eq!(
-            router.install_relay_open(incoming, &binding),
+            router.install_relay_open(incoming.clone(), &binding),
             Err(CircuitError::Rebinding)
         );
+        assert!(
+            router
+                .next_hop(incoming.instance(), request.circuit_id)
+                .is_none()
+        );
+        assert!(
+            router
+                .next_hop(outgoing.instance(), request.circuit_id)
+                .is_none()
+        );
+        assert!(!router.abort_relay(
+            BindingKey::new(incoming.instance(), request.circuit_id),
+            outgoing.instance()
+        ));
     }
 
     #[tokio::test]
@@ -2901,36 +2401,9 @@ mod tests {
             [22; 32],
         );
         assert!(matches!(
-            router.handle_open(incoming.as_ref(), &request).await,
+            router.handle_open(incoming.as_ref(), &request),
             Err(RouterError::Circuit(CircuitError::Denied))
         ));
-    }
-
-    /// Relay label lookup as the data plane sees it.
-    fn next_hop(router: &Router, arrival: u64, circuit_id: CircuitId) -> Option<u64> {
-        router
-            .relay_labels()
-            .read()
-            .get(&arrival)
-            .and_then(|table| table.read().forward(circuit_id))
-            .map(|binding| binding.outgoing.instance())
-    }
-
-    async fn permits(
-        router: &Router,
-        incoming: u64,
-        circuit_id: CircuitId,
-        key: &SigningKey,
-    ) -> bool {
-        router
-            .authorizations()
-            .permits(incoming, circuit_id, &key.verifying_key())
-            .await
-    }
-
-    async fn release_link(router: &Router, link_instance: u64) -> Vec<(u64, CircuitId)> {
-        router.authorizations().remove_link(link_instance).await;
-        router.remove_link(link_instance)
     }
 
     fn open_from(source_key: &SigningKey, path: Vec<NodeId>, circuit_id: CircuitId) -> OpenRequest {
@@ -2968,39 +2441,25 @@ mod tests {
         };
 
         let expiring = open_from(&source_key, vec![source, relay], CircuitId([1; 16]));
-        router
-            .handle_open(incoming.as_ref(), &expiring)
-            .await
-            .unwrap();
+        router.handle_open(incoming.as_ref(), &expiring).unwrap();
         let later = Instant::now() + circuit_lease() + Duration::from_secs(1);
         assert_eq!(
-            router.expire_due_bindings(later).await,
-            vec![(1, expiring.circuit_id)]
+            router.expire_due_bindings(later),
+            vec![BindingKey::new(1, expiring.circuit_id)]
         );
-        assert!(rebinding(
-            router.handle_open(incoming.as_ref(), &expiring).await
-        ));
+        assert!(rebinding(router.handle_open(incoming.as_ref(), &expiring)));
 
         let aborted = open_from(&source_key, vec![source, relay, exit], CircuitId([2; 16]));
         router
             .handle_open(incoming.as_ref(), &aborted)
-            .await
             .unwrap()
             .unwrap();
-        assert!(
-            router
-                .abort_relay_open(1, aborted.circuit_id, 2)
-                .await
-                .is_some()
-        );
-        assert!(rebinding(
-            router.handle_open(incoming.as_ref(), &aborted).await
-        ));
+        assert!(router.abort_relay(BindingKey::new(1, aborted.circuit_id), 2));
+        assert!(rebinding(router.handle_open(incoming.as_ref(), &aborted)));
 
         let rejected = open_from(&source_key, vec![source, relay, exit], CircuitId([3; 16]));
         let binding = router
             .handle_open(incoming.as_ref(), &rejected)
-            .await
             .unwrap()
             .unwrap();
         router
@@ -3009,13 +2468,10 @@ mod tests {
         assert!(
             router
                 .abort_relay_reject(2, rejected.circuit_id, &exit_key.verifying_key())
-                .await
                 .unwrap()
                 .is_some()
         );
-        assert!(rebinding(
-            router.handle_open(incoming.as_ref(), &rejected).await
-        ));
+        assert!(rebinding(router.handle_open(incoming.as_ref(), &rejected)));
     }
 
     #[tokio::test]
@@ -3049,68 +2505,72 @@ mod tests {
         // A relays to O, B relays to A, and A also terminates an exit circuit.
         let a_to_o = router
             .handle_open(link_a.as_ref(), &open_from(&key_a, vec![a, relay, o], c1))
-            .await
             .unwrap()
             .unwrap();
         router.install_relay_open(link_a.clone(), &a_to_o).unwrap();
         let b_to_a = router
             .handle_open(link_b.as_ref(), &open_from(&key_b, vec![b, relay, a], c2))
-            .await
             .unwrap()
             .unwrap();
         router.install_relay_open(link_b.clone(), &b_to_a).unwrap();
         router
             .handle_open(link_a.as_ref(), &open_from(&key_a, vec![a, relay], c3))
-            .await
             .unwrap();
         // One closed circuit per incoming Link leaves a tombstone on each.
         let closed_a = open_from(&key_a, vec![a, relay], c4);
         let closed_b = open_from(&key_b, vec![b, relay], c5);
         for (link, request) in [(&link_a, &closed_a), (&link_b, &closed_b)] {
-            router.handle_open(link.as_ref(), request).await.unwrap();
+            router.handle_open(link.as_ref(), request).unwrap();
             router
-                .close_binding(link.instance(), request.circuit_id, &request.public_key, 1)
-                .await
+                .close_binding(
+                    BindingKey::new(link.instance(), request.circuit_id),
+                    &request.public_key,
+                    1,
+                )
                 .unwrap();
         }
-        assert_eq!(next_hop(&router, 1, c1), Some(3));
-        assert_eq!(next_hop(&router, 3, c1), Some(1));
-        assert_eq!(next_hop(&router, 2, c2), Some(1));
-        assert_eq!(next_hop(&router, 1, c2), Some(2));
-        assert!(permits(&router, 1, c3, &key_a).await);
+        assert_eq!(router.next_hop(1, c1).map(|link| link.instance()), Some(3));
+        assert_eq!(router.next_hop(3, c1).map(|link| link.instance()), Some(1));
+        assert_eq!(router.next_hop(2, c2).map(|link| link.instance()), Some(1));
+        assert_eq!(router.next_hop(1, c2).map(|link| link.instance()), Some(2));
+        assert!(router.permits(BindingKey::new(1, c3), &key_a.verifying_key()));
 
         // Only the binding that arrived elsewhere is reported upstream.
-        assert_eq!(release_link(&router, 1).await, vec![(2, c2)]);
+        assert_eq!(router.release_link(1), vec![BindingKey::new(2, c2)]);
         for (incoming, circuit_id) in [(1, c1), (2, c2), (1, c3)] {
-            assert!(!router.refresh_binding(incoming, circuit_id));
+            assert!(!router.refresh_binding(BindingKey::new(incoming, circuit_id)));
         }
         assert!(router.next_lease_deadline().is_none());
         for (arrival, circuit_id) in [(1, c1), (3, c1), (2, c2), (1, c2)] {
-            assert_eq!(next_hop(&router, arrival, circuit_id), None);
+            assert_eq!(
+                router
+                    .next_hop(arrival, circuit_id)
+                    .map(|link| link.instance()),
+                None
+            );
         }
-        assert!(!permits(&router, 1, c3, &key_a).await);
+        assert!(!router.permits(BindingKey::new(1, c3), &key_a.verifying_key()));
         // The released Link's tombstones go with it; other Links keep theirs.
-        assert!(router.handle_open(link_a.as_ref(), &closed_a).await.is_ok());
+        assert!(router.handle_open(link_a.as_ref(), &closed_a).is_ok());
         assert!(matches!(
-            router.handle_open(link_b.as_ref(), &closed_b).await,
+            router.handle_open(link_b.as_ref(), &closed_b),
             Err(RouterError::Circuit(CircuitError::Rebinding))
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "teardown inserts the tombstone after releasing the binding lock"]
-    async fn concurrent_reopen_cannot_outrun_an_expiry_tombstone() {
+    #[test]
+    fn concurrent_reopen_cannot_outrun_an_expiry_tombstone() {
         let exit = NodeId::from_bytes([0xcc; 16]);
         let source_key = crate::identity::generate();
         let source = NodeId::of(&source_key.verifying_key());
         let incoming = test_link("source", source, 1);
-        let router = Arc::new(Router::new(
+        let router = Router::new(
             exit,
             RouterPolicy::default(),
             TestDirectory {
                 links: vec![incoming.clone()],
             },
-        ));
+        );
         let open = |index: u16| {
             let mut id = [0xff; 16];
             id[..2].copy_from_slice(&index.to_be_bytes());
@@ -3120,39 +2580,24 @@ mod tests {
         // after every filler, which widens any gap between removal and
         // tombstone.
         for index in 0..3000 {
-            router
-                .handle_open(incoming.as_ref(), &open(index))
-                .await
-                .unwrap();
+            router.handle_open(incoming.as_ref(), &open(index)).unwrap();
         }
         let target = open(u16::MAX);
-        router
-            .handle_open(incoming.as_ref(), &target)
-            .await
-            .unwrap();
+        router.handle_open(incoming.as_ref(), &target).unwrap();
 
-        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let reopen = tokio::spawn({
-            let (router, incoming, target, expired) = (
-                router.clone(),
-                incoming.clone(),
-                target.clone(),
-                expired.clone(),
-            );
-            async move {
-                while !expired.load(Ordering::Acquire) {
-                    let _ = router.handle_open(incoming.as_ref(), &target).await;
+        let expired = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !expired.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = router.handle_open(incoming.as_ref(), &target);
                 }
-            }
+            });
+            router.expire_due_bindings(Instant::now() + circuit_lease() + Duration::from_secs(1));
+            expired.store(true, std::sync::atomic::Ordering::Release);
         });
-        router
-            .expire_due_bindings(Instant::now() + circuit_lease() + Duration::from_secs(1))
-            .await;
-        expired.store(true, Ordering::Release);
-        reopen.await.unwrap();
 
         assert!(matches!(
-            router.handle_open(incoming.as_ref(), &target).await,
+            router.handle_open(incoming.as_ref(), &target),
             Err(RouterError::Circuit(CircuitError::Rebinding))
         ));
     }

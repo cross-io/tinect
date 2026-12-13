@@ -2,8 +2,6 @@ use super::*;
 
 pub struct InboundDispatch {
     pub identity: Arc<SigningKey>,
-    pub authorizations: CircuitAuthorizations,
-    pub relay_labels: RelayLabelTables,
     pub sessions: SessionManager,
     pub cancellation: CancellationToken,
     pub circuit_opens: CircuitOpenManager,
@@ -17,8 +15,6 @@ pub(super) struct SecureReceiveContext {
     pub(super) egress: EgressPolicy,
     pub(super) source_policy: SourceAddressPolicy,
     pub(super) metrics: Arc<Observability>,
-    pub(super) authorizations: CircuitAuthorizations,
-    pub(super) relay_labels: RelayLabelTables,
     pub(super) sessions: SessionManager,
     pub(super) circuit_router: Arc<Router>,
     pub(super) circuit_opens: CircuitOpenManager,

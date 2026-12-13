@@ -184,11 +184,11 @@ async fn up_loaded(
                     _ = lease_cancel.cancelled() => return,
                     _ = lease_router.wait_for_lease_change() => continue,
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        for (link_instance, circuit_id) in lease_router.expire_due_bindings(std::time::Instant::now()).await {
-                            lease_sessions.remove_circuit(link_instance, circuit_id);
-                            lease_return_flows.remove_circuit(link_instance, circuit_id);
-                            lease_circuit_dns.remove_circuit(link_instance, circuit_id);
-                            tracing::info!(?circuit_id, link_instance, "circuit lease expired and state was reclaimed");
+                        for key in lease_router.expire_due_bindings(std::time::Instant::now()) {
+                            lease_sessions.remove_circuit(key.incoming, key.circuit);
+                            lease_return_flows.remove_circuit(key.incoming, key.circuit);
+                            lease_circuit_dns.remove_circuit(key.incoming, key.circuit);
+                            tracing::info!(circuit_id = ?key.circuit, link_instance = key.incoming, "circuit lease expired and state was reclaimed");
                         }
                     }
                 }
@@ -357,8 +357,6 @@ async fn up_loaded(
                 observability.clone(),
                 dataplane::InboundDispatch {
                     identity: local_identity.clone(),
-                    authorizations: circuit_router.authorizations(),
-                    relay_labels: circuit_router.relay_labels(),
                     sessions: control_plane.sessions.clone(),
                     cancellation: supervisor.token(),
                     circuit_opens: control_plane.opens.clone(),

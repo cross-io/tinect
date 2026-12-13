@@ -92,7 +92,7 @@ pub(crate) fn spawn_physical_dispatcher(link: Arc<carrier::Link>, supervisor: Da
 
 pub(crate) fn spawn_relay_worker(
     link: Arc<carrier::Link>,
-    labels: Arc<parking_lot::RwLock<crate::circuit::LabelTable>>,
+    next_hop: impl Fn(crate::circuit::CircuitId) -> Option<crate::link::LinkRef> + Send + Sync + 'static,
     identity: Arc<ed25519_dalek::SigningKey>,
     supervisor: DaemonSupervisor,
 ) {
@@ -104,7 +104,7 @@ pub(crate) fn spawn_relay_worker(
         };
         let mut reported_circuit_broken = HashMap::new();
         loop {
-            match dataplane::relay_once(&mut receiver, &labels).await {
+            match dataplane::relay_once(&mut receiver, &next_hop).await {
                 Ok(()) => {}
                 Err(RelayError::UnknownLabel(circuit_id)) => {
                     if dataplane::should_report_circuit_broken_feedback(
@@ -217,12 +217,9 @@ mod tests {
         let pair = crate::test_support::link_pair().await;
         assert!(pair.server_link.take_forward_receiver().await.is_some());
         let supervisor = DaemonSupervisor::default();
-        let labels = Arc::new(parking_lot::RwLock::new(
-            crate::circuit::LabelTable::default(),
-        ));
         spawn_relay_worker(
             pair.server_link.clone(),
-            labels,
+            |_| None,
             Arc::new(crate::identity::generate()),
             supervisor.clone(),
         );
@@ -260,14 +257,12 @@ mod tests {
             .send_control(&crate::control::ControlMessage::Ping)
             .await
             .unwrap();
-        let mut labels_table = crate::circuit::LabelTable::default();
-        labels_table
-            .install(crate::circuit::CircuitId([5; 16]), recording.clone())
-            .unwrap();
-        let labels = Arc::new(parking_lot::RwLock::new(labels_table));
+        let next_hop: crate::link::LinkRef = recording.clone();
         spawn_relay_worker(
             pair.server_link.clone(),
-            labels,
+            move |circuit_id| {
+                (circuit_id == crate::circuit::CircuitId([5; 16])).then(|| next_hop.clone())
+            },
             Arc::new(crate::identity::generate()),
             supervisor.clone(),
         );

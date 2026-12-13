@@ -2,6 +2,7 @@ use crate::{
     identity::{self, NodeDirectory, NodeId},
     policy::Protocol,
     route_sets::{RouteSetLoader, RouteSetRegistry, SetId},
+    secret::Secret,
 };
 use ed25519_dalek::VerifyingKey;
 use ipnet::IpNet;
@@ -30,7 +31,7 @@ pub const DEFAULT_FAKE_TCP_RESET_KEY: &str = "ihciah/tinect";
 /// Environment variable containing a Base64 Ed25519 private key.
 pub const IDENTITY_KEY_ENV: &str = "IDENTITY_KEY";
 
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub id: String,
@@ -42,7 +43,7 @@ pub struct Config {
     /// Optional Base64 Ed25519 secret embedded in the configuration. The
     /// `IDENTITY_KEY` environment variable takes precedence when present.
     #[serde(default)]
-    pub identity_key: Option<String>,
+    pub identity_key: Option<Secret>,
     /// Path to a file containing the Base64 Ed25519 secret.
     #[serde(default)]
     pub identity_key_path: Option<String>,
@@ -115,45 +116,6 @@ pub struct Config {
     pub allowed_routes: Vec<AllowedRoute>,
     #[serde(default)]
     pub allowed_local_ports: Vec<AllowedLocalPort>,
-}
-
-// Manual `Debug`: `identity_key` is a private Ed25519 secret and
-// `fake_tcp_reset_key` is a shared authenticator. Neither may ever appear in
-// logs, panic messages, or `{:?}` snapshots of the config.
-impl std::fmt::Debug for Config {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Config")
-            .field("id", &self.id)
-            .field("accept_connections", &self.accept_connections)
-            .field("allow_transit", &self.allow_transit)
-            .field(
-                "identity_key",
-                &self.identity_key.as_ref().map(|_| "[redacted]"),
-            )
-            .field("identity_key_path", &self.identity_key_path)
-            .field("listen", &self.listen)
-            .field("fake_tcp_reset_key", &self.fake_tcp_reset_key)
-            .field("fwmark", &self.fwmark)
-            .field("managed_routes", &self.managed_routes)
-            .field("carrier_interface", &self.carrier_interface)
-            .field("dns_servers", &self.dns_servers)
-            .field("fake_ip", &self.fake_ip)
-            .field("nft_healthy_set", &self.nft_healthy_set)
-            .field("direct", &self.direct)
-            .field("post_up", &self.post_up)
-            .field("pre_down", &self.pre_down)
-            .field("tun", &self.tun)
-            .field("runtime", &self.runtime)
-            .field("link_health", &self.link_health)
-            .field("path_migration", &self.path_migration)
-            .field("peers", &self.peers)
-            .field("connect_to", &self.connect_to)
-            .field("repair_rate", &self.repair_rate)
-            .field("path_policies", &self.path_policies)
-            .field("allowed_routes", &self.allowed_routes)
-            .field("allowed_local_ports", &self.allowed_local_ports)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -337,20 +299,11 @@ impl Config {
 }
 
 /// Configuration for fake-TCP RST authentication.
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum FakeTcpResetKey {
     Disabled(bool),
-    Key(String),
-}
-
-impl std::fmt::Debug for FakeTcpResetKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Disabled(value) => f.debug_tuple("Disabled").field(value).finish(),
-            Self::Key(_) => f.debug_tuple("Key").field(&"[redacted]").finish(),
-        }
-    }
+    Key(Secret),
 }
 
 impl Default for FakeTcpResetKey {
@@ -363,7 +316,7 @@ impl FakeTcpResetKey {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Disabled(_) => None,
-            Self::Key(key) => Some(key.as_bytes()),
+            Self::Key(key) => Some(key.expose().as_bytes()),
         }
     }
 
@@ -373,7 +326,7 @@ impl FakeTcpResetKey {
             Self::Disabled(true) => Err(ConfigError::Invalid(
                 "fake_tcp_reset_key must be false or a non-empty string".into(),
             )),
-            Self::Key(key) if key.is_empty() => Err(ConfigError::Invalid(
+            Self::Key(key) if key.expose().is_empty() => Err(ConfigError::Invalid(
                 "fake_tcp_reset_key must be false or a non-empty string".into(),
             )),
             Self::Key(_) => Ok(()),
@@ -553,7 +506,7 @@ impl Config {
             return identity::decode_secret(key);
         }
         match (&self.identity_key, &self.identity_key_path) {
-            (Some(key), None) => identity::decode_secret(key),
+            (Some(key), None) => identity::decode_secret(key.expose()),
             (None, Some(path)) => identity::load_secret(path),
             _ => Err(identity::IdentityError::InvalidKey(format!(
                 "configure identity_key, identity_key_path, or {IDENTITY_KEY_ENV}"
@@ -2817,7 +2770,7 @@ paths:
 
         custom.fake_tcp_reset_key = FakeTcpResetKey::Disabled(true);
         assert!(custom.validate().is_err());
-        custom.fake_tcp_reset_key = FakeTcpResetKey::Key(String::new());
+        custom.fake_tcp_reset_key = FakeTcpResetKey::Key("".into());
         assert!(custom.validate().is_err());
     }
 
@@ -3585,7 +3538,7 @@ connect_to:
 
         assert_eq!(
             configured
-                .load_identity_with_env(Some(&env_secret))
+                .load_identity_with_env(Some(env_secret.expose()))
                 .unwrap()
                 .verifying_key(),
             env_key.verifying_key()

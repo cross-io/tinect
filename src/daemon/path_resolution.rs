@@ -226,7 +226,8 @@ mod tests {
     #[tokio::test]
     async fn automatic_paths_honor_wire_identity_and_policy_constraints() {
         let mut config = config_with_identity();
-        let local_key = identity::decode_secret(config.identity_key.as_deref().unwrap()).unwrap();
+        let local_key =
+            identity::decode_secret(config.identity_key.as_ref().unwrap().expose()).unwrap();
         let relay_key = identity::generate();
         let exit_key = identity::decode_public(&config.peers["exit"].public_key).unwrap();
         let relay = identity::NodeId::of(&relay_key.verifying_key());

@@ -387,9 +387,12 @@ mod tests {
             expected
         );
         assert_eq!(
-            load_identity_argument(None, Some(identity::encode_secret(&signing_key)))
-                .unwrap()
-                .verifying_key(),
+            load_identity_argument(
+                None,
+                Some(identity::encode_secret(&signing_key).expose().to_owned())
+            )
+            .unwrap()
+            .verifying_key(),
             expected
         );
     }
@@ -538,7 +541,8 @@ mod tests {
     fn config_yaml_with_status_socket(socket: &std::path::Path) -> String {
         let secret = identity::encode_secret(&identity::generate());
         format!(
-            "id: node\nidentity_key: \"{secret}\"\nlisten: \"quic://127.0.0.1:1\"\ntun:\n  enabled: false\nruntime:\n  status_socket: \"{}\"\n",
+            "id: node\nidentity_key: \"{}\"\nlisten: \"quic://127.0.0.1:1\"\ntun:\n  enabled: false\nruntime:\n  status_socket: \"{}\"\n",
+            secret.expose(),
             socket.display()
         )
     }

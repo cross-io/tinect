@@ -1,3 +1,4 @@
+use crate::secret::Secret;
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ed25519_dalek::{Signature, SignatureError, SigningKey, Verifier, VerifyingKey};
 use getrandom::{SysRng, rand_core::UnwrapErr};
@@ -132,8 +133,8 @@ impl NodeDirectory {
 pub fn generate() -> SigningKey {
     SigningKey::generate(&mut UnwrapErr(SysRng))
 }
-pub fn encode_secret(key: &SigningKey) -> String {
-    STANDARD_NO_PAD.encode(key.to_bytes())
+pub fn encode_secret(key: &SigningKey) -> Secret {
+    STANDARD_NO_PAD.encode(key.to_bytes()).into()
 }
 pub fn decode_secret(s: &str) -> Result<SigningKey, IdentityError> {
     let bytes = STANDARD_NO_PAD
@@ -181,7 +182,7 @@ pub fn load_secret(path: impl AsRef<Path>) -> Result<SigningKey, IdentityError> 
 }
 pub fn save_secret(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), IdentityError> {
     let path = path.as_ref();
-    fs::write(path, format!("{}\n", encode_secret(key)))?;
+    fs::write(path, format!("{}\n", encode_secret(key).expose()))?;
     // A private key must never inherit a permissive umask.  Restrict it to
     // the owner even if the file was just created.
     #[cfg(unix)]
@@ -200,7 +201,9 @@ mod tests {
     fn round_trip() {
         let k = generate();
         assert_eq!(
-            decode_secret(&encode_secret(&k)).unwrap().verifying_key(),
+            decode_secret(encode_secret(&k).expose())
+                .unwrap()
+                .verifying_key(),
             k.verifying_key()
         );
     }

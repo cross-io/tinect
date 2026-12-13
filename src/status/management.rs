@@ -190,10 +190,12 @@ pub fn bind_status_socket(path: impl AsRef<Path>) -> io::Result<BoundStatusSocke
 }
 
 /// Serves binary requests over a local Unix socket without a shutdown source.
+#[cfg(test)]
 pub async fn serve(path: impl AsRef<Path>, state: Arc<RwLock<DaemonState>>) -> io::Result<()> {
     serve_until_cancelled(path, state, CancellationToken::new()).await
 }
 
+#[cfg(test)]
 pub async fn serve_until_cancelled(
     path: impl AsRef<Path>,
     state: Arc<RwLock<DaemonState>>,

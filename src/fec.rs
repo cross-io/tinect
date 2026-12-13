@@ -75,8 +75,6 @@ pub enum FecError {
     SymbolTooLarge,
     InvalidRepairCount,
     RepairVectorTooLarge,
-    RepairWindowJump,
-    InvalidReport,
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +192,7 @@ impl WindowEncoder {
         }
     }
 
+    #[cfg(test)]
     pub fn has_pending_tail(&self) -> bool {
         self.tail_pending && !self.window.is_empty()
     }
@@ -404,6 +403,7 @@ impl WindowDecoder {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn width(&self) -> usize {
         self.slots.len()
     }
@@ -845,6 +845,7 @@ impl LossEstimator {
         self.reordered
     }
 
+    #[cfg(test)]
     pub fn decided(&self) -> u64 {
         self.decided
     }

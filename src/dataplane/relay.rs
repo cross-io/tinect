@@ -7,16 +7,6 @@ use crate::{
 };
 use tokio::sync::mpsc;
 
-pub async fn relay_once(
-    receiver: &mut mpsc::Receiver<Vec<u8>>,
-    labels: &parking_lot::RwLock<LabelTable>,
-) -> Result<(), CarrierError> {
-    match relay_once_with_feedback(receiver, labels).await? {
-        Some(_) => Err(CarrierError::Protocol("unknown circuit label".into())),
-        None => Ok(()),
-    }
-}
-
 /// Relay one opaque frame and return its CircuitId when the local label table
 /// has no binding.  The caller can turn that classification failure into an
 /// authenticated upstream feedback message without exposing the payload.
@@ -129,15 +119,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_once_classifies_unknown_labels() {
+    async fn relay_classifies_unknown_labels() {
         let circuit_id = CircuitId([3; 16]);
         let (tx, mut receiver) = mpsc::channel(1);
         tx.send(encrypted_frame(circuit_id)).await.unwrap();
 
         let labels = parking_lot::RwLock::new(LabelTable::default());
         assert!(matches!(
-            relay_once(&mut receiver, &labels).await,
-            Err(CarrierError::Protocol(message)) if message == "unknown circuit label"
+            relay_once_with_feedback(&mut receiver, &labels).await,
+            Ok(Some(unknown)) if unknown == circuit_id
         ));
     }
 

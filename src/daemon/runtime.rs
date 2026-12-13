@@ -1,6 +1,6 @@
 //! Application-layer composition root.
 //!
-//! Domain modules (`routing`, `policy`, `circuit`, `topology`) stay free of
+//! Domain modules (`policy`, `circuit`, `topology`) stay free of
 //! daemon concerns. This module owns the shared mutable state needed only by
 //! the running process and gives orchestration code a single dependency rather
 //! than several unrelated `Arc<RwLock<_>>` parameters.

@@ -18,7 +18,7 @@ main (thin binary entry point)
         │       ├─ PhysicalSession, PMTU, FEC, priority admission
 │ └─ platform::quicp (only fake-TCP raw socket)
         ├─ circuit_reconciler / path_resolution / route_snapshot
-        │    └─ config,topology,routing,reconcile,circuit
+        │    └─ config,topology,reconcile,circuit
 │ └─ LinkHandle (exposes only the minimal Link capabilities through a trait object)
         ├─ dataplane
         │    ├─ TUN, packet inspection, MSS clamp, route snapshot
@@ -43,8 +43,8 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   and encoding, end-to-end and hop-by-hop encryption, capacity calculations, FEC, send admission,
   and declarative reconciliation primitives. `physical` defines the Physical envelope but opens no
   sockets. `reconcile` owns no runtime tasks.
-- `policy`, `routing`, `topology`: Make policy and path-selection decisions. `policy` and `routing`
-  are mostly pure decision modules. `topology` signs LSAs, checks replay and expiration, calculates
+- `policy`, `topology`: Make policy and path-selection decisions. `policy` is a mostly pure
+  decision module. `topology` signs LSAs, checks replay and expiration, calculates
   capacity, and finds paths subject to constraints. It performs no host network I/O, though it
   currently uses `tokio::sync::Notify` to wake consumers when topology changes. Topology advertises
   node and directed-link costs and user-packet capacity, but not egress prefixes.
@@ -77,7 +77,7 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   Ordinary QUIC, FakeIP DNS, and status sockets belong to `carrier`, `fake_ip`, and `status`,
   respectively. Runtime setup does not depend on the `ip` or `nft` commands. Lifecycle hooks are an
   explicit trusted-shell exception.
-- `cli`: Parses arguments, runs key management,
+- `cli`: The library's only public module. It parses arguments, runs key management,
   configuration checks, and read-only management-socket queries, and hands `up` to the daemon.
   `main.rs` only calls `cli::run`.
 - `task`: Low-level task ownership shared by every layer. `DaemonSupervisor` cancels, joins, and
@@ -235,7 +235,7 @@ Ultimately four logical layers and an explicit privileged adaptation layer remai
 ```text
 core model
   config / route_sets / identity / crypto / wire / physical / mtu / fec
-  policy / routing / topology-db / circuit-model / reconcile
+  policy / topology-db / circuit-model / reconcile
 
 transport
   carrier / underlay / quicp / LinkHandle adapter

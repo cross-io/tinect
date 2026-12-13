@@ -20,10 +20,9 @@ const METRICS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 mod management;
 
-pub use management::{
-    BoundStatusSocket, bind_status_socket, serve, serve_bound_until_cancelled,
-    serve_until_cancelled,
-};
+#[cfg(test)]
+pub use management::serve_until_cancelled;
+pub use management::{bind_status_socket, serve_bound_until_cancelled};
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub node: String,
@@ -751,14 +750,8 @@ fn prometheus_label_value(value: &str) -> String {
 
 /// Minimal dependency-free Prometheus text endpoint. It intentionally serves
 /// only GET /metrics and should normally be bound to loopback.
-pub async fn serve_metrics(
-    bind: std::net::SocketAddr,
-    state: Arc<RwLock<DaemonState>>,
-) -> io::Result<()> {
-    serve_metrics_until_cancelled(bind, state, CancellationToken::new()).await
-}
-
-/// Serves the local Prometheus endpoint until `cancellation` is triggered.
+///
+/// Serves until `cancellation` is triggered.
 ///
 /// Metric requests are bounded in both concurrency and total processing time.
 /// The listener waits for every accepted request task to observe cancellation

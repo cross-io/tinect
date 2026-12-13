@@ -15,12 +15,14 @@ pub use conntrack::{ConntrackFlowKey, DirectConntrack};
 use forwarding::require_ip_forwarding;
 #[cfg(test)]
 use forwarding::validate_ip_forwarding;
-pub use plan::{network_plan, run_lifecycle_hooks, run_plan};
+pub use plan::{network_plan, run_lifecycle_hooks};
 pub use routes::{
     OverlayRouteOwnership, RouteInstallOwnership, RouteOperation, UnderlayRouteOwnership,
-    cleanup_overlay_routes, cleanup_owned_overlay_routes, cleanup_underlay_routes,
-    install_overlay_routes, spawn_route_cleanup, spawn_route_install,
+    cleanup_owned_overlay_routes, cleanup_underlay_routes, spawn_route_cleanup,
+    spawn_route_install,
 };
+#[cfg(all(test, target_os = "linux"))]
+pub use routes::{cleanup_overlay_routes, install_overlay_routes};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "platform_tests.rs"]
@@ -757,14 +759,6 @@ pub fn cleanup_quicp_rst_guard(port: u16) -> Result<(), PlatformError> {
 #[cfg(target_os = "linux")]
 fn quicp_rst_table_name(port: u16) -> String {
     format!("tinect_quicp_rst_{port}")
-}
-#[cfg(not(target_os = "linux"))]
-pub fn install_quicp_rst_guard(_: u16, _: Option<u32>) -> Result<(), PlatformError> {
-    Err(PlatformError::Unsupported("quicp requires Linux".into()))
-}
-#[cfg(not(target_os = "linux"))]
-pub fn cleanup_quicp_rst_guard(_: u16) -> Result<(), PlatformError> {
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -3647,12 +3641,6 @@ mod generic_tests {
     }
 
     #[test]
-    fn empty_network_plan_command_returns_an_error() {
-        let error = run_plan(&[Vec::new()]).unwrap_err();
-        assert!(error.to_string().contains("empty command"));
-    }
-
-    #[test]
     fn create_tun_requires_root_privileges() {
         if effective_uid() == 0 {
             return;
@@ -3683,14 +3671,6 @@ mod generic_tests {
             panic!("create_tun without addresses must fail");
         };
         assert!(error.to_string().contains("requires an address"));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn quicp_rst_guard_is_unsupported_off_linux() {
-        let error = install_quicp_rst_guard(45678, Some(7)).unwrap_err();
-        assert!(error.to_string().contains("requires Linux"));
-        cleanup_quicp_rst_guard(45678).unwrap();
     }
 }
 
@@ -5829,8 +5809,6 @@ mod builder_tests {
         run_checked("true", &[]).unwrap();
         assert!(run_checked("false", &[]).is_err());
         assert!(run_checked("command-that-does-not-exist", &[]).is_err());
-        run_plan(&[vec!["true".into()]]).unwrap();
-        assert!(run_plan(&[vec!["false".into()]]).is_err());
     }
 
     #[test]

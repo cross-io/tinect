@@ -508,7 +508,6 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
     let circuit_id = CircuitId([211; 16]);
     let data_key = chacha20poly1305::Key::from([212; 32]);
     let prefix = "192.0.2.0/24".parse().unwrap();
-    let destination_key = identity::generate();
     let route = SecureRoute {
         prefix,
         exit: "exit".into(),
@@ -516,9 +515,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         link: client_link.clone(),
         circuit_id,
         data_key,
-        destination_key: destination_key.verifying_key(),
         healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        mtu: 1200,
         lease_epoch: 1,
         send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -1774,9 +1771,7 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
         link: client_link.clone(),
         circuit_id: CircuitId([circuit; 16]),
         data_key: chacha20poly1305::Key::from([key; 32]),
-        destination_key: identity::generate().verifying_key(),
         healthy: healthy.clone(),
-        mtu: 1200,
         lease_epoch: 1,
         send_gate: send_gate.clone(),
         send_budget: send_budget.clone(),
@@ -2475,9 +2470,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         link: client_link.clone(),
         circuit_id,
         data_key,
-        destination_key: identity::generate().verifying_key(),
         healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        mtu: 1280,
         lease_epoch: 1,
         send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1500)),

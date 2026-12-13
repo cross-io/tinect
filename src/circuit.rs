@@ -14,11 +14,6 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
-pub const CIRCUIT_LEASE: Duration = Duration::from_secs(12 * 60 * 60);
-/// Active sources periodically prove that every downstream hop still owns the
-/// binding.  This is the independent fallback when a Circuit feedback frame
-/// is lost or a relay has already reclaimed its label.
-pub const CIRCUIT_RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// Traffic refreshes the lease far more often than the 12-hour deadline needs
 /// it.  Throttling the deadline rewrite keeps authenticated DATA out of the
 /// data-plane writer lock: the fast path below only takes a read lock.
@@ -40,26 +35,12 @@ fn lease_refresh_throttle_millis() -> u64 {
 /// Process-local monotonic clock used for lock-free lease refresh throttling.
 static MONOTONIC_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-#[cfg(any(test, debug_assertions))]
-fn backdate_monotonic_epoch_impl() {
-    let _ = MONOTONIC_EPOCH.get_or_init(|| Instant::now() - Duration::from_secs(3600));
-}
-
 /// Backdates the process-wide monotonic epoch used by lease-refresh
 /// throttling for deterministic renewal tests. If the clock has already been
 /// initialized, this is a no-op because `OnceLock` cannot be reset.
 #[cfg(test)]
 pub(crate) fn backdate_monotonic_epoch() {
-    backdate_monotonic_epoch_impl();
-}
-
-// The binary target owns the daemon unit tests, so its debug build links the
-// library as a normal dependency and cannot see `cfg(test)` items. Keep this
-// hidden debug-only bridge; release builds do not expose the test helper.
-#[cfg(all(not(test), debug_assertions))]
-#[doc(hidden)]
-pub fn backdate_monotonic_epoch() {
-    backdate_monotonic_epoch_impl();
+    let _ = MONOTONIC_EPOCH.get_or_init(|| Instant::now() - Duration::from_secs(3600));
 }
 
 fn monotonic_millis() -> u64 {
@@ -183,13 +164,6 @@ impl LeaseDeadlines {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CircuitId(pub [u8; 16]);
-impl CircuitId {
-    pub fn random() -> Self {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).expect("OS random source unavailable");
-        Self(bytes)
-    }
-}
 fn node_bytes(value: &str) -> [u8; 16] {
     let mut out = [0; 16];
     assert_eq!(value.len(), 32, "node id is 16-byte hex");
@@ -359,8 +333,6 @@ pub enum CircuitError {
     Signature(String),
     #[error("OPEN arrived from a peer that is not its declared previous hop")]
     UnexpectedPreviousHop,
-    #[error("replayed OPEN request")]
-    Replay,
     #[error("CircuitId is already bound to different OPEN fields")]
     Rebinding,
     #[error("circuit authorization capacity exceeded")]
@@ -583,7 +555,6 @@ pub struct RejectedRelay {
     pub incoming_instance: u64,
     pub previous: Option<LinkRef>,
     pub circuit_id: CircuitId,
-    pub outgoing: LinkRef,
 }
 
 /// A binding that was authenticated and removed by `CircuitClose`.  The
@@ -600,6 +571,7 @@ pub enum RouterError {
     MissingNextHop(String),
 }
 impl Router {
+    #[cfg(test)]
     pub fn new<L>(local: impl Into<String>, transit: TransitPolicy, links: L) -> Self
     where
         L: LinkDirectory + 'static,
@@ -631,9 +603,6 @@ impl Router {
             closed: Arc::new(parking_lot::RwLock::new(HashSet::new())),
             lease_notify: Arc::new(tokio::sync::Notify::new()),
         }
-    }
-    pub async fn replace_paths(&self, paths: BTreeMap<String, Vec<Vec<String>>>) {
-        *self.paths.write().await = paths;
     }
     pub async fn set_relay_permissions(&self, permissions: HashMap<String, bool>) {
         *self.relay_permissions.write().await = permissions;
@@ -856,7 +825,6 @@ impl Router {
                     (
                         downstream.is_some_and(|suffix| suffix.contains(&signer)),
                         *incoming_instance,
-                        binding.outgoing.clone(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -878,14 +846,13 @@ impl Router {
             // The reverse label proves which OPEN has actually been installed.
             // An uninstalled duplicate neither authorizes nor suppresses a
             // rejection for that exact owner, and vice versa.
-            let (authorized, incoming_instance, outgoing) = candidates
+            let (authorized, incoming_instance) = candidates
                 .into_iter()
-                .find(|(_, incoming_instance, _)| *incoming_instance == previous.instance())
+                .find(|(_, incoming_instance)| *incoming_instance == previous.instance())
                 .ok_or(CircuitError::Rebinding)?;
             if !authorized {
                 return Err(CircuitError::Denied);
             }
-            let outgoing = outgoing.expect("matched bindings always have a relay next hop");
             let mut state = self.binding_state.write();
             let current_outgoing = state
                 .bindings
@@ -915,7 +882,6 @@ impl Router {
                 incoming_instance,
                 previous: Some(previous),
                 circuit_id,
-                outgoing,
             })
         };
         if let Some(rejected) = &rejected {
@@ -1593,7 +1559,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([9; 16]);
-        install_test_binding(&router, 11, id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 11, id, Instant::now() + circuit_lease(), 1);
         router
             .authorizations()
             .install(11, id, "source-key".into())
@@ -1627,7 +1593,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([11; 16]);
-        install_test_binding(&router, 13, id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 13, id, Instant::now() + circuit_lease(), 1);
         for _ in 0..10_000 {
             assert!(router.refresh_binding(13, id));
         }
@@ -1643,7 +1609,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([12; 16]);
-        install_test_binding(&router, 14, id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 14, id, Instant::now() + circuit_lease(), 1);
 
         assert!(matches!(
             router.renew_binding(14, id, "wrong-source-key", 1),
@@ -1679,8 +1645,14 @@ mod tests {
         );
         let removed_id = CircuitId([13; 16]);
         let retained_id = CircuitId([14; 16]);
-        install_test_binding(&router, 15, removed_id, Instant::now() + CIRCUIT_LEASE, 1);
-        install_test_binding(&router, 16, retained_id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 15, removed_id, Instant::now() + circuit_lease(), 1);
+        install_test_binding(
+            &router,
+            16,
+            retained_id,
+            Instant::now() + circuit_lease(),
+            1,
+        );
         router.closed.write().insert((15, CircuitId([15; 16])));
 
         assert!(router.remove_bindings(15).is_empty());
@@ -2372,11 +2344,6 @@ mod tests {
     }
 
     #[test]
-    fn circuit_id_random_produces_distinct_ids() {
-        assert_ne!(CircuitId::random(), CircuitId::random());
-    }
-
-    #[test]
     fn verify_rejects_source_identity_mismatch() {
         let key = crate::identity::generate();
         let other = crate::identity::generate();
@@ -2456,7 +2423,7 @@ mod tests {
         }
         assert!(matches!(
             table.install(
-                CircuitId::random(),
+                CircuitId([0xff; 16]),
                 TestLink::make("peer", "identity", 9999)
             ),
             Err(CircuitError::Capacity)
@@ -2472,7 +2439,7 @@ mod tests {
         );
         backdate_monotonic_epoch();
         let id = CircuitId([22; 16]);
-        install_test_binding(&router, 20, id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 20, id, Instant::now() + circuit_lease(), 1);
         let notify = router.lease_notify.clone();
         let wake = tokio::spawn(async move {
             tokio::time::timeout(Duration::from_secs(2), notify.notified()).await
@@ -2493,26 +2460,6 @@ mod tests {
         assert!(wake.await.unwrap().is_ok());
     }
 
-    #[tokio::test]
-    async fn replace_paths_swaps_the_manual_path_table() {
-        let router = Router::new(
-            "a",
-            TransitPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
-        );
-        router
-            .replace_paths(BTreeMap::from([(
-                "c".into(),
-                vec![vec!["b".into(), "c".into()]],
-            )]))
-            .await;
-        let paths = router.paths.read().await;
-        assert_eq!(
-            paths.get("c"),
-            Some(&vec![vec!["b".to_owned(), "c".to_owned()]])
-        );
-    }
-
     #[test]
     fn refresh_binding_renews_when_throttle_elapsed_and_rejects_unknown_circuits() {
         backdate_monotonic_epoch();
@@ -2522,7 +2469,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([17; 16]);
-        install_test_binding(&router, 18, id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 18, id, Instant::now() + circuit_lease(), 1);
         assert!(!router.refresh_binding(18, CircuitId([99; 16])));
 
         let now = monotonic_millis();
@@ -2551,7 +2498,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([18; 16]);
-        install_test_binding(&router, 19, id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 19, id, Instant::now() + circuit_lease(), 1);
         let now = monotonic_millis();
         let throttle = lease_refresh_throttle_millis();
         {
@@ -2620,7 +2567,7 @@ mod tests {
             },
         );
         let id = CircuitId([20; 16]);
-        install_test_binding(&router, 23, id, Instant::now() + CIRCUIT_LEASE, 1);
+        install_test_binding(&router, 23, id, Instant::now() + circuit_lease(), 1);
         {
             let mut state = router.binding_state.write();
             state.bindings.get_mut(&(23, id)).unwrap().outgoing = Some(outgoing.clone());

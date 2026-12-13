@@ -633,7 +633,6 @@ fn pmtu_upward_reprobe_due(next: Option<Instant>, now: Instant) -> bool {
     next.is_some_and(|due| now >= due)
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InboundPacketKind {
     Quic,
@@ -644,7 +643,6 @@ pub(crate) enum InboundPacketKind {
 /// RFC-0014's deterministic first-byte demultiplexer. Quinn never sees a
 /// packet with a clear fixed bit, and malformed/non-registered forms are
 /// dropped before they can cause a per-link AEAD attempt.
-#[allow(dead_code)]
 pub(crate) fn classify_inbound_packet(packet: &[u8]) -> InboundPacketKind {
     let Some(&first) = packet.first() else {
         return InboundPacketKind::Drop;
@@ -920,9 +918,6 @@ pub struct Link {
     /// Hash of the peer Ed25519 public key. This is the only peer identifier
     /// carried in protocol messages after the authenticated handshake.
     pub peer_identity: String,
-    /// Authenticated identifier shared by both ends of a QUIC connection.
-    /// It is used by the runtime to converge simultaneous dials to one Link.
-    link_id: String,
     instance: u64,
     lifecycle_token: crate::link::LinkToken,
     carrier_healthy: AtomicBool,
@@ -1938,9 +1933,6 @@ pub struct LinkMetrics {
     pub fec_feedback_retries: u64,
 }
 impl Link {
-    pub fn link_id(&self) -> &str {
-        &self.link_id
-    }
     pub fn instance(&self) -> u64 {
         self.instance
     }
@@ -3322,15 +3314,18 @@ fn install_crypto_provider() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
+#[cfg(test)]
 pub fn endpoint(bind: SocketAddr) -> Result<Endpoint, CarrierError> {
     endpoint_with_link_health(bind, &LinkHealthConfig::default())
 }
+#[cfg(test)]
 pub fn endpoint_with_link_health(
     bind: SocketAddr,
     health: &LinkHealthConfig,
 ) -> Result<Endpoint, CarrierError> {
     endpoint_with_options(CarrierProtocol::Quic, bind, health, None, None)
 }
+#[cfg(test)]
 pub fn endpoint_with_options(
     protocol: CarrierProtocol,
     bind: SocketAddr,
@@ -3477,9 +3472,11 @@ pub(crate) fn set_socket_mark(_: &std::net::UdpSocket, _: u32) -> Result<(), Car
     ))
 }
 
+#[cfg(test)]
 pub fn client_config() -> ClientConfig {
     client_config_with_link_health(&LinkHealthConfig::default())
 }
+#[cfg(test)]
 pub fn client_config_with_link_health(health: &LinkHealthConfig) -> ClientConfig {
     client_config_for(health, CarrierProtocol::Quic, true)
 }
@@ -3547,6 +3544,7 @@ fn transport_config(
     transport
 }
 
+#[cfg(test)]
 pub async fn connect(
     endpoint: &Endpoint,
     remote: SocketAddr,
@@ -3567,6 +3565,7 @@ pub async fn connect(
     )
     .await
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_with_link_health(
     endpoint: &Endpoint,
@@ -3592,6 +3591,7 @@ pub async fn connect_with_link_health(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_with_link_health_and_bare(
     endpoint: &Endpoint,
@@ -3709,7 +3709,6 @@ pub async fn connect_with_link_health_and_bare_and_fec(
     Ok(Link {
         peer: expected_peer.into(),
         peer_identity: node_id(&peer_key),
-        link_id: hello.nonce,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -3822,6 +3821,7 @@ pub async fn connect_with_link_health_and_bare_and_fec(
         forward_receiver: AsyncMutex::new(Some(forward_receiver)),
     })
 }
+#[cfg(test)]
 pub async fn accept(
     endpoint: &Endpoint,
     peers: &BTreeMap<String, crate::config::Peer>,
@@ -3841,6 +3841,7 @@ pub async fn accept(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn accept_with_bare(
     endpoint: &Endpoint,
@@ -3994,7 +3995,6 @@ pub async fn accept_with_bare_and_fec(
     Ok(Link {
         peer: peer_name.clone(),
         peer_identity: hello.identity,
-        link_id: hello.nonce,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -4108,13 +4108,6 @@ pub async fn accept_with_bare_and_fec(
     })
 }
 
-/// Returns whether a newly authenticated connection should replace the
-/// currently registered connection for the same peer. Both endpoints receive
-/// the same authenticated IDs, so this makes simultaneous dials converge
-/// without relying on a node-name ordering.
-pub fn should_replace_link(current_id: &str, candidate_id: &str) -> bool {
-    candidate_id < current_id
-}
 fn signed(id: &str, public_key: &str, nonce: &[u8]) -> Vec<u8> {
     [
         id_bytes(id).expect("identity").as_slice(),
@@ -4491,7 +4484,6 @@ mod tests {
             .await
             .unwrap(),
         );
-        assert!(!link.link_id().is_empty());
         assert!(link.instance() > 0);
         assert!(link.lifecycle_token().is_active());
         link.set_healthy(true);
@@ -4910,13 +4902,6 @@ mod tests {
             accept(&server, &BTreeMap::new(), true, "server", &server_key).await,
             Err(CarrierError::EndpointClosed)
         ));
-    }
-
-    #[test]
-    fn duplicate_link_selection_is_symmetric_and_stable() {
-        assert!(should_replace_link("z-link", "a-link"));
-        assert!(!should_replace_link("a-link", "z-link"));
-        assert!(!should_replace_link("same", "same"));
     }
 
     #[tokio::test]

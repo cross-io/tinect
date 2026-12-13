@@ -8,7 +8,8 @@
 
 use std::{sync::OnceLock, time::Duration};
 
-pub const TEST_TIMING_PROFILE_ENV: &str = "TINECT_TEST_TIMING_PROFILE";
+#[cfg(any(feature = "integration-test-timing", test))]
+const TEST_TIMING_PROFILE_ENV: &str = "TINECT_TEST_TIMING_PROFILE";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimingProfile {

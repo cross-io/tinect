@@ -1,8 +1,6 @@
 //! Strict, bounded binary primitives used by every on-wire codec.
 use thiserror::Error;
 
-pub const MAX_BODY: usize = u16::MAX as usize;
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
     #[error("wire frame is truncated")]

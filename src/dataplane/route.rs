@@ -10,9 +10,7 @@ pub struct SecureRoute {
     pub link: LinkRef,
     pub circuit_id: CircuitId,
     pub data_key: chacha20poly1305::Key,
-    pub destination_key: VerifyingKey,
     pub healthy: Arc<std::sync::atomic::AtomicBool>,
-    pub mtu: u16,
     pub lease_epoch: u64,
     pub send_gate: Arc<std::sync::atomic::AtomicBool>,
     pub send_budget: Arc<AtomicUsize>,
@@ -440,6 +438,7 @@ impl RouteSnapshot {
             .chain(self.domain_bindings.iter().map(|route| &route.binding))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn has_healthy_domain_binding(&self) -> bool {
         !self.direct_domain_routes.is_empty()
             || self
@@ -448,6 +447,7 @@ impl RouteSnapshot {
                 .any(|route| route.binding.healthy.load(Ordering::Relaxed))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn healthy_prefixes(&self) -> impl Iterator<Item = IpNet> + '_ {
         self.bindings
             .iter()
@@ -1193,9 +1193,7 @@ mod tests {
             link: link.clone(),
             circuit_id: CircuitId([id; 16]),
             data_key: chacha20poly1305::Key::from([id; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(healthy)),
-            mtu: 1200,
             lease_epoch: u64::from(id),
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -1317,9 +1315,7 @@ mod tests {
             link,
             circuit_id: CircuitId([31; 16]),
             data_key: chacha20poly1305::Key::from([31; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -1346,9 +1342,7 @@ mod tests {
             link: link.clone(),
             circuit_id: CircuitId([32; 16]),
             data_key: chacha20poly1305::Key::from([32; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -1403,9 +1397,7 @@ mod tests {
             link: link.clone(),
             circuit_id: CircuitId([id; 16]),
             data_key: chacha20poly1305::Key::from([id; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: u64::from(id),
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),

@@ -12,7 +12,7 @@ use crate::{
     topology::Topology,
 };
 use crate::{circuit::CircuitId, crypto, identity::encode_public};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use ipnet::IpNet;
 use std::sync::{
     Arc,
@@ -36,13 +36,14 @@ mod relay;
 mod route;
 
 pub use circuit_open::{
-    ActiveCircuit, CircuitOpenManager, CommitError, InboundDispatch, MigrationReadiness,
-    OpenAttempt, OpenAttemptInput, OpenResult, SessionManager, WorkerClaim,
-    should_report_circuit_broken_feedback,
+    ActiveCircuit, CircuitOpenManager, InboundDispatch, MigrationReadiness, OpenAttemptInput,
+    OpenResult, SessionManager, should_report_circuit_broken_feedback,
 };
 use circuit_open::{CIRCUIT_BROKEN_FEEDBACK_ATTEMPTS, SecureReceiveContext};
 #[cfg(test)]
-use circuit_open::{MAX_CIRCUIT_BROKEN_FEEDBACKS, circuit_broken_feedback_ttl};
+use circuit_open::{
+    CommitError, MAX_CIRCUIT_BROKEN_FEEDBACKS, OpenAttempt, circuit_broken_feedback_ttl,
+};
 pub use route::{CircuitDnsClient, RouteSnapshot, SecureRoute};
 use route::{
     DNS_RESPONSE_CHUNK, DomainResolutionCandidate, RouteSelection, decode_dns_query,
@@ -56,14 +57,13 @@ use route::{
 
 pub use egress::{EgressPolicy, SourceAddressPolicy};
 use packet::clamp_mss_if_enabled;
-#[cfg(test)]
-use packet::tcp_checksum;
 pub use packet::{
-    PacketMeta, build_ptb_for_oversize, clamp_tcp_mss, direct_eligible, inspect_ip_destination,
-    inspect_ip_source, inspect_ipv4_flow, inspect_packet, packet_dscp, segment_tcp_gso,
-    set_packet_dscp,
+    build_ptb_for_oversize, direct_eligible, inspect_ip_destination, inspect_ip_source,
+    inspect_ipv4_flow, inspect_packet, packet_dscp, segment_tcp_gso, set_packet_dscp,
 };
-pub use relay::{relay_once, relay_once_with_feedback};
+#[cfg(test)]
+use packet::{clamp_tcp_mss, tcp_checksum};
+pub use relay::relay_once_with_feedback;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
@@ -905,23 +905,14 @@ impl DirectEgress {
 
 const MAX_DIRECT_FALLBACK_FLOWS: usize = 65_536;
 
-/// Per-link TUN output limits. Kept together because both values govern the
-/// same packet mutation-and-size check at the data-plane boundary.
-#[derive(Clone, Copy)]
-pub struct TunLinkOptions {
-    pub mtu: u16,
-    pub clamp_mss: bool,
-}
-
-/// See `crypto` for the authenticated ephemeral-key frame layout.
-pub const SECURE_FRAME_OVERHEAD: usize = crypto::FRAME_OVERHEAD;
-
 /// Owns a mutable set of source-side route bindings. Replacing bindings is
 /// used after a QUIC reconnect so new flows never keep a closed Link.
 pub struct TunRouter {
     routes: Arc<RwLock<Arc<RouteSnapshot>>>,
     receiver_tx: mpsc::UnboundedSender<Arc<Link>>,
+    #[cfg(test)]
     cancellation: CancellationToken,
+    #[cfg(test)]
     sessions: SessionManager,
 }
 
@@ -943,15 +934,13 @@ impl TunRouter {
     }
 
     /// Stop all router workers and discard cryptographic state that is scoped
-    /// to the daemon lifetime. This is safe to call more than once.
+    /// to the daemon lifetime. This is safe to call more than once. Tests only:
+    /// the daemon stops these workers through its supervisor token.
+    #[cfg(test)]
     pub async fn shutdown(&self) {
         self.cancellation.cancel();
         self.sessions.clear().await;
     }
-}
-
-pub fn frame_fits_current_budget(frame_len: usize, physical_budget: usize) -> bool {
-    frame_len.saturating_add(crate::physical::FORWARD_OVERHEAD) <= physical_budget
 }
 
 /// Check a complete user payload against the normalized end-to-end capacity.
@@ -1974,6 +1963,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     let receiver_identity = inbound.identity;
     let receiver_relay_labels = inbound.relay_labels;
     let receiver_authorizations = inbound.authorizations;
+    #[cfg(test)]
     let router_sessions = inbound.sessions.clone();
     let receiver_sessions = inbound.sessions;
     let receiver_circuit_router = inbound.circuit_router;
@@ -2020,7 +2010,9 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     TunRouter {
         routes,
         receiver_tx,
+        #[cfg(test)]
         cancellation,
+        #[cfg(test)]
         sessions: router_sessions,
     }
 }
@@ -4269,7 +4261,7 @@ mod path_mtu_tests {
     use super::FakeIpMode;
     use super::{
         CircuitDnsClient, DirectEgress, QueuedSecurePacket, RouteSnapshot, SecureRoute, TunRouter,
-        apply_topology, apply_topology_snapshot, encode_dns_response, frame_fits_current_budget,
+        apply_topology, apply_topology_snapshot, encode_dns_response,
         is_transient_datagram_backpressure, resolve_overlay_dns, run_secure_sender_worker,
         secure_sender_rejection, send_circuit_broken_feedback, source_send_rejection,
         user_packet_fits_current_budget,
@@ -4279,7 +4271,6 @@ mod path_mtu_tests {
     use crate::carrier::Link;
     use crate::circuit::CircuitId;
     use crate::link::LinkError;
-    use crate::physical::FORWARD_OVERHEAD;
     #[cfg(target_os = "linux")]
     use crate::platform;
     use crate::{carrier, config, crypto, identity};
@@ -4459,12 +4450,6 @@ mod path_mtu_tests {
             send_gate,
             send_budget,
         }
-    }
-
-    #[test]
-    fn relay_guard_accounts_for_physical_forward_overhead() {
-        assert!(frame_fits_current_budget(1200 - FORWARD_OVERHEAD, 1200));
-        assert!(!frame_fits_current_budget(1201 - FORWARD_OVERHEAD, 1200));
     }
 
     #[test]
@@ -4945,9 +4930,7 @@ mod path_mtu_tests {
             link: link.clone(),
             circuit_id: CircuitId([113; 16]),
             data_key: chacha20poly1305::Key::from([114; 32]),
-            destination_key: identity::generate().verifying_key(),
             healthy: Arc::new(AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),
@@ -5448,7 +5431,6 @@ mod path_mtu_tests {
             cancellation: CancellationToken::new(),
             sessions: crate::dataplane::SessionManager::default(),
         };
-        let route_key = identity::generate();
         let prefix = "192.0.2.0/24".parse().unwrap();
         let secure_route = SecureRoute {
             prefix,
@@ -5457,9 +5439,7 @@ mod path_mtu_tests {
             link: link.clone(),
             circuit_id: CircuitId([97; 16]),
             data_key: chacha20poly1305::Key::from([98; 32]),
-            destination_key: route_key.verifying_key(),
             healthy: Arc::new(AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),

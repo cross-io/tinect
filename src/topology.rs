@@ -407,6 +407,7 @@ impl Topology {
             })
     }
 
+    #[cfg(test)]
     pub fn capacity_generation(&self, from: &str, to: &str) -> u64 {
         self.capacity_generations
             .get(&(from.to_owned(), to.to_owned()))
@@ -429,6 +430,7 @@ impl Topology {
     }
 
     /// A deterministic Graphviz view suitable for `tinect topology | dot`.
+    #[cfg(test)]
     pub fn dot(&self, now: u64) -> String {
         self.dot_with_names(now, |_| None)
     }

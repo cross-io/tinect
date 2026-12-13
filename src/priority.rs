@@ -219,6 +219,7 @@ impl Admission {
 
     /// Select and consume one local admission. This is intentionally a queue
     /// decision, not a permit held across a carrier await.
+    #[cfg(test)]
     pub fn admit_next(&mut self) -> Option<PriorityClass> {
         self.admit_next_entry().map(|(class, _)| class)
     }

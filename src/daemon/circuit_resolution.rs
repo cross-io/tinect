@@ -317,7 +317,6 @@ pub(crate) mod tests {
             renewal_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             path,
             route_overrides: Vec::new(),
-            path_inner_mtu: 1200,
             circuit_ceiling: 1200,
             configured_inner_mtu: 1200,
             capacity_vector: crate::reconcile::CapacityVector::default(),
@@ -371,7 +370,6 @@ pub(crate) mod tests {
             renewal_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             path: vec!["source".into(), "relay".into(), "exit".into()],
             route_overrides: Vec::new(),
-            path_inner_mtu: 1200,
             circuit_ceiling: 1200,
             configured_inner_mtu: 1200,
             capacity_vector: crate::reconcile::CapacityVector {

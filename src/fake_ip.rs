@@ -15,7 +15,6 @@ use hickory_proto::{
         rdata::{A, AAAA},
     },
 };
-use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
@@ -103,6 +102,7 @@ pub fn fake_ip_envelope_len(fake_destination: IpAddr) -> usize {
 ///
 /// The TUN MTU is shared by ordinary and FakeIP traffic, so a node with
 /// domain routes must reserve the largest enabled address form globally.
+#[cfg(any(target_os = "linux", test))]
 pub fn max_fake_ip_envelope_len(disable_ipv6: bool) -> usize {
     if disable_ipv6 {
         fake_ip_envelope_len(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
@@ -325,7 +325,8 @@ impl FakeIpRuntime {
         })
     }
 
-    pub fn fake_prefixes(&self) -> Vec<IpNet> {
+    #[cfg(any(target_os = "linux", test))]
+    pub fn fake_prefixes(&self) -> Vec<ipnet::IpNet> {
         let mut result = vec![self.config.ipv4_pool];
         if !self.config.disable_ipv6 {
             result.push(self.config.ipv6_pool);
@@ -333,13 +334,9 @@ impl FakeIpRuntime {
         result
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn max_envelope_len(&self) -> usize {
         max_fake_ip_envelope_len(self.config.disable_ipv6)
-    }
-
-    pub fn is_fake_destination(&self, packet: &[u8]) -> bool {
-        packet_addresses(packet)
-            .is_some_and(|(_, destination)| self.contains_fake_address(destination))
     }
 
     pub fn contains_fake_address(&self, address: IpAddr) -> bool {
@@ -2318,14 +2315,6 @@ mod tests {
         assert_eq!(v6_runtime.fake_prefixes().len(), 2);
         assert_eq!(v6_runtime.max_envelope_len(), 18);
         assert!(v6_runtime.contains_fake_address("fd74:696e:6563:7400::9".parse().unwrap()));
-        let mut packet = vec![0u8; 24];
-        packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&24u16.to_be_bytes());
-        packet[9] = 17;
-        packet[12..16].copy_from_slice(&[10, 64, 0, 1]);
-        packet[16..20].copy_from_slice(&[198, 18, 0, 9]);
-        assert!(v6_runtime.is_fake_destination(&packet));
-        assert!(!v6_runtime.is_fake_destination(&[0, 1, 2]));
 
         let v4_only = runtime();
         assert_eq!(

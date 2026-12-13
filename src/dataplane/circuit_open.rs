@@ -91,9 +91,6 @@ pub struct ActiveCircuit {
     /// metadata, not a route-snapshot cache, so a migration cannot make a
     /// previous path's policy disappear before the replacement commits.
     pub route_overrides: Vec<crate::config::RouteOverride>,
-    /// Upper bound carried by the OPEN that established this circuit. Route
-    /// refreshes must not grow beyond this live-circuit bound.
-    pub path_inner_mtu: u16,
     pub circuit_ceiling: u16,
     pub configured_inner_mtu: u16,
     pub capacity_vector: CapacityVector,
@@ -465,6 +462,7 @@ impl CircuitOpenManager {
             .get(&circuit_id)
             .is_some_and(|instance| *instance == link_instance)
     }
+    #[cfg(test)]
     pub async fn activate(
         &self,
         destination: String,
@@ -488,7 +486,6 @@ impl CircuitOpenManager {
             link_instance,
             renewal_counter: Arc::new(AtomicU64::new(0)),
             path,
-            path_inner_mtu,
             circuit_ceiling: path_inner_mtu,
             configured_inner_mtu: path_inner_mtu,
             capacity_vector: CapacityVector::default(),
@@ -522,6 +519,7 @@ impl CircuitOpenManager {
 
     /// Publish the resolver's current guard before starting or completing an
     /// OPEN.  A capacity-only update must leave the identity unchanged.
+    #[cfg(test)]
     pub async fn set_desired_guard(
         &self,
         destination: impl Into<String>,
@@ -596,6 +594,7 @@ impl CircuitOpenManager {
             })
     }
 
+    #[cfg(test)]
     pub async fn begin_attempt(
         &self,
         destination: impl Into<String>,
@@ -644,6 +643,7 @@ impl CircuitOpenManager {
         self.desired.config_generation.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn bump_config_generation(&self) -> u64 {
         self.desired
             .config_generation
@@ -858,7 +858,6 @@ impl CircuitOpenManager {
             renewal_counter: Arc::new(AtomicU64::new(0)),
             path,
             route_overrides: attempt.route_overrides.clone(),
-            path_inner_mtu: circuit_ceiling,
             circuit_ceiling,
             configured_inner_mtu: circuit_ceiling,
             capacity_vector,
@@ -874,6 +873,7 @@ impl CircuitOpenManager {
         Ok(lease)
     }
 
+    #[cfg(test)]
     pub async fn update_active_budget(
         &self,
         destination: &str,
@@ -891,6 +891,7 @@ impl CircuitOpenManager {
         .await
     }
 
+    #[cfg(test)]
     pub async fn update_active_budget_with_vector(
         &self,
         destination: &str,
@@ -1141,6 +1142,7 @@ impl CircuitOpenManager {
             entry.last_error = Some(error.into());
         }
     }
+    #[cfg(test)]
     pub async fn migration_overdue(
         &self,
         destination: &str,
@@ -1188,6 +1190,7 @@ impl CircuitOpenManager {
         self.clear_migration(&destination).await;
         true
     }
+    #[cfg(test)]
     pub async fn active_for(
         &self,
         destination: &str,
@@ -1201,6 +1204,7 @@ impl CircuitOpenManager {
             .filter(|active| active.link_instance == link_instance)
             .map(|active| (active.circuit_id, active.data_key))
     }
+    #[cfg(test)]
     pub async fn active_path_inner_mtu(
         &self,
         destination: &str,
@@ -1214,6 +1218,7 @@ impl CircuitOpenManager {
             .filter(|active| active.link_instance == link_instance)
             .map(|active| active.send_budget.load(Ordering::Acquire) as u16)
     }
+    #[cfg(test)]
     pub async fn active_send_context(
         &self,
         destination: &str,
@@ -1379,6 +1384,7 @@ impl SessionManager {
             sessions.remove(circuit_id);
         }
     }
+    #[cfg(test)]
     pub async fn clear(&self) {
         for shard in self.receivers.iter() {
             shard.lock().await.clear();

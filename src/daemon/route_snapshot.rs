@@ -66,9 +66,9 @@ pub(crate) async fn build_route_snapshot(
         let Some(peer) = c.peers.get(&candidate.node) else {
             continue;
         };
-        let Ok(destination_key) = identity::decode_public(&peer.public_key) else {
+        if identity::decode_public(&peer.public_key).is_err() {
             continue;
-        };
+        }
         let Some(active) = active_circuits.get(&candidate.node) else {
             continue;
         };
@@ -124,8 +124,6 @@ pub(crate) async fn build_route_snapshot(
         let lease_epoch = current.lease_epoch;
         let send_gate = current.send_gate.clone();
         let send_budget = current.send_budget.clone();
-        let mtu = u16::try_from(send_budget.load(std::sync::atomic::Ordering::Acquire))
-            .unwrap_or(u16::MAX);
         let secure = dataplane::SecureRoute {
             prefix,
             exit: candidate.node.clone(),
@@ -133,9 +131,7 @@ pub(crate) async fn build_route_snapshot(
             link: link.clone(),
             circuit_id: current.circuit_id,
             data_key: current.data_key,
-            destination_key,
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(link.is_healthy())),
-            mtu,
             lease_epoch,
             send_gate,
             send_budget,

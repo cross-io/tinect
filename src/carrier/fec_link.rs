@@ -13,15 +13,18 @@ use std::{
 };
 use tokio::sync::Notify;
 
+/// Per-Link FEC state behind three locks, none ever held while taking
+/// another:
+/// - `encoder` is held across a whole source or tail batch, sends included,
+///   so symbols leave in sequence order and a failed send is undone before
+///   any other symbol is numbered;
+/// - `receiver` is taken once per received symbol and per ready-queue access;
+/// - `health` serializes report-driven degradation hysteresis.
 pub(super) struct FecLink {
     pub(super) enabled: bool,
     pub(super) rate_cap_milli: u16,
-    pub(super) receive_lock: Mutex<()>,
-    pub(super) send_lock: Mutex<()>,
-    pub(super) sender: Mutex<crate::fec::WindowEncoder>,
-    pub(super) decoder: Mutex<crate::fec::WindowDecoder>,
-    pub(super) estimator: Mutex<crate::fec::LossEstimator>,
-    pub(super) repair_admission: Mutex<RepairAdmission>,
+    encoder: Mutex<crate::fec::WindowEncoder>,
+    receiver: Mutex<FecReceiver>,
     pub(super) feedback_notify: Arc<Notify>,
     pub(super) tail_notify: Arc<Notify>,
     pub(super) recovery_notify: Arc<Notify>,
@@ -113,6 +116,14 @@ impl RepairAdmission {
     }
 }
 
+struct FecReceiver {
+    decoder: crate::fec::WindowDecoder,
+    estimator: crate::fec::LossEstimator,
+    admission: RepairAdmission,
+    /// Delivered frames waiting for the Link's sole physical receiver.
+    ready: VecDeque<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub(super) enum RepairReceive {
     Accepted(crate::fec::Delivery),
@@ -125,12 +136,13 @@ impl FecLink {
         Self {
             enabled: rate_milli != 0,
             rate_cap_milli: rate_milli.min(crate::fec::MAX_RATE_MILLI),
-            receive_lock: Mutex::new(()),
-            send_lock: Mutex::new(()),
-            sender: Mutex::new(crate::fec::WindowEncoder::new(rate_milli)),
-            decoder: Mutex::new(crate::fec::WindowDecoder::new()),
-            estimator: Mutex::new(crate::fec::LossEstimator::default()),
-            repair_admission: Mutex::new(RepairAdmission::new(rate_milli)),
+            encoder: Mutex::new(crate::fec::WindowEncoder::new(rate_milli)),
+            receiver: Mutex::new(FecReceiver {
+                decoder: crate::fec::WindowDecoder::new(),
+                estimator: crate::fec::LossEstimator::default(),
+                admission: RepairAdmission::new(rate_milli),
+                ready: VecDeque::new(),
+            }),
             feedback_notify: Arc::new(Notify::new()),
             tail_notify: Arc::new(Notify::new()),
             recovery_notify: Arc::new(Notify::new()),
@@ -159,7 +171,7 @@ impl FecLink {
         frame: &[u8],
     ) -> Result<(crate::fec::SourceSymbol, Vec<crate::fec::RepairSymbol>), crate::fec::FecError>
     {
-        self.sender.lock().push(frame)
+        self.encoder.lock().push(frame)
     }
 
     pub(super) fn send_source_batch(
@@ -168,17 +180,13 @@ impl FecLink {
         send_source: impl FnOnce(crate::fec::SourceSymbol) -> Result<(), CarrierError>,
         mut send_repair: impl FnMut(crate::fec::RepairSymbol) -> Result<(), CarrierError>,
     ) -> Result<(), CarrierError> {
-        let _send_guard = self.send_lock.lock();
-        let mut sender = self.sender.lock();
-        let previous = sender.clone();
-        let (source, repairs) = sender
-            .push(frame)
+        let mut encoder = self.encoder.lock();
+        let (source, prepared) = encoder
+            .prepare(frame)
             .map_err(|error| CarrierError::Protocol(format!("FEC source: {error:?}")))?;
         let source_transmission_sequence = source.transmission_sequence;
-        if let Err(error) = send_source(source) {
-            *sender = previous;
-            return Err(error);
-        }
+        send_source(source)?;
+        let repairs = encoder.commit(prepared);
         self.last_source_millis
             .store(monotonic_millis(), Ordering::Release);
         self.tail_generation.fetch_add(1, Ordering::Release);
@@ -190,7 +198,7 @@ impl FecLink {
             match send_repair(repair) {
                 Ok(()) => sent_repairs += 1,
                 Err(error) => {
-                    sender.rollback_unsent_repairs(
+                    encoder.rollback_unsent_repairs(
                         source_transmission_sequence,
                         sent_repairs,
                         total_repairs,
@@ -209,16 +217,15 @@ impl FecLink {
         &self,
         mut send_repair: impl FnMut(crate::fec::RepairSymbol) -> Result<(), CarrierError>,
     ) -> Result<(), CarrierError> {
-        let _send_guard = self.send_lock.lock();
+        let mut encoder = self.encoder.lock();
         if !self.tail_idle() {
             return Ok(());
         }
-        let mut sender = self.sender.lock();
-        let repairs = sender.flush_tail();
+        let repairs = encoder.flush_tail();
         let Some(first_repair_sequence) =
             repairs.first().map(|repair| repair.transmission_sequence)
         else {
-            sender.finish_tail();
+            encoder.finish_tail();
             self.tail_pending.store(false, Ordering::Release);
             return Ok(());
         };
@@ -229,10 +236,10 @@ impl FecLink {
                 Ok(()) => sent_repairs += 1,
                 Err(error) => {
                     let unsent_repairs = total_repairs.saturating_sub(sent_repairs);
-                    sender.truncate_transmission_sequence(
+                    encoder.truncate_transmission_sequence(
                         first_repair_sequence.wrapping_add(sent_repairs as u32),
                     );
-                    sender.restore_tail_repairs(unsent_repairs);
+                    encoder.restore_tail_repairs(unsent_repairs);
                     self.tail_pending.store(true, Ordering::Release);
                     // Local backpressure keeps the burst open; the tail worker
                     // retries the restored budget with bounded backoff.
@@ -243,7 +250,7 @@ impl FecLink {
                 }
             }
         }
-        sender.finish_tail();
+        encoder.finish_tail();
         self.tail_pending.store(false, Ordering::Release);
         Ok(())
     }
@@ -267,10 +274,10 @@ impl FecLink {
         esi: u32,
         frame: &[u8],
     ) -> Result<crate::fec::Delivery, crate::fec::FecError> {
-        let _receive_guard = self.receive_lock.lock();
-        let delivery = self.decoder.lock().source(esi, frame)?;
-        self.estimator.lock().observe(transmission_sequence);
-        self.repair_admission.lock().observe_source(esi);
+        let mut receiver = self.receiver.lock();
+        let delivery = receiver.decoder.source(esi, frame)?;
+        receiver.estimator.observe(transmission_sequence);
+        receiver.admission.observe_source(esi);
         self.feedback_notify.notify_one();
         Ok(delivery)
     }
@@ -291,57 +298,66 @@ impl FecLink {
             return Err(crate::fec::FecError::RepairVectorTooLarge);
         }
         let end_esi = first_esi.wrapping_add(u32::from(symbol_count).saturating_sub(1));
-        let _receive_guard = self.receive_lock.lock();
-        let window_admissible = self
+        let mut receiver = self.receiver.lock();
+        let receiver = &mut *receiver;
+        if !receiver
             .decoder
-            .lock()
-            .repair_window_admissible(first_esi, symbol_count)?;
-        if !window_admissible {
-            self.estimator.lock().observe(transmission_sequence);
+            .repair_window_admissible(first_esi, symbol_count)?
+        {
+            receiver.estimator.observe(transmission_sequence);
             self.feedback_notify.notify_one();
             return Ok(RepairReceive::Discarded);
         }
-
-        let candidate = {
-            let admission = self.repair_admission.lock();
-            let mut candidate = admission.clone();
-            if !candidate.admit_repair(end_esi) {
-                self.estimator.lock().observe(transmission_sequence);
-                self.feedback_notify.notify_one();
-                return Ok(RepairReceive::RateLimited);
-            }
-            candidate
-        };
-        let delivery = self
+        let mut admission = receiver.admission.clone();
+        if !admission.admit_repair(end_esi) {
+            receiver.estimator.observe(transmission_sequence);
+            self.feedback_notify.notify_one();
+            return Ok(RepairReceive::RateLimited);
+        }
+        let delivery = receiver
             .decoder
-            .lock()
             .repair(rid, first_esi, symbol_count, vector)?;
         if !delivery.discarded {
-            *self.repair_admission.lock() = candidate;
+            receiver.admission = admission;
         }
-        self.estimator.lock().observe(transmission_sequence);
+        receiver.estimator.observe(transmission_sequence);
         self.feedback_notify.notify_one();
         Ok(RepairReceive::Accepted(delivery))
     }
 
     pub(super) fn reordered(&self) -> u64 {
-        self.estimator.lock().reordered()
+        self.receiver.lock().estimator.reordered()
+    }
+
+    /// Queue delivered frames for the physical receiver and return how many
+    /// the bound dropped.
+    pub(super) fn push_ready(&self, frames: impl IntoIterator<Item = Vec<u8>>) -> usize {
+        enqueue_bounded_fec_frames(&mut self.receiver.lock().ready, frames)
+    }
+
+    pub(super) fn pop_ready(&self) -> Option<Vec<u8>> {
+        self.receiver.lock().ready.pop_front()
+    }
+
+    pub(super) fn repair_rate_milli(&self) -> u16 {
+        self.encoder.lock().rate_milli()
     }
 
     pub(super) fn loss_metrics(&self) -> (u64, u64) {
-        self.estimator
+        self.receiver
             .lock()
+            .estimator
             .latest_report()
             .map(|report| (u64::from(report.loss_ppm), u64::from(report.samples)))
             .unwrap_or_default()
     }
 
     pub(super) fn take_report(&self) -> Option<crate::fec::FecReport> {
-        self.estimator.lock().take_report()
+        self.receiver.lock().estimator.take_report()
     }
 
     pub(super) fn requeue_report(&self, report: crate::fec::FecReport) {
-        self.estimator.lock().requeue_report(report);
+        self.receiver.lock().estimator.requeue_report(report);
     }
 
     pub(super) fn feedback_notified(&self) -> &Notify {
@@ -368,9 +384,9 @@ impl FecLink {
         else {
             return health;
         };
-        let mut sender = self.sender.lock();
-        let rate = crate::fec::slew_rate_milli(sender.rate_milli(), target, self.rate_cap_milli);
-        sender.set_rate_milli(rate);
+        let mut encoder = self.encoder.lock();
+        let rate = crate::fec::slew_rate_milli(encoder.rate_milli(), target, self.rate_cap_milli);
+        encoder.set_rate_milli(rate);
         health
     }
 
@@ -420,7 +436,7 @@ impl FecLink {
     }
 }
 
-pub(super) fn enqueue_bounded_fec_frames(
+fn enqueue_bounded_fec_frames(
     queue: &mut VecDeque<Vec<u8>>,
     frames: impl IntoIterator<Item = Vec<u8>>,
 ) -> usize {
@@ -613,7 +629,7 @@ mod tests {
         assert_eq!(sender.apply_report(report(2)), FecReportHealth::Unchanged);
         assert!(!sender.is_data_degraded());
         assert_eq!(sender.apply_report(report(3)), FecReportHealth::Degraded);
-        assert_eq!(sender.sender.lock().rate_milli(), 1_000);
+        assert_eq!(sender.encoder.lock().rate_milli(), 1_000);
         assert!(sender.is_data_degraded());
 
         let valid = |report_id| crate::fec::FecReport {
@@ -725,12 +741,13 @@ mod tests {
                 )
                 .unwrap();
             assert!(
-                sender.sender.lock().credit_milli_for_test() <= crate::fec::MAX_REPAIR_CREDIT_MILLI
+                sender.encoder.lock().credit_milli_for_test()
+                    <= crate::fec::MAX_REPAIR_CREDIT_MILLI
             );
         }
 
         assert_eq!(
-            sender.sender.lock().credit_milli_for_test(),
+            sender.encoder.lock().credit_milli_for_test(),
             crate::fec::MAX_REPAIR_CREDIT_MILLI
         );
     }
@@ -936,14 +953,14 @@ mod tests {
     #[test]
     fn rate_limited_repair_never_enters_decoder() {
         let receiver = FecLink::new(750);
-        let before = receiver.repair_admission.lock().clone();
+        let before = receiver.receiver.lock().admission.clone();
         assert!(matches!(
             receiver
                 .receive_repair(0, 1, 0, 1, &[0; crate::crypto::FRAME_OVERHEAD + 2])
                 .unwrap(),
             RepairReceive::RateLimited
         ));
-        let after = receiver.repair_admission.lock().clone();
+        let after = receiver.receiver.lock().admission.clone();
         assert_eq!(before, after);
         let delivery = receiver
             .receive_source(1, 0, &[1; crate::crypto::FRAME_OVERHEAD + 3])
@@ -957,7 +974,7 @@ mod tests {
         receiver
             .receive_source(0, 0, &[1; crate::crypto::FRAME_OVERHEAD + 3])
             .unwrap();
-        let before = receiver.repair_admission.lock().clone();
+        let before = receiver.receiver.lock().admission.clone();
         assert!(matches!(
             receiver.receive_repair(
                 1,
@@ -971,7 +988,7 @@ mod tests {
                 ..
             }))
         ));
-        let after = receiver.repair_admission.lock().clone();
+        let after = receiver.receiver.lock().admission.clone();
         assert_eq!(before, after);
     }
 
@@ -988,14 +1005,14 @@ mod tests {
                 &[2; crate::crypto::FRAME_OVERHEAD + 3],
             )
             .unwrap();
-        let before = receiver.repair_admission.lock().clone();
+        let before = receiver.receiver.lock().admission.clone();
         assert!(matches!(
             receiver
                 .receive_repair(2, 1, 0, 1, &[0; crate::crypto::FRAME_OVERHEAD + 2])
                 .unwrap(),
             RepairReceive::Discarded
         ));
-        let after = receiver.repair_admission.lock().clone();
+        let after = receiver.receiver.lock().admission.clone();
         assert_eq!(before, after);
     }
 
@@ -1009,7 +1026,7 @@ mod tests {
         receiver
             .receive_source(source.transmission_sequence, source.esi, &source.frame)
             .unwrap();
-        let before = receiver.repair_admission.lock().clone();
+        let before = receiver.receiver.lock().admission.clone();
         assert!(matches!(
             receiver
                 .receive_repair(
@@ -1025,7 +1042,7 @@ mod tests {
                 ..
             })
         ));
-        let after = receiver.repair_admission.lock().clone();
+        let after = receiver.receiver.lock().admission.clone();
         assert_eq!(before, after);
     }
 

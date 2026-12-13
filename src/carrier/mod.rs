@@ -26,7 +26,7 @@ use self::{
     fec_link::{
         FEC_FEEDBACK_RETRY_INITIAL, FEC_FEEDBACK_RETRY_MAX, FEC_RECOVERY_PROBE_BATCH_SIZE,
         FEC_RECOVERY_PROBE_INTERVAL, FEC_TAIL_IDLE_DELAY, FEC_TAIL_RETRY_INITIAL,
-        FEC_TAIL_RETRY_MAX, FecLink, RepairReceive, enqueue_bounded_fec_frames,
+        FEC_TAIL_RETRY_MAX, FecLink, RepairReceive,
     },
     handshake::{Handshake, ReceiveId},
     pmtu::{BarePmtu, QuicCapacity},
@@ -41,7 +41,7 @@ use crate::{
 use ed25519_dalek::VerifyingKey;
 use quinn::Connection;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet},
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -146,7 +146,6 @@ pub struct Link {
     capacity_events: broadcast::Sender<LinkCapacityChanged>,
     counters: LinkCounters,
     fec: FecLink,
-    fec_ready: AsyncMutex<VecDeque<Vec<u8>>>,
     physical: PhysicalSession,
     priority: priority::Gate,
     s0_stream_writers: Semaphore,
@@ -283,7 +282,6 @@ impl Link {
             capacity_events,
             counters: LinkCounters::default(),
             fec: FecLink::new(handshake.repair_rate),
-            fec_ready: AsyncMutex::new(VecDeque::new()),
             physical: handshake.physical,
             priority: handshake.priority,
             s0_stream_writers: Semaphore::new(8),
@@ -321,7 +319,7 @@ impl Link {
         self.fec.enabled
     }
     pub fn fec_repair_rate_milli(&self) -> u16 {
-        self.fec.sender.lock().rate_milli()
+        self.fec.repair_rate_milli()
     }
     pub fn take_fec_report(&self) -> Option<crate::fec::FecReport> {
         if self.fec.enabled {
@@ -587,11 +585,8 @@ impl Link {
         self.counters.rx_bytes.add(packet.len() as u64);
         Ok(packet)
     }
-    async fn enqueue_fec_frames(&self, frames: impl IntoIterator<Item = Vec<u8>>) {
-        let dropped = {
-            let mut queue = self.fec_ready.lock().await;
-            enqueue_bounded_fec_frames(&mut queue, frames)
-        };
+    fn enqueue_fec_frames(&self, frames: impl IntoIterator<Item = Vec<u8>>) {
+        let dropped = self.fec.push_ready(frames);
         if dropped != 0 {
             self.record_forward_queue_drop(dropped as u64);
         }
@@ -602,7 +597,10 @@ impl Link {
     /// returned to the caller so a forged frame cannot stop its receiver.
     pub async fn recv_physical(&self) -> Result<PhysicalPayload, CarrierError> {
         loop {
-            if let Some(frame) = self.fec_ready.lock().await.pop_front() {
+            // Only FEC deliveries fill the ready queue.
+            if self.fec.enabled
+                && let Some(frame) = self.fec.pop_ready()
+            {
                 return Ok(PhysicalPayload::Forward(frame));
             }
             let (opened, bare) = match &self.carrier {
@@ -696,14 +694,13 @@ impl Link {
                                     self.counters.fec_reordered.set(self.fec.reordered());
                                     self.enqueue_fec_frames(
                                         delivery.frames.into_iter().map(|item| item.frame),
-                                    )
-                                    .await;
+                                    );
                                 }
                                 Err(_) => {
                                     self.counters.fec_invalid.inc();
                                 }
                             }
-                            if let Some(frame) = self.fec_ready.lock().await.pop_front() {
+                            if let Some(frame) = self.fec.pop_ready() {
                                 return Ok(PhysicalPayload::Forward(frame));
                             }
                             continue;
@@ -732,8 +729,7 @@ impl Link {
                                     self.counters.fec_reordered.set(self.fec.reordered());
                                     self.enqueue_fec_frames(
                                         delivery.frames.into_iter().map(|item| item.frame),
-                                    )
-                                    .await;
+                                    );
                                 }
                                 Ok(RepairReceive::Discarded) => {
                                     self.counters.fec_discarded.inc();
@@ -747,7 +743,7 @@ impl Link {
                                     self.counters.fec_invalid.inc();
                                 }
                             }
-                            if let Some(frame) = self.fec_ready.lock().await.pop_front() {
+                            if let Some(frame) = self.fec.pop_ready() {
                                 return Ok(PhysicalPayload::Forward(frame));
                             }
                             continue;
@@ -1291,11 +1287,7 @@ mod tests {
             .unwrap();
         let accepted = Arc::new(server_task.await.unwrap());
         let queued_fec = vec![0x4c; crate::crypto::FRAME_OVERHEAD + 2];
-        accepted
-            .fec_ready
-            .lock()
-            .await
-            .push_back(queued_fec.clone());
+        accepted.fec.push_ready([queued_fec.clone()]);
         assert_eq!(
             accepted.recv_physical().await.unwrap(),
             PhysicalPayload::Forward(queued_fec)
@@ -1691,8 +1683,7 @@ mod tests {
         assert!(link.metrics().forward_queue_drops >= 1);
 
         // The recovered-frames queue is bounded and reports its drops.
-        link.enqueue_fec_frames((0..FEC_READY_CAPACITY + 10).map(|value| vec![value as u8; 4]))
-            .await;
+        link.enqueue_fec_frames((0..FEC_READY_CAPACITY + 10).map(|value| vec![value as u8; 4]));
         assert!(link.metrics().forward_queue_drops >= 11);
 
         // Direct datagram sends enforce the wire budget before hitting QUIC.
@@ -2255,9 +2246,8 @@ mod tests {
 
     #[tokio::test]
     async fn queued_fec_frames_are_delivered_before_carrier_reads() {
-        let (link, accepted) = full_quic_link_pair(0).await;
-        link.enqueue_fec_frames(vec![vec![1, 2, 3], vec![4, 5, 6]])
-            .await;
+        let (link, accepted) = full_quic_link_pair(1_000).await;
+        link.enqueue_fec_frames(vec![vec![1, 2, 3], vec![4, 5, 6]]);
         for expected in [vec![1, 2, 3], vec![4, 5, 6]] {
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(2), link.recv_physical())

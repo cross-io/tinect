@@ -723,7 +723,8 @@ impl RouteSnapshot {
 mod tests {
     use super::*;
 
-    async fn authenticated_test_link() -> (Arc<crate::carrier::Link>, quinn::Endpoint) {
+    async fn authenticated_test_link() -> (Arc<crate::carrier::Link>, crate::carrier::LinkEndpoint)
+    {
         let pair = crate::test_support::link_pair().await;
         (pair.client_link, pair.client_endpoint)
     }

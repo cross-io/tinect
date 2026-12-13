@@ -224,23 +224,36 @@ impl AsyncUdpSocket for MixedUdpSocket {
     }
 }
 
-/// Build a Quinn endpoint on the selected underlay, retaining the shared
-/// socket when the endpoint is ordinary UDP.
-pub(super) fn open_endpoint_with_bare(
+/// Socket options of a carrier underlay. Deliberately not `Debug`: it holds
+/// the fake-TCP reset authenticator.
+#[derive(Clone, Default)]
+pub struct UnderlayOptions {
+    /// Linux `SO_MARK` applied to the carrier socket.
+    pub fwmark: Option<u32>,
+    /// macOS interface the UDP carrier socket is bound to.
+    pub interface: Option<String>,
+    /// Authenticator for fake-TCP resets; `None` disables authenticated resets.
+    pub fake_tcp_reset_key: Option<Vec<u8>>,
+}
+
+/// Build a Quinn endpoint on the selected underlay together with the shared
+/// socket that carries bare Physical frames beside it.
+pub(super) fn open_endpoint(
     protocol: CarrierProtocol,
     bind: SocketAddr,
     server: ServerConfig,
-    fwmark: Option<u32>,
-    carrier_interface: Option<&str>,
-    fake_tcp_reset_key: Option<&[u8]>,
-) -> Result<(Endpoint, Option<Arc<BareEndpoint>>), CarrierError> {
+    options: &UnderlayOptions,
+) -> Result<(Endpoint, Arc<BareEndpoint>), CarrierError> {
     match protocol {
         CarrierProtocol::Quic | CarrierProtocol::QuicFull => {
-            open_udp(bind, server, fwmark, carrier_interface)
+            open_udp(bind, server, options.fwmark, options.interface.as_deref())
         }
-        CarrierProtocol::QuicFakeTcp | CarrierProtocol::QuicFullFakeTcp => {
-            open_quicp(bind, server, fwmark, fake_tcp_reset_key)
-        }
+        CarrierProtocol::QuicFakeTcp | CarrierProtocol::QuicFullFakeTcp => open_quicp(
+            bind,
+            server,
+            options.fwmark,
+            options.fake_tcp_reset_key.as_deref(),
+        ),
     }
 }
 
@@ -249,7 +262,7 @@ fn open_udp(
     server: ServerConfig,
     fwmark: Option<u32>,
     carrier_interface: Option<&str>,
-) -> Result<(Endpoint, Option<Arc<BareEndpoint>>), CarrierError> {
+) -> Result<(Endpoint, Arc<BareEndpoint>), CarrierError> {
     let socket =
         std::net::UdpSocket::bind(bind).map_err(|e| CarrierError::Certificate(e.to_string()))?;
     set_path_mtu_discovery(&socket).map_err(|e| CarrierError::Certificate(e.to_string()))?;
@@ -274,9 +287,9 @@ fn open_udp(
     .map_err(|e| CarrierError::Certificate(e.to_string()))?;
     Ok((
         endpoint,
-        Some(Arc::new(BareEndpoint {
+        Arc::new(BareEndpoint {
             inner: BareEndpointInner::Udp(mixed),
-        })),
+        }),
     ))
 }
 
@@ -319,7 +332,7 @@ fn open_quicp(
     server: ServerConfig,
     fwmark: Option<u32>,
     reset_key: Option<&[u8]>,
-) -> Result<(Endpoint, Option<Arc<BareEndpoint>>), CarrierError> {
+) -> Result<(Endpoint, Arc<BareEndpoint>), CarrierError> {
     #[cfg(target_os = "linux")]
     {
         let socket = super::quicp::QuicpSocket::new(bind, fwmark, reset_key)?;
@@ -336,9 +349,9 @@ fn open_quicp(
         .map_err(|error| CarrierError::Protocol(error.to_string()))?;
         Ok((
             endpoint,
-            Some(Arc::new(BareEndpoint {
+            Arc::new(BareEndpoint {
                 inner: BareEndpointInner::FakeTcp(socket),
-            })),
+            }),
         ))
     }
     #[cfg(not(target_os = "linux"))]
@@ -435,13 +448,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::set_path_mtu_discovery;
     use super::{
-        CarrierError, InboundPacketKind, MixedUdpSocket, ReceiveIdRoutes, classify_inbound_packet,
-        open_endpoint_with_bare,
+        CarrierError, InboundPacketKind, MixedUdpSocket, ReceiveIdRoutes, UnderlayOptions,
+        classify_inbound_packet, open_endpoint,
     };
     use crate::{
-        carrier::endpoint_with_options_and_bare,
-        config::{CarrierProtocol, LinkHealthConfig},
+        config::CarrierProtocol,
         physical::{FORM_FORWARD, FORM_KEEPALIVE},
+        test_support::loopback_endpoint,
     };
     use quinn::AsyncUdpSocket;
     use std::{
@@ -751,19 +764,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_endpoint_with_bare_binds_quic_on_the_shared_socket() {
+    async fn open_endpoint_binds_quic_on_the_shared_socket() {
         for protocol in [CarrierProtocol::Quic, CarrierProtocol::QuicFull] {
-            let (endpoint, bare) = open_endpoint_with_bare(
+            let (endpoint, bare) = open_endpoint(
                 protocol,
                 "127.0.0.1:0".parse().unwrap(),
                 test_server_config(),
-                None,
-                None,
-                None,
+                &UnderlayOptions::default(),
             )
             .expect("QUIC underlay should open on loopback");
             assert!(endpoint.local_addr().unwrap().is_ipv4());
-            let bare = bare.expect("UDP underlay must expose the bare endpoint");
             let receiver = bare.register_receive_id(11).unwrap();
             bare.unregister_receive_id(11);
             drop(receiver);
@@ -772,15 +782,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_endpoint_with_bare_reports_bind_conflicts() {
+    async fn open_endpoint_reports_bind_conflicts() {
         let blocker = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let error = open_endpoint_with_bare(
+        let error = open_endpoint(
             CarrierProtocol::Quic,
             blocker.local_addr().unwrap(),
             test_server_config(),
-            None,
-            None,
-            None,
+            &UnderlayOptions::default(),
         )
         .unwrap_err();
         assert!(matches!(error, CarrierError::Certificate(_)));
@@ -792,17 +800,17 @@ mod tests {
         let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
         };
-        let (endpoint, bare) = open_endpoint_with_bare(
+        let (endpoint, bare) = open_endpoint(
             CarrierProtocol::QuicFakeTcp,
             "127.0.0.1:0".parse().unwrap(),
             test_server_config(),
-            None,
-            None,
-            Some(b"underlay-test-reset"),
+            &UnderlayOptions {
+                fake_tcp_reset_key: Some(b"underlay-test-reset".to_vec()),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(endpoint.local_addr().unwrap().is_ipv4());
-        let bare = bare.expect("fake TCP endpoints expose their bare carrier");
         let _receiver = bare.register_receive_id(77).unwrap();
         bare.unregister_receive_id(77);
         let _ = bare.send("127.0.0.1:9".parse().unwrap(), &[1, 2, 3, 4, 5]);
@@ -811,14 +819,15 @@ mod tests {
 
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
-    async fn open_endpoint_with_bare_rejects_fwmark_outside_linux() {
-        let error = open_endpoint_with_bare(
+    async fn open_endpoint_rejects_fwmark_outside_linux() {
+        let error = open_endpoint(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
             test_server_config(),
-            Some(17),
-            None,
-            None,
+            &UnderlayOptions {
+                fwmark: Some(17),
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert!(matches!(error, CarrierError::Protocol(_)));
@@ -826,14 +835,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn open_endpoint_with_bare_rejects_unknown_carrier_interface() {
-        let error = open_endpoint_with_bare(
+    async fn open_endpoint_rejects_unknown_carrier_interface() {
+        let error = open_endpoint(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
             test_server_config(),
-            None,
-            Some("tinect-nonexistent0"),
-            None,
+            &UnderlayOptions {
+                interface: Some("tinect-nonexistent0".into()),
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert!(matches!(error, CarrierError::Protocol(_)));
@@ -846,13 +856,11 @@ mod tests {
             CarrierProtocol::QuicFakeTcp,
             CarrierProtocol::QuicFullFakeTcp,
         ] {
-            let error = open_endpoint_with_bare(
+            let error = open_endpoint(
                 protocol,
                 "127.0.0.1:0".parse().unwrap(),
                 test_server_config(),
-                None,
-                None,
-                None,
+                &UnderlayOptions::default(),
             )
             .unwrap_err();
             assert!(matches!(error, CarrierError::Protocol(_)));
@@ -861,16 +869,8 @@ mod tests {
 
     #[tokio::test]
     async fn bare_endpoint_register_send_and_unregister_paths() {
-        let (_endpoint, bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let bare = bare.expect("QUIC endpoints expose the shared bare socket");
+        let endpoint = loopback_endpoint(CarrierProtocol::Quic);
+        let bare = endpoint.bare();
         let _receiver = bare.register_receive_id(77).unwrap();
         // A duplicate registration fails without replacing the active route.
         assert!(matches!(

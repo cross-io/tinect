@@ -15,23 +15,18 @@ mod quicp;
 mod underlay;
 
 pub use counters::LinkMetrics;
-#[cfg(test)]
-pub use endpoint::{accept_with_bare, connect_with_link_health_and_bare};
-pub use endpoint::{
-    accept_with_bare_and_fec, connect_with_link_health_and_bare_and_fec,
-    endpoint_with_options_and_bare,
-};
+pub use endpoint::LinkEndpoint;
 pub use error::CarrierError;
 pub use fec_link::FecReportHealth;
-pub use underlay::BareEndpoint;
+pub use underlay::{BareEndpoint, UnderlayOptions};
 
 use self::{
-    endpoint::release_receive_id,
     fec_link::{
         FEC_FEEDBACK_RETRY_INITIAL, FEC_FEEDBACK_RETRY_MAX, FEC_RECOVERY_PROBE_BATCH_SIZE,
         FEC_RECOVERY_PROBE_INTERVAL, FEC_TAIL_IDLE_DELAY, FEC_TAIL_RETRY_INITIAL,
         FEC_TAIL_RETRY_MAX, FecLink, RepairReceive, enqueue_bounded_fec_frames,
     },
+    handshake::{Handshake, ReceiveId},
     pmtu::{
         PmtuFailureReason, PmtuState, ProbeInFlight, apply_pmtu_success, classify_pmtu_failure,
         pmtu_should_retry_candidate, tighten_pmtu_after_failure,
@@ -168,7 +163,7 @@ pub struct Link {
     healthy: AtomicBool,
     connection: Connection,
     carrier: LinkCarrier,
-    receive_id: u32,
+    receive_id: ReceiveId,
     bare_mtu: AtomicU64,
     bare_target_upper: u16,
     pmtu: Mutex<PmtuState>,
@@ -232,17 +227,9 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.lifecycle_token.revoke();
         self.pmtu_cancel.cancel();
-        if let LinkCarrier::BareUdp {
-            socket,
-            local_receive_id,
-            ..
-        } = &self.carrier
-        {
-            socket.unregister_receive_id(*local_receive_id);
-            release_receive_id(*local_receive_id);
-        }
-        if !matches!(&self.carrier, LinkCarrier::BareUdp { .. }) {
-            release_receive_id(self.receive_id);
+        // Unroute the receive id before the field drop releases it for reuse.
+        if let LinkCarrier::BareUdp { socket, .. } = &self.carrier {
+            socket.unregister_receive_id(self.receive_id.get());
         }
     }
 }
@@ -254,8 +241,28 @@ pub(super) enum LinkCarrier {
         remote: SocketAddr,
         destination_receive_id: u32,
         receiver: AsyncMutex<mpsc::Receiver<BareDatagram>>,
-        local_receive_id: u32,
+        /// Largest bare wire datagram a PMTU probe may target.
+        target_upper: u16,
     },
+}
+
+impl LinkCarrier {
+    /// Route the handshake's local receive id on the shared bare socket.
+    fn bare(
+        socket: Arc<BareEndpoint>,
+        remote: SocketAddr,
+        handshake: &Handshake,
+        target_upper: u16,
+    ) -> Result<Self, CarrierError> {
+        let receiver = socket.register_receive_id(handshake.local_receive_id.get())?;
+        Ok(Self::BareUdp {
+            socket,
+            remote,
+            destination_receive_id: handshake.remote_receive_id,
+            receiver: AsyncMutex::new(receiver),
+            target_upper,
+        })
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -307,6 +314,101 @@ mod topology_outbox_tests {
 }
 
 impl Link {
+    fn new(
+        peer: String,
+        connection: Connection,
+        carrier: LinkCarrier,
+        handshake: Handshake,
+    ) -> Self {
+        let bare_target_upper = match &carrier {
+            LinkCarrier::Quic => 0,
+            LinkCarrier::BareUdp { target_upper, .. } => *target_upper,
+        };
+        let bare_initial = if bare_target_upper == 0 {
+            0
+        } else {
+            crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
+        };
+        let (forward_payloads, forward_receiver) = mpsc::channel(FORWARD_QUEUE_CAPACITY);
+        let (capacity_events, _) = broadcast::channel(128);
+        Self {
+            peer,
+            peer_identity: handshake.peer_identity,
+            peer_key: handshake.peer_key,
+            instance: next_instance(),
+            lifecycle_token: crate::link::LinkToken::default(),
+            carrier_healthy: AtomicBool::new(false),
+            healthy: AtomicBool::new(false),
+            connection,
+            carrier,
+            receive_id: handshake.local_receive_id,
+            bare_mtu: AtomicU64::new(u64::from(bare_initial)),
+            bare_target_upper,
+            pmtu: Mutex::new(PmtuState {
+                confirmed_capacity: bare_initial,
+                safe_capacity: bare_initial,
+                lower_bound: bare_initial,
+                upper_bound: bare_target_upper
+                    .saturating_sub(crate::mtu::BARE_RECEIVE_ID_LEN as u16),
+                active: None,
+                consecutive_successes: 0,
+                consecutive_failures: 0,
+                last_confirmed_at: None,
+                next_upward_reprobe_at: None,
+                capacity_generation: 1,
+                next_attempt_id: 0,
+            }),
+            pmtu_notify: Arc::new(Notify::new()),
+            pmtu_cancel: CancellationToken::new(),
+            pmtu_started: AtomicBool::new(false),
+            capacity_monitor_started: AtomicBool::new(false),
+            quic_observed_capacity: AtomicU64::new(0),
+            quic_capacity_generation: AtomicU64::new(1),
+            capacity_events,
+            tx_datagrams: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            tx_queue_drops: AtomicU64::new(0),
+            datagram_wire_oversize: AtomicU64::new(0),
+            stream_admission_rejections: AtomicU64::new(0),
+            datagram_admission_rejections: AtomicU64::new(0),
+            forward_queue_drops: AtomicU64::new(0),
+            tx_errors: AtomicU64::new(0),
+            pmtu_local_oversize: AtomicU64::new(0),
+            pmtu_queue_pressure: AtomicU64::new(0),
+            pmtu_ack_timeouts: AtomicU64::new(0),
+            pmtu_peer_teardowns: AtomicU64::new(0),
+            pmtu_protocol_errors: AtomicU64::new(0),
+            rx_datagrams: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            fec: FecLink::new(handshake.repair_rate),
+            fec_ready: AsyncMutex::new(VecDeque::new()),
+            fec_tx_repairs: AtomicU64::new(0),
+            fec_rx_sources: AtomicU64::new(0),
+            fec_rx_repairs: AtomicU64::new(0),
+            fec_recovered: AtomicU64::new(0),
+            fec_lost: AtomicU64::new(0),
+            fec_discarded: AtomicU64::new(0),
+            fec_rate_limited: AtomicU64::new(0),
+            fec_reordered: AtomicU64::new(0),
+            fec_invalid: AtomicU64::new(0),
+            fec_feedback_sent: AtomicU64::new(0),
+            fec_feedback_retries: AtomicU64::new(0),
+            physical: handshake.physical,
+            priority: handshake.priority,
+            s0_stream_writers: Semaphore::new(8),
+            s1_stream_writers: Semaphore::new(32),
+            recovery_stream_writers: Semaphore::new(1),
+            topology_inbound_synced: AtomicBool::new(false),
+            topology_outbound_acked: AtomicBool::new(false),
+            topology_delta_outbox: AsyncMutex::new(TopologyDeltaOutbox::default()),
+            last_tx_millis: AtomicU64::new(monotonic_millis()),
+            last_rx_millis: AtomicU64::new(monotonic_millis()),
+            last_dataplane_warning_second: AtomicU64::new(u64::MAX),
+            forward_payloads,
+            forward_receiver: AsyncMutex::new(Some(forward_receiver)),
+        }
+    }
+
     pub fn instance(&self) -> u64 {
         self.instance
     }
@@ -1871,15 +1973,7 @@ mod tests {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let (server, server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let server = crate::test_support::loopback_endpoint(CarrierProtocol::Quic);
         let addr = server.local_addr().unwrap();
         let peers = BTreeMap::from([(
             "client".to_owned(),
@@ -1889,41 +1983,17 @@ mod tests {
             },
         )]);
         let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                server_bare.as_ref(),
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                &server_key,
-                1_000,
-            )
-            .await
-            .unwrap()
+            server
+                .accept(&peers, false, &server_key, 1_000)
+                .await
+                .unwrap()
         });
-        let (client, client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let client = crate::test_support::loopback_endpoint(CarrierProtocol::Quic);
         let link = Arc::new(
-            connect_with_link_health_and_bare_and_fec(
-                &client,
-                client_bare.as_ref(),
-                addr,
-                CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                &client_key,
-                &LinkHealthConfig::default(),
-                1_000,
-            )
-            .await
-            .unwrap(),
+            client
+                .connect(addr, "server", &server_public, &client_key, 1_000)
+                .await
+                .unwrap(),
         );
         assert!(link.instance() > 0);
         assert!(link.lifecycle_token().is_active());
@@ -2184,15 +2254,7 @@ mod tests {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let (server, _server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let server = crate::test_support::loopback_endpoint(CarrierProtocol::QuicFull);
         let addr = server.local_addr().unwrap();
         let peers = BTreeMap::from([(
             "client".to_owned(),
@@ -2201,42 +2263,16 @@ mod tests {
                 ..crate::test_support::peer(encode_public(&client_key.verifying_key()))
             },
         )]);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                None,
-                CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                &server_key,
-                0,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let server_task =
+            tokio::spawn(
+                async move { server.accept(&peers, false, &server_key, 0).await.unwrap() },
+            );
+        let client = crate::test_support::loopback_endpoint(CarrierProtocol::QuicFull);
         let link = Arc::new(
-            connect_with_link_health_and_bare_and_fec(
-                &client,
-                None,
-                addr,
-                CarrierProtocol::QuicFull,
-                "server",
-                &server_public,
-                &client_key,
-                &LinkHealthConfig::default(),
-                0,
-            )
-            .await
-            .unwrap(),
+            client
+                .connect(addr, "server", &server_public, &client_key, 0)
+                .await
+                .unwrap(),
         );
         assert!(link.lifecycle_token().is_active());
         assert!(!link.fec_enabled());
@@ -2364,53 +2400,21 @@ mod tests {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let (server, server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let server = crate::test_support::loopback_endpoint(CarrierProtocol::Quic);
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
         let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                server_bare.as_ref(),
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                &server_key,
-                1_000,
-            )
-            .await
-            .unwrap()
+            server
+                .accept(&peers, false, &server_key, 1_000)
+                .await
+                .unwrap()
         });
-        let (client, client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let client = crate::test_support::loopback_endpoint(CarrierProtocol::Quic);
         let link = Arc::new(
-            connect_with_link_health_and_bare_and_fec(
-                &client,
-                client_bare.as_ref(),
-                addr,
-                CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                &client_key,
-                &LinkHealthConfig::default(),
-                1_000,
-            )
-            .await
-            .unwrap(),
+            client
+                .connect(addr, "server", &server_public, &client_key, 1_000)
+                .await
+                .unwrap(),
         );
         let accepted = Arc::new(server_task.await.unwrap());
         // Authenticate probe acknowledgements on the accept side so the
@@ -2597,52 +2601,18 @@ mod tests {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let (server, _server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let server = crate::test_support::loopback_endpoint(CarrierProtocol::QuicFull);
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                None,
-                CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                &server_key,
-                0,
-            )
+        let server_task =
+            tokio::spawn(
+                async move { server.accept(&peers, false, &server_key, 0).await.unwrap() },
+            );
+        let client = crate::test_support::loopback_endpoint(CarrierProtocol::QuicFull);
+        let link = client
+            .connect(addr, "server", &server_public, &client_key, 0)
             .await
-            .unwrap()
-        });
-        let (client, _client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = connect_with_link_health_and_bare_and_fec(
-            &client,
-            None,
-            addr,
-            CarrierProtocol::QuicFull,
-            "server",
-            &server_public,
-            &client_key,
-            &LinkHealthConfig::default(),
-            0,
-        )
-        .await
-        .unwrap();
+            .unwrap();
         let accepted = server_task.await.unwrap();
         assert!(!link.fec_enabled());
 
@@ -2720,51 +2690,27 @@ mod tests {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let (server, server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "[::1]:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let ipv6_endpoint = || {
+            LinkEndpoint::bind(
+                CarrierProtocol::Quic,
+                "[::1]:0".parse().unwrap(),
+                &LinkHealthConfig::default(),
+                &UnderlayOptions::default(),
+            )
+            .unwrap()
+        };
+        let server = ipv6_endpoint();
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                server_bare.as_ref(),
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                &server_key,
-                0,
-            )
+        let server_task =
+            tokio::spawn(
+                async move { server.accept(&peers, false, &server_key, 0).await.unwrap() },
+            );
+        let client = ipv6_endpoint();
+        let link = client
+            .connect(addr, "server", &server_public, &client_key, 0)
             .await
-            .unwrap()
-        });
-        let (client, client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "[::1]:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = connect_with_link_health_and_bare(
-            &client,
-            client_bare.as_ref(),
-            addr,
-            CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            &client_key,
-            &LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap();
+            .unwrap();
         assert_eq!(link.bare_target_upper, 1_452);
         assert_eq!(link.pmtu.lock().upper_bound, 1_448);
         let accepted = server_task.await.unwrap();
@@ -2788,8 +2734,7 @@ mod tests {
         (
             pair.client_link,
             pair.server_link,
-            pair.client_bare
-                .expect("QUIC endpoints expose the shared bare socket"),
+            pair.client_endpoint.bare().clone(),
             pair.server_endpoint.local_addr().unwrap(),
         )
     }
@@ -3147,24 +3092,16 @@ mod tests {
     #[tokio::test]
     async fn bare_recv_physical_skips_wrong_source_forged_and_malformed_frames() {
         let (link, accepted, client_bare, addr) = bare_quic_link_pair(0).await;
-        let (_third, third_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let third_bare = third_bare.expect("QUIC endpoints expose the shared bare socket");
-        let receive_id = accepted.receive_id;
+        let third = crate::test_support::loopback_endpoint(CarrierProtocol::Quic);
+        let third_bare = third.bare();
+        let receive_id = accepted.receive_id.get();
 
         // A datagram routed to this link's receive id but sent by a stranger
         // is skipped before authentication and never counted.
         let mut junk = vec![crate::physical::FORM_FORWARD];
         junk.extend_from_slice(&receive_id.to_be_bytes());
         junk.extend_from_slice(&[7; 8 + 16]);
-        bare_send_when_writable(&third_bare, addr, &junk).await;
+        bare_send_when_writable(third_bare, addr, &junk).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // An authenticated probe whose wire length contradicts its target is
@@ -3485,15 +3422,7 @@ mod tests {
         let server_key = crate::identity::generate();
         let client_key = crate::identity::generate();
         let server_public = server_key.verifying_key();
-        let (server, server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let server = crate::test_support::loopback_endpoint(CarrierProtocol::Quic);
         let address = server.local_addr().unwrap();
         let peers = BTreeMap::from([(
             "client".to_owned(),
@@ -3504,40 +3433,15 @@ mod tests {
                 ))
             },
         )]);
-        let server_bare_for_task = server_bare.clone();
-        let server_task = tokio::spawn(async move {
-            accept_with_bare(
-                &server,
-                server_bare_for_task.as_ref(),
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                &server_key,
-            )
+        let server_task =
+            tokio::spawn(
+                async move { server.accept(&peers, false, &server_key, 0).await.unwrap() },
+            );
+        let client = crate::test_support::loopback_endpoint(CarrierProtocol::Quic);
+        let client_link = client
+            .connect(address, "server", &server_public, &client_key, 0)
             .await
-            .unwrap()
-        });
-        let (client, client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = connect_with_link_health_and_bare(
-            &client,
-            client_bare.as_ref(),
-            address,
-            CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            &client_key,
-            &LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap();
+            .unwrap();
         client_link
             .send_physical(PhysicalPayload::Probe {
                 probe_id: 7,

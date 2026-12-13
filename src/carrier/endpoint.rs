@@ -1,20 +1,12 @@
-//! QUIC endpoints and the connect/accept entry points that authenticate a
-//! Link over them.
+//! The carrier endpoint: one bound underlay socket shared by Quinn and the
+//! bare Physical carrier, and the only way to establish a [`Link`].
 
 use super::{
-    AsyncMutex, BareEndpoint, CarrierError, FORWARD_QUEUE_CAPACITY, FecLink, Link, LinkCarrier,
-    PmtuState, TopologyDeltaOutbox,
-    handshake::{CAP_RELIABLE_TOPOLOGY_STREAM, HandshakeFrame},
-    monotonic_millis, next_instance, read_bytes, underlay, write_bytes,
+    BareEndpoint, CarrierError, Link, LinkCarrier, handshake,
+    underlay::{self, UnderlayOptions},
 };
-use crate::{
-    config::{CarrierProtocol, LinkHealthConfig},
-    identity::{NodeId, encode_public},
-    physical::PhysicalSession,
-    priority::{self, PriorityClass},
-};
-use ed25519_dalek::VerifyingKey;
-use parking_lot::Mutex;
+use crate::config::{CarrierProtocol, LinkHealthConfig, Peer};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use quinn::{ClientConfig, Endpoint, ServerConfig, crypto::rustls::QuicClientConfig};
 use rcgen::generate_simple_self_signed;
 use rustls::{
@@ -23,37 +15,143 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::BTreeMap,
     net::SocketAddr,
-    sync::{
-        Arc, Once, OnceLock,
-        atomic::{AtomicBool, AtomicU64},
-    },
+    sync::{Arc, Once},
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
-use tokio_util::sync::CancellationToken;
 
-#[derive(Default)]
-pub(crate) struct ReceiveIdAllocator {
-    active: HashSet<u32>,
-    next: u32,
+/// A bound carrier endpoint. Quinn and the bare Physical carrier share its
+/// underlay socket, so a Link's QUIC control streams and its bare frames
+/// always leave through the same local address.
+pub struct LinkEndpoint {
+    protocol: CarrierProtocol,
+    health: LinkHealthConfig,
+    quic: Endpoint,
+    bare: Arc<BareEndpoint>,
 }
-impl ReceiveIdAllocator {
-    pub(crate) fn allocate(&mut self) -> Option<u32> {
-        for _ in 0..u32::MAX {
-            self.next = self.next.wrapping_add(1).max(1);
-            if self.active.insert(self.next) {
-                return Some(self.next);
-            }
-        }
-        None
+
+impl LinkEndpoint {
+    pub fn bind(
+        protocol: CarrierProtocol,
+        bind: SocketAddr,
+        health: &LinkHealthConfig,
+        underlay: &UnderlayOptions,
+    ) -> Result<Self, CarrierError> {
+        install_crypto_provider();
+        let cert = generate_simple_self_signed(vec!["tinect".into()])
+            .map_err(|e| CarrierError::Certificate(e.to_string()))?;
+        let chain = vec![cert.cert.der().clone()];
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let mut server = ServerConfig::with_single_cert(chain, key)
+            .map_err(|e| CarrierError::Certificate(e.to_string()))?;
+        server.transport_config(Arc::new(transport_config(health, protocol, bind.is_ipv4())));
+        let (quic, bare) = underlay::open_endpoint(protocol, bind, server, underlay)?;
+        Ok(Self {
+            protocol,
+            health: health.clone(),
+            quic,
+            bare,
+        })
     }
-    pub(crate) fn release(&mut self, id: u32) {
-        self.active.remove(&id);
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.quic.local_addr()
+    }
+
+    /// Dial `remote` and authenticate it as `peer`, whose key is pinned by
+    /// configuration. A zero `repair_rate` disables FEC for this Link.
+    pub async fn connect(
+        &self,
+        remote: SocketAddr,
+        peer: &str,
+        peer_key: &VerifyingKey,
+        local_key: &SigningKey,
+        repair_rate: u16,
+    ) -> Result<Link, CarrierError> {
+        let connection = self
+            .quic
+            .connect_with(
+                client_config(&self.health, self.protocol, remote.is_ipv4()),
+                remote,
+                "tinect",
+            )?
+            .await?;
+        let handshake = handshake::initiate(&connection, local_key, peer_key, repair_rate).await?;
+        self.establish(peer.into(), remote, connection, handshake)
+    }
+
+    /// Accept the next inbound connection and authenticate it as one of
+    /// `peers`.
+    pub async fn accept(
+        &self,
+        peers: &BTreeMap<String, Peer>,
+        accept_connections: bool,
+        local_key: &SigningKey,
+        repair_rate: u16,
+    ) -> Result<Link, CarrierError> {
+        let incoming = self
+            .quic
+            .accept()
+            .await
+            .ok_or(CarrierError::EndpointClosed)?;
+        let remote = incoming.remote_address();
+        let connection = incoming
+            .await
+            .map_err(|error| CarrierError::InboundHandshake {
+                remote,
+                stage: "QUIC transport handshake",
+                reason: error.to_string(),
+            })?;
+        let (peer, handshake) = handshake::respond(
+            &connection,
+            peers,
+            accept_connections,
+            local_key,
+            repair_rate,
+        )
+        .await?;
+        self.establish(peer, remote, connection, handshake)
+    }
+
+    fn establish(
+        &self,
+        peer: String,
+        remote: SocketAddr,
+        connection: quinn::Connection,
+        handshake: handshake::Handshake,
+    ) -> Result<Link, CarrierError> {
+        let carrier = if self.protocol.is_bare_udp() {
+            LinkCarrier::bare(
+                self.bare.clone(),
+                remote,
+                &handshake,
+                crate::mtu::max_quic_path_payload_size(
+                    self.protocol.is_fake_tcp(),
+                    remote.is_ipv4(),
+                ) as u16,
+            )?
+        } else {
+            LinkCarrier::Quic
+        };
+        Ok(Link::new(peer, connection, carrier, handshake))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bare(&self) -> &Arc<BareEndpoint> {
+        &self.bare
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close(&self, error_code: quinn::VarInt, reason: &[u8]) {
+        self.quic.close(error_code, reason);
+    }
+
+    #[cfg(test)]
+    pub(super) fn quic(&self) -> &Endpoint {
+        &self.quic
     }
 }
-static RECEIVE_ID_ALLOCATOR: OnceLock<Mutex<ReceiveIdAllocator>> = OnceLock::new();
 
 pub(super) fn install_crypto_provider() {
     static ONCE: Once = Once::new();
@@ -61,73 +159,8 @@ pub(super) fn install_crypto_provider() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
-#[cfg(test)]
-pub fn endpoint(bind: SocketAddr) -> Result<Endpoint, CarrierError> {
-    endpoint_with_link_health(bind, &LinkHealthConfig::default())
-}
-#[cfg(test)]
-pub fn endpoint_with_link_health(
-    bind: SocketAddr,
-    health: &LinkHealthConfig,
-) -> Result<Endpoint, CarrierError> {
-    endpoint_with_options(CarrierProtocol::Quic, bind, health, None, None)
-}
-#[cfg(test)]
-pub fn endpoint_with_options(
-    protocol: CarrierProtocol,
-    bind: SocketAddr,
-    health: &LinkHealthConfig,
-    fwmark: Option<u32>,
-    carrier_interface: Option<&str>,
-) -> Result<Endpoint, CarrierError> {
-    Ok(endpoint_with_options_and_bare(
-        protocol,
-        bind,
-        health,
-        fwmark,
-        carrier_interface,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )?
-    .0)
-}
 
-pub fn endpoint_with_options_and_bare(
-    protocol: CarrierProtocol,
-    bind: SocketAddr,
-    health: &LinkHealthConfig,
-    fwmark: Option<u32>,
-    carrier_interface: Option<&str>,
-    fake_tcp_reset_key: Option<&[u8]>,
-) -> Result<(Endpoint, Option<Arc<BareEndpoint>>), CarrierError> {
-    install_crypto_provider();
-    let cert = generate_simple_self_signed(vec!["tinect".into()])
-        .map_err(|e| CarrierError::Certificate(e.to_string()))?;
-    let chain = vec![cert.cert.der().clone()];
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-    let mut server = ServerConfig::with_single_cert(chain, key)
-        .map_err(|e| CarrierError::Certificate(e.to_string()))?;
-    let transport = transport_config(health, protocol, bind.is_ipv4());
-    server.transport_config(Arc::new(transport));
-    underlay::open_endpoint_with_bare(
-        protocol,
-        bind,
-        server,
-        fwmark,
-        carrier_interface,
-        fake_tcp_reset_key,
-    )
-}
-
-#[cfg(test)]
-pub fn client_config() -> ClientConfig {
-    client_config_with_link_health(&LinkHealthConfig::default())
-}
-#[cfg(test)]
-pub fn client_config_with_link_health(health: &LinkHealthConfig) -> ClientConfig {
-    client_config_for(health, CarrierProtocol::Quic, true)
-}
-
-fn client_config_for(
+fn client_config(
     health: &LinkHealthConfig,
     protocol: CarrierProtocol,
     is_ipv4: bool,
@@ -190,532 +223,6 @@ fn transport_config(
     transport
 }
 
-#[cfg(test)]
-pub async fn connect(
-    endpoint: &Endpoint,
-    remote: SocketAddr,
-    expected_peer: &str,
-    expected_key: &VerifyingKey,
-    local_key: &ed25519_dalek::SigningKey,
-) -> Result<Link, CarrierError> {
-    connect_with_link_health(
-        endpoint,
-        remote,
-        CarrierProtocol::Quic,
-        expected_peer,
-        expected_key,
-        local_key,
-        &LinkHealthConfig::default(),
-    )
-    .await
-}
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_with_link_health(
-    endpoint: &Endpoint,
-    remote: SocketAddr,
-    protocol: CarrierProtocol,
-    expected_peer: &str,
-    expected_key: &VerifyingKey,
-    local_key: &ed25519_dalek::SigningKey,
-    health: &LinkHealthConfig,
-) -> Result<Link, CarrierError> {
-    connect_with_link_health_and_bare(
-        endpoint,
-        None,
-        remote,
-        protocol,
-        expected_peer,
-        expected_key,
-        local_key,
-        health,
-    )
-    .await
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_with_link_health_and_bare(
-    endpoint: &Endpoint,
-    bare_socket: Option<&Arc<BareEndpoint>>,
-    remote: SocketAddr,
-    protocol: CarrierProtocol,
-    expected_peer: &str,
-    expected_key: &VerifyingKey,
-    local_key: &ed25519_dalek::SigningKey,
-    health: &LinkHealthConfig,
-) -> Result<Link, CarrierError> {
-    connect_with_link_health_and_bare_and_fec(
-        endpoint,
-        bare_socket,
-        remote,
-        protocol,
-        expected_peer,
-        expected_key,
-        local_key,
-        health,
-        0,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_with_link_health_and_bare_and_fec(
-    endpoint: &Endpoint,
-    bare_socket: Option<&Arc<BareEndpoint>>,
-    remote: SocketAddr,
-    protocol: CarrierProtocol,
-    expected_peer: &str,
-    expected_key: &VerifyingKey,
-    local_key: &ed25519_dalek::SigningKey,
-    health: &LinkHealthConfig,
-    repair_rate: u16,
-) -> Result<Link, CarrierError> {
-    let conn = endpoint
-        .connect_with(
-            client_config_for(health, protocol, remote.is_ipv4()),
-            remote,
-            "tinect",
-        )?
-        .await?;
-    // The admission domain starts with the identity exchange, not after it:
-    // this is the first S0 writer on this connection and the same gate moves
-    // into the Link after authentication succeeds.
-    let priority = priority::Gate::default();
-    if !priority.admit_stream(PriorityClass::S0, 0).await {
-        return Err(CarrierError::AdmissionRejected);
-    }
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-    let mut nonce = [0; 32];
-    getrandom::fill(&mut nonce).expect("OS random source unavailable");
-    let sender_receive_id = next_receive_id();
-    let hello = HandshakeFrame::sign(
-        local_key,
-        &nonce,
-        sender_receive_id,
-        CAP_RELIABLE_TOPOLOGY_STREAM,
-        (repair_rate != 0).then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
-    );
-    write_bytes(&mut send, &hello.encode_hello(&nonce)?).await?;
-    let ack = HandshakeFrame::decode_ack(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)?;
-    ack.verify_from(expected_key, &nonce)?;
-    if ack.capabilities & CAP_RELIABLE_TOPOLOGY_STREAM == 0 {
-        return Err(CarrierError::Protocol(
-            "peer does not support reliable topology stream".into(),
-        ));
-    }
-    let physical = PhysicalSession::new(local_key, expected_key, &nonce)
-        .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-    let carrier = if protocol.is_bare_udp() {
-        let socket = bare_socket.ok_or_else(|| {
-            CarrierError::Protocol("bare UDP endpoint has no shared socket".into())
-        })?;
-        let receiver = socket.register_receive_id(sender_receive_id)?;
-        LinkCarrier::BareUdp {
-            socket: socket.clone(),
-            remote,
-            destination_receive_id: ack.receive_id,
-            receiver: AsyncMutex::new(receiver),
-            local_receive_id: sender_receive_id,
-        }
-    } else {
-        LinkCarrier::Quic
-    };
-    let (forward_payloads, forward_receiver) = mpsc::channel(FORWARD_QUEUE_CAPACITY);
-    let (capacity_events, _) = broadcast::channel(128);
-    Ok(Link {
-        peer: expected_peer.into(),
-        peer_identity: ack.identity,
-        peer_key: *expected_key,
-        instance: next_instance(),
-        lifecycle_token: crate::link::LinkToken::default(),
-        carrier_healthy: AtomicBool::new(false),
-        healthy: AtomicBool::new(false),
-        connection: conn,
-        carrier,
-        receive_id: sender_receive_id,
-        bare_mtu: AtomicU64::new(if protocol.is_bare_udp() {
-            crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u64
-        } else {
-            0
-        }),
-        bare_target_upper: if protocol.is_bare_udp() {
-            if protocol.is_fake_tcp() {
-                if remote.is_ipv4() { 1448 } else { 1428 }
-            } else if remote.is_ipv4() {
-                1472
-            } else {
-                1452
-            }
-        } else {
-            0
-        },
-        pmtu: Mutex::new(PmtuState {
-            confirmed_capacity: if protocol.is_bare_udp() {
-                crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
-            } else {
-                0
-            },
-            safe_capacity: if protocol.is_bare_udp() {
-                crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
-            } else {
-                0
-            },
-            lower_bound: if protocol.is_bare_udp() {
-                crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
-            } else {
-                0
-            },
-            upper_bound: if protocol.is_bare_udp() {
-                if protocol.is_fake_tcp() {
-                    if remote.is_ipv4() { 1444 } else { 1424 }
-                } else if remote.is_ipv4() {
-                    1468
-                } else {
-                    1448
-                }
-            } else {
-                0
-            },
-            active: None,
-            consecutive_successes: 0,
-            consecutive_failures: 0,
-            last_confirmed_at: None,
-            next_upward_reprobe_at: None,
-            capacity_generation: 1,
-            next_attempt_id: 0,
-        }),
-        pmtu_notify: Arc::new(Notify::new()),
-        pmtu_cancel: CancellationToken::new(),
-        pmtu_started: AtomicBool::new(false),
-        capacity_monitor_started: AtomicBool::new(false),
-        quic_observed_capacity: AtomicU64::new(0),
-        quic_capacity_generation: AtomicU64::new(1),
-        capacity_events,
-        tx_datagrams: AtomicU64::new(0),
-        tx_bytes: AtomicU64::new(0),
-        tx_queue_drops: AtomicU64::new(0),
-        datagram_wire_oversize: AtomicU64::new(0),
-        stream_admission_rejections: AtomicU64::new(0),
-        datagram_admission_rejections: AtomicU64::new(0),
-        forward_queue_drops: AtomicU64::new(0),
-        tx_errors: AtomicU64::new(0),
-        pmtu_local_oversize: AtomicU64::new(0),
-        pmtu_queue_pressure: AtomicU64::new(0),
-        pmtu_ack_timeouts: AtomicU64::new(0),
-        pmtu_peer_teardowns: AtomicU64::new(0),
-        pmtu_protocol_errors: AtomicU64::new(0),
-        rx_datagrams: AtomicU64::new(0),
-        rx_bytes: AtomicU64::new(0),
-        fec: FecLink::new(
-            repair_rate
-                .min(ack.repair_rate.unwrap_or(0))
-                .min(crate::fec::MAX_RATE_MILLI),
-        ),
-        fec_ready: AsyncMutex::new(VecDeque::new()),
-        fec_tx_repairs: AtomicU64::new(0),
-        fec_rx_sources: AtomicU64::new(0),
-        fec_rx_repairs: AtomicU64::new(0),
-        fec_recovered: AtomicU64::new(0),
-        fec_lost: AtomicU64::new(0),
-        fec_discarded: AtomicU64::new(0),
-        fec_rate_limited: AtomicU64::new(0),
-        fec_reordered: AtomicU64::new(0),
-        fec_invalid: AtomicU64::new(0),
-        fec_feedback_sent: AtomicU64::new(0),
-        fec_feedback_retries: AtomicU64::new(0),
-        physical,
-        priority,
-        s0_stream_writers: Semaphore::new(8),
-        s1_stream_writers: Semaphore::new(32),
-        recovery_stream_writers: Semaphore::new(1),
-        topology_inbound_synced: AtomicBool::new(false),
-        topology_outbound_acked: AtomicBool::new(false),
-        topology_delta_outbox: AsyncMutex::new(TopologyDeltaOutbox::default()),
-        last_tx_millis: AtomicU64::new(monotonic_millis()),
-        last_rx_millis: AtomicU64::new(monotonic_millis()),
-        last_dataplane_warning_second: AtomicU64::new(u64::MAX),
-        forward_payloads,
-        forward_receiver: AsyncMutex::new(Some(forward_receiver)),
-    })
-}
-#[cfg(test)]
-pub async fn accept(
-    endpoint: &Endpoint,
-    peers: &BTreeMap<String, crate::config::Peer>,
-    accept_connections: bool,
-    local_key: &ed25519_dalek::SigningKey,
-) -> Result<Link, CarrierError> {
-    accept_with_bare(
-        endpoint,
-        None,
-        CarrierProtocol::Quic,
-        peers,
-        accept_connections,
-        local_key,
-    )
-    .await
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub async fn accept_with_bare(
-    endpoint: &Endpoint,
-    bare_socket: Option<&Arc<BareEndpoint>>,
-    protocol: CarrierProtocol,
-    peers: &BTreeMap<String, crate::config::Peer>,
-    accept_connections: bool,
-    local_key: &ed25519_dalek::SigningKey,
-) -> Result<Link, CarrierError> {
-    accept_with_bare_and_fec(
-        endpoint,
-        bare_socket,
-        protocol,
-        peers,
-        accept_connections,
-        local_key,
-        0,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn accept_with_bare_and_fec(
-    endpoint: &Endpoint,
-    bare_socket: Option<&Arc<BareEndpoint>>,
-    protocol: CarrierProtocol,
-    peers: &BTreeMap<String, crate::config::Peer>,
-    accept_connections: bool,
-    local_key: &ed25519_dalek::SigningKey,
-    repair_rate: u16,
-) -> Result<Link, CarrierError> {
-    let incoming = endpoint
-        .accept()
-        .await
-        .ok_or(CarrierError::EndpointClosed)?;
-    let remote = incoming.remote_address();
-    let conn = incoming
-        .await
-        .map_err(|error| CarrierError::InboundHandshake {
-            remote,
-            stage: "QUIC transport handshake",
-            reason: error.to_string(),
-        })?;
-    // Keep the handshake acknowledgement in the same per-connection S0
-    // admission domain that will later serve this Link.
-    let priority = priority::Gate::default();
-    let (mut send, mut recv) =
-        conn.accept_bi()
-            .await
-            .map_err(|error| CarrierError::InboundHandshake {
-                remote,
-                stage: "opening identity stream",
-                reason: error.to_string(),
-            })?;
-    let (hello, nonce) =
-        HandshakeFrame::decode_hello(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)
-            .map_err(|error| CarrierError::InboundHandshake {
-                remote,
-                stage: "reading identity hello",
-                reason: error.to_string(),
-            })?;
-    let public_key = encode_public(&hello.public_key);
-    let peer_name = peers
-        .iter()
-        .find_map(|(name, peer)| (peer.public_key == public_key).then_some(name.clone()));
-    let Some(peer_name) = peer_name else {
-        return Err(CarrierError::Identity(
-            "unknown peer cannot establish a link".into(),
-        ));
-    };
-    if !peers[&peer_name].accepts_connections(accept_connections) {
-        return Err(CarrierError::Identity(
-            "peer is not allowed to connect".into(),
-        ));
-    }
-    if hello.identity != NodeId::of(&hello.public_key) {
-        return Err(CarrierError::Identity(
-            "peer identity does not match public key".into(),
-        ));
-    }
-    hello.verify(&nonce)?;
-    if hello.capabilities & CAP_RELIABLE_TOPOLOGY_STREAM == 0 {
-        return Err(CarrierError::Protocol(
-            "peer does not support reliable topology stream".into(),
-        ));
-    }
-    let sender_receive_id = next_receive_id();
-    let ack = HandshakeFrame::sign(
-        local_key,
-        &nonce,
-        sender_receive_id,
-        CAP_RELIABLE_TOPOLOGY_STREAM,
-        (repair_rate != 0 && hello.repair_rate.is_some_and(|rate| rate != 0))
-            .then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
-    );
-    if !priority.admit_stream(PriorityClass::S0, 0).await {
-        return Err(CarrierError::AdmissionRejected);
-    }
-    write_bytes(&mut send, &ack.encode_ack()?)
-        .await
-        .map_err(|error| CarrierError::InboundHandshake {
-            remote,
-            stage: "sending identity acknowledgement",
-            reason: error.to_string(),
-        })?;
-    let physical = PhysicalSession::new(local_key, &hello.public_key, &nonce)
-        .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-    let carrier = if protocol.is_bare_udp() {
-        let socket = bare_socket.ok_or_else(|| {
-            CarrierError::Protocol("bare UDP endpoint has no shared socket".into())
-        })?;
-        let local_receive_id = sender_receive_id;
-        let receiver = socket.register_receive_id(local_receive_id)?;
-        LinkCarrier::BareUdp {
-            socket: socket.clone(),
-            remote,
-            destination_receive_id: hello.receive_id,
-            receiver: AsyncMutex::new(receiver),
-            local_receive_id,
-        }
-    } else {
-        LinkCarrier::Quic
-    };
-    let (forward_payloads, forward_receiver) = mpsc::channel(FORWARD_QUEUE_CAPACITY);
-    let (capacity_events, _) = broadcast::channel(128);
-    Ok(Link {
-        peer: peer_name.clone(),
-        peer_identity: hello.identity,
-        peer_key: hello.public_key,
-        instance: next_instance(),
-        lifecycle_token: crate::link::LinkToken::default(),
-        carrier_healthy: AtomicBool::new(false),
-        healthy: AtomicBool::new(false),
-        connection: conn,
-        carrier,
-        receive_id: sender_receive_id,
-        bare_mtu: AtomicU64::new(if protocol.is_bare_udp() {
-            crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u64
-        } else {
-            0
-        }),
-        bare_target_upper: if protocol.is_bare_udp() {
-            if protocol.is_fake_tcp() {
-                if remote.is_ipv4() { 1448 } else { 1428 }
-            } else if remote.is_ipv4() {
-                1472
-            } else {
-                1452
-            }
-        } else {
-            0
-        },
-        pmtu: Mutex::new(PmtuState {
-            confirmed_capacity: if protocol.is_bare_udp() {
-                crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
-            } else {
-                0
-            },
-            safe_capacity: if protocol.is_bare_udp() {
-                crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
-            } else {
-                0
-            },
-            lower_bound: if protocol.is_bare_udp() {
-                crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
-            } else {
-                0
-            },
-            upper_bound: if protocol.is_bare_udp() {
-                if protocol.is_fake_tcp() {
-                    if remote.is_ipv4() { 1444 } else { 1424 }
-                } else if remote.is_ipv4() {
-                    1468
-                } else {
-                    1448
-                }
-            } else {
-                0
-            },
-            active: None,
-            consecutive_successes: 0,
-            consecutive_failures: 0,
-            last_confirmed_at: None,
-            next_upward_reprobe_at: None,
-            capacity_generation: 1,
-            next_attempt_id: 0,
-        }),
-        pmtu_notify: Arc::new(Notify::new()),
-        pmtu_cancel: CancellationToken::new(),
-        pmtu_started: AtomicBool::new(false),
-        capacity_monitor_started: AtomicBool::new(false),
-        quic_observed_capacity: AtomicU64::new(0),
-        quic_capacity_generation: AtomicU64::new(1),
-        capacity_events,
-        tx_datagrams: AtomicU64::new(0),
-        tx_bytes: AtomicU64::new(0),
-        tx_queue_drops: AtomicU64::new(0),
-        datagram_wire_oversize: AtomicU64::new(0),
-        stream_admission_rejections: AtomicU64::new(0),
-        datagram_admission_rejections: AtomicU64::new(0),
-        forward_queue_drops: AtomicU64::new(0),
-        tx_errors: AtomicU64::new(0),
-        pmtu_local_oversize: AtomicU64::new(0),
-        pmtu_queue_pressure: AtomicU64::new(0),
-        pmtu_ack_timeouts: AtomicU64::new(0),
-        pmtu_peer_teardowns: AtomicU64::new(0),
-        pmtu_protocol_errors: AtomicU64::new(0),
-        rx_datagrams: AtomicU64::new(0),
-        rx_bytes: AtomicU64::new(0),
-        fec: FecLink::new(
-            repair_rate
-                .min(hello.repair_rate.unwrap_or(0))
-                .min(crate::fec::MAX_RATE_MILLI),
-        ),
-        fec_ready: AsyncMutex::new(VecDeque::new()),
-        fec_tx_repairs: AtomicU64::new(0),
-        fec_rx_sources: AtomicU64::new(0),
-        fec_rx_repairs: AtomicU64::new(0),
-        fec_recovered: AtomicU64::new(0),
-        fec_lost: AtomicU64::new(0),
-        fec_discarded: AtomicU64::new(0),
-        fec_rate_limited: AtomicU64::new(0),
-        fec_reordered: AtomicU64::new(0),
-        fec_invalid: AtomicU64::new(0),
-        fec_feedback_sent: AtomicU64::new(0),
-        fec_feedback_retries: AtomicU64::new(0),
-        physical,
-        priority,
-        s0_stream_writers: Semaphore::new(8),
-        s1_stream_writers: Semaphore::new(32),
-        recovery_stream_writers: Semaphore::new(1),
-        topology_inbound_synced: AtomicBool::new(false),
-        topology_outbound_acked: AtomicBool::new(false),
-        topology_delta_outbox: AsyncMutex::new(TopologyDeltaOutbox::default()),
-        last_tx_millis: AtomicU64::new(monotonic_millis()),
-        last_rx_millis: AtomicU64::new(monotonic_millis()),
-        last_dataplane_warning_second: AtomicU64::new(u64::MAX),
-        forward_payloads,
-        forward_receiver: AsyncMutex::new(Some(forward_receiver)),
-    })
-}
-
-pub(super) fn next_receive_id() -> u32 {
-    RECEIVE_ID_ALLOCATOR
-        .get_or_init(|| Mutex::new(ReceiveIdAllocator::default()))
-        .lock()
-        .allocate()
-        .unwrap_or(1)
-}
-pub(super) fn release_receive_id(id: u32) {
-    RECEIVE_ID_ALLOCATOR
-        .get_or_init(|| Mutex::new(ReceiveIdAllocator::default()))
-        .lock()
-        .release(id);
-}
 #[derive(Debug)]
 struct AcceptAnyCertificate;
 impl ServerCertVerifier for AcceptAnyCertificate {
@@ -760,16 +267,42 @@ impl ServerCertVerifier for AcceptAnyCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{carrier::tests::accepting_peers, identity::generate};
+    use crate::{
+        carrier::{
+            handshake::{CAP_RELIABLE_TOPOLOGY_STREAM, HandshakeFrame},
+            read_bytes,
+            tests::accepting_peers,
+            write_bytes,
+        },
+        identity::{NodeId, encode_public, generate},
+        test_support::loopback_endpoint,
+    };
     use ed25519_dalek::Signer;
     use quinn::Connection;
+
+    fn endpoint() -> LinkEndpoint {
+        loopback_endpoint(CarrierProtocol::Quic)
+    }
+
+    /// Open a bare QUIC connection that skips the identity exchange.
+    async fn raw_connect(addr: SocketAddr) -> (LinkEndpoint, Connection) {
+        let client = endpoint();
+        let config = client_config(&LinkHealthConfig::default(), CarrierProtocol::Quic, true);
+        let connection = client
+            .quic()
+            .connect_with(config, addr, "tinect")
+            .unwrap()
+            .await
+            .unwrap();
+        (client, connection)
+    }
 
     #[tokio::test]
     async fn rejects_a_peer_that_disallows_inbound_connections() {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let peers = BTreeMap::from([(
             "client".to_owned(),
@@ -779,11 +312,12 @@ mod tests {
             },
         )]);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
-        let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+            tokio::spawn(async move { server.accept(&peers, true, &server_key, 0).await });
+        let client = endpoint();
 
         assert!(
-            connect(&client, addr, "server", &server_public, &client_key,)
+            client
+                .connect(addr, "server", &server_public, &client_key, 0)
                 .await
                 .is_err()
         );
@@ -796,19 +330,13 @@ mod tests {
     #[tokio::test]
     async fn closed_endpoint_is_reported_as_a_terminal_error() {
         let server_key = generate();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         server.close(0u32.into(), b"test shutdown");
 
         assert!(matches!(
-            accept(&server, &BTreeMap::new(), true, &server_key).await,
+            server.accept(&BTreeMap::new(), true, &server_key, 0).await,
             Err(CarrierError::EndpointClosed)
         ));
-    }
-
-    #[test]
-    fn client_config_wrappers_build() {
-        let _ = client_config();
-        let _ = client_config_with_link_health(&LinkHealthConfig::default());
     }
 
     #[test]
@@ -836,13 +364,16 @@ mod tests {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let server_task =
-            tokio::spawn(async move { accept(&server, &BTreeMap::new(), true, &server_key).await });
-        let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+            tokio::spawn(
+                async move { server.accept(&BTreeMap::new(), true, &server_key, 0).await },
+            );
+        let client = endpoint();
         assert!(
-            connect(&client, addr, "server", &server_public, &client_key,)
+            client
+                .connect(addr, "server", &server_public, &client_key, 0)
                 .await
                 .is_err()
         );
@@ -857,18 +388,13 @@ mod tests {
         // A client that finishes the identity stream without a hello fails
         // the accept at the hello decode stage.
         let server_key = generate();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let server_task = {
             let server_key = server_key.clone();
-            tokio::spawn(async move { accept(&server, &BTreeMap::new(), true, &server_key).await })
+            tokio::spawn(async move { server.accept(&BTreeMap::new(), true, &server_key, 0).await })
         };
-        let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
-        let connection = client
-            .connect_with(client_config(), addr, "tinect")
-            .unwrap()
-            .await
-            .unwrap();
+        let (_client, connection) = raw_connect(addr).await;
         let (mut send, _recv) = connection.open_bi().await.unwrap();
         send.finish().unwrap();
         assert!(matches!(
@@ -882,16 +408,13 @@ mod tests {
 
         // A client that closes without opening the identity stream fails the
         // accept at the stream stage (or earlier during hello reads).
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let server_task =
-            tokio::spawn(async move { accept(&server, &BTreeMap::new(), true, &server_key).await });
-        let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
-        let connection = client
-            .connect_with(client_config(), addr, "tinect")
-            .unwrap()
-            .await
-            .unwrap();
+            tokio::spawn(
+                async move { server.accept(&BTreeMap::new(), true, &server_key, 0).await },
+            );
+        let (_client, connection) = raw_connect(addr).await;
         connection.close(0u32.into(), b"test shutdown");
         assert!(matches!(
             server_task.await.unwrap(),
@@ -899,131 +422,10 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn bare_udp_connect_requires_the_shared_socket() {
-        let client_key = generate();
-        let server_key = generate();
-        let server_public = server_key.verifying_key();
-        let (server, server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let addr = server.local_addr().unwrap();
-        let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                server_bare.as_ref(),
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                &server_key,
-                0,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        // The bare carrier cannot operate without the endpoint's shared socket.
-        assert!(matches!(
-            connect_with_link_health_and_bare(
-                &client,
-                None,
-                addr,
-                CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                &client_key,
-                &LinkHealthConfig::default(),)
-            .await,
-            Err(CarrierError::Protocol(message)) if message == "bare UDP endpoint has no shared socket"
-        ));
-        let accepted = server_task.await.unwrap();
-        accepted.close("test shutdown");
-    }
-
-    #[tokio::test]
-    async fn bare_udp_accept_requires_the_shared_socket() {
-        let client_key = generate();
-        let server_key = generate();
-        let server_public = server_key.verifying_key();
-        let (server, _server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let addr = server.local_addr().unwrap();
-        let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                None,
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                &server_key,
-                0,
-            )
-            .await
-        });
-        let (client, client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        // The client may or may not observe the completed handshake: the
-        // accept side drops the connection as soon as the missing shared
-        // socket turns the authenticated Link into an error.
-        let result = connect_with_link_health_and_bare(
-            &client,
-            client_bare.as_ref(),
-            addr,
-            CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            &client_key,
-            &LinkHealthConfig::default(),
-        )
-        .await;
-        if let Ok(link) = result {
-            link.close("test shutdown");
-        }
-        assert!(matches!(
-            server_task.await.unwrap(),
-            Err(CarrierError::Protocol(message)) if message == "bare UDP endpoint has no shared socket"
-        ));
-    }
-
     /// Drive the identity exchange from a raw QUIC client so the accept side
     /// can be fed crafted hellos.
-    async fn write_raw_hello(addr: SocketAddr, hello: &[u8]) -> (Endpoint, Connection) {
-        let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
-        let connection = client
-            .connect_with(client_config(), addr, "tinect")
-            .unwrap()
-            .await
-            .unwrap();
+    async fn write_raw_hello(addr: SocketAddr, hello: &[u8]) -> (LinkEndpoint, Connection) {
+        let (client, connection) = raw_connect(addr).await;
         let (mut send, _recv) = connection.open_bi().await.unwrap();
         write_bytes(&mut send, hello).await.unwrap();
         (client, connection)
@@ -1033,11 +435,11 @@ mod tests {
     async fn accept_rejects_a_hello_with_mismatched_identity() {
         let client_key = generate();
         let server_key = generate();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
+            tokio::spawn(async move { server.accept(&peers, true, &server_key, 0).await });
         let nonce = [5; 32];
         // The hello is validly signed over a foreign identity, so only the
         // identity binding fails.
@@ -1058,11 +460,11 @@ mod tests {
     async fn accept_rejects_a_hello_with_an_invalid_signature() {
         let client_key = generate();
         let server_key = generate();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
+            tokio::spawn(async move { server.accept(&peers, true, &server_key, 0).await });
         // The signature covers a different nonce than the hello carries.
         let hello =
             HandshakeFrame::sign(&client_key, &[9; 32], 7, CAP_RELIABLE_TOPOLOGY_STREAM, None);
@@ -1079,11 +481,11 @@ mod tests {
     async fn accept_rejects_a_hello_without_reliable_topology_support() {
         let client_key = generate();
         let server_key = generate();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let peers = accepting_peers("client", &client_key);
         let server_task =
-            tokio::spawn(async move { accept(&server, &peers, true, &server_key).await });
+            tokio::spawn(async move { server.accept(&peers, true, &server_key, 0).await });
         let nonce = [7; 32];
         // The signature is valid for the (capability-free) hello, so the
         // rejection comes from the capability check itself.
@@ -1102,12 +504,12 @@ mod tests {
         let client_key = generate();
         let server_key = generate();
         let server_public = server_key.verifying_key();
-        let server = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = endpoint();
         let addr = server.local_addr().unwrap();
         let server_task = {
             let server_key = server_key.clone();
             tokio::spawn(async move {
-                let connection = server.accept().await.unwrap().await.unwrap();
+                let connection = server.quic().accept().await.unwrap().await.unwrap();
                 let (mut send, mut recv) = connection.accept_bi().await.unwrap();
                 let hello_bytes = read_bytes(&mut recv, usize::from(u16::MAX)).await.unwrap();
                 let (_, nonce) = HandshakeFrame::decode_hello(&hello_bytes).unwrap();
@@ -1121,9 +523,9 @@ mod tests {
                 let _ = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await;
             })
         };
-        let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = endpoint();
         assert!(matches!(
-            connect(&client, addr, "server", &server_public, &client_key).await,
+            client.connect(addr, "server", &server_public, &client_key, 0).await,
             Err(CarrierError::Protocol(message)) if message == "peer does not support reliable topology stream"
         ));
         server_task.await.unwrap();
@@ -1132,30 +534,19 @@ mod tests {
     #[tokio::test]
     async fn connect_reports_connection_failures() {
         let client_key = generate();
-        let client = endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = endpoint();
         // Connecting from a closed endpoint fails instead of producing a
         // half-initialized Link.
         client.close(0u32.into(), b"test shutdown");
-        let result = connect(
-            &client,
-            "127.0.0.1:9".parse().unwrap(),
-            "server",
-            &generate().verifying_key(),
-            &client_key,
-        )
-        .await;
+        let result = client
+            .connect(
+                "127.0.0.1:9".parse().unwrap(),
+                "server",
+                &generate().verifying_key(),
+                &client_key,
+                0,
+            )
+            .await;
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn receive_ids_are_nonzero_unique_and_reusable() {
-        let mut ids = ReceiveIdAllocator::default();
-        let first = ids.allocate().unwrap();
-        let second = ids.allocate().unwrap();
-        assert_ne!(first, 0);
-        assert_ne!(first, second);
-        ids.release(first);
-        let reused = ids.allocate().unwrap();
-        assert_ne!(reused, second);
     }
 }

@@ -13,7 +13,7 @@ struct LiveControlHarness {
     server_identity: NodeId,
     client_link: Arc<carrier::Link>,
     server_link: Arc<carrier::Link>,
-    client_endpoint: quinn::Endpoint,
+    client_endpoint: carrier::LinkEndpoint,
     runtime: Runtime,
     supervisor: crate::task::DaemonSupervisor,
     router: Arc<Router>,
@@ -428,15 +428,8 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let client_key = identity::generate();
     let server_key = identity::generate();
     let server_public = server_key.verifying_key();
-    let (server_endpoint, _) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let server_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::QuicFull);
     let server_address = server_endpoint.local_addr().unwrap();
     let peers = std::collections::BTreeMap::from([(
         "client".to_owned(),
@@ -447,39 +440,18 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     )]);
     let accept_key = server_key.clone();
     let server_task = tokio::spawn(async move {
-        carrier::accept_with_bare(
-            &server_endpoint,
-            None,
-            crate::config::CarrierProtocol::QuicFull,
-            &peers,
-            false,
-            &accept_key,
-        )
-        .await
-        .unwrap()
+        server_endpoint
+            .accept(&peers, false, &accept_key, 0)
+            .await
+            .unwrap()
     });
-    let (client_endpoint, _) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let client_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::QuicFull);
     let client_link = Arc::new(
-        carrier::connect_with_link_health_and_bare(
-            &client_endpoint,
-            None,
-            server_address,
-            crate::config::CarrierProtocol::QuicFull,
-            "server",
-            &server_public,
-            &client_key,
-            &crate::config::LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap(),
+        client_endpoint
+            .connect(server_address, "server", &server_public, &client_key, 0)
+            .await
+            .unwrap(),
     );
     let server_link = Arc::new(server_task.await.unwrap());
     let server_identity = identity::NodeId::of(&server_key.verifying_key());
@@ -1973,15 +1945,8 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     let downstream_identity = identity::NodeId::of(&downstream_key.verifying_key());
     let server_public = server_key.verifying_key();
 
-    let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::Quic,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let server_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
     let server_address = server_endpoint.local_addr().unwrap();
     let server_endpoint = Arc::new(server_endpoint);
     let peer = |name: &str, key: &ed25519_dalek::SigningKey| {
@@ -2001,88 +1966,30 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         let peers = peers.clone();
         let key = server_key.clone();
         let endpoint = server_endpoint.clone();
-        let bare = server_bare.clone();
-        async move {
-            carrier::accept_with_bare_and_fec(
-                &endpoint,
-                bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                &key,
-                0,
-            )
-            .await
-            .unwrap()
-        }
+        async move { endpoint.accept(&peers, false, &key, 0).await.unwrap() }
     });
     let accept_downstream = tokio::spawn({
         let peers = peers.clone();
         let key = server_key.clone();
         let endpoint = server_endpoint.clone();
-        let bare = server_bare.clone();
-        async move {
-            carrier::accept_with_bare_and_fec(
-                &endpoint,
-                bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                &key,
-                0,
-            )
-            .await
-            .unwrap()
-        }
+        async move { endpoint.accept(&peers, false, &key, 0).await.unwrap() }
     });
 
-    let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::Quic,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let client_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
     let client_link = Arc::new(
-        carrier::connect_with_link_health_and_bare_and_fec(
-            &client_endpoint,
-            client_bare.as_ref(),
-            server_address,
-            crate::config::CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            &client_key,
-            &crate::config::LinkHealthConfig::default(),
-            0,
-        )
-        .await
-        .unwrap(),
+        client_endpoint
+            .connect(server_address, "server", &server_public, &client_key, 0)
+            .await
+            .unwrap(),
     );
-    let (downstream_endpoint, downstream_bare) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::Quic,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let downstream_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
     let downstream_link = Arc::new(
-        carrier::connect_with_link_health_and_bare_and_fec(
-            &downstream_endpoint,
-            downstream_bare.as_ref(),
-            server_address,
-            crate::config::CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            &downstream_key,
-            &crate::config::LinkHealthConfig::default(),
-            0,
-        )
-        .await
-        .unwrap(),
+        downstream_endpoint
+            .connect(server_address, "server", &server_public, &downstream_key, 0)
+            .await
+            .unwrap(),
     );
     let first_accept = Arc::new(accept_client.await.unwrap());
     let second_accept = Arc::new(accept_downstream.await.unwrap());
@@ -2684,15 +2591,8 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     let downstream_identity = identity::NodeId::of(&downstream_key.verifying_key());
     let server_public = server_key.verifying_key();
 
-    let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::Quic,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let server_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
     let server_address = server_endpoint.local_addr().unwrap();
     let server_endpoint = Arc::new(server_endpoint);
     let peer = |name: &str, key: &ed25519_dalek::SigningKey| {
@@ -2712,88 +2612,30 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
         let peers = peers.clone();
         let key = server_key.clone();
         let endpoint = server_endpoint.clone();
-        let bare = server_bare.clone();
-        async move {
-            carrier::accept_with_bare_and_fec(
-                &endpoint,
-                bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                &key,
-                0,
-            )
-            .await
-            .unwrap()
-        }
+        async move { endpoint.accept(&peers, false, &key, 0).await.unwrap() }
     });
     let accept_downstream = tokio::spawn({
         let peers = peers.clone();
         let key = server_key.clone();
         let endpoint = server_endpoint.clone();
-        let bare = server_bare.clone();
-        async move {
-            carrier::accept_with_bare_and_fec(
-                &endpoint,
-                bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                &key,
-                0,
-            )
-            .await
-            .unwrap()
-        }
+        async move { endpoint.accept(&peers, false, &key, 0).await.unwrap() }
     });
 
-    let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::Quic,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let client_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
     let client_link = Arc::new(
-        carrier::connect_with_link_health_and_bare_and_fec(
-            &client_endpoint,
-            client_bare.as_ref(),
-            server_address,
-            crate::config::CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            &client_key,
-            &crate::config::LinkHealthConfig::default(),
-            0,
-        )
-        .await
-        .unwrap(),
+        client_endpoint
+            .connect(server_address, "server", &server_public, &client_key, 0)
+            .await
+            .unwrap(),
     );
-    let (downstream_endpoint, downstream_bare) = carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::Quic,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let downstream_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
     let downstream_link = Arc::new(
-        carrier::connect_with_link_health_and_bare_and_fec(
-            &downstream_endpoint,
-            downstream_bare.as_ref(),
-            server_address,
-            crate::config::CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            &downstream_key,
-            &crate::config::LinkHealthConfig::default(),
-            0,
-        )
-        .await
-        .unwrap(),
+        downstream_endpoint
+            .connect(server_address, "server", &server_public, &downstream_key, 0)
+            .await
+            .unwrap(),
     );
     let first_accept = Arc::new(accept_client.await.unwrap());
     let second_accept = Arc::new(accept_downstream.await.unwrap());
@@ -3381,9 +3223,9 @@ struct ThreeNodeHarness {
     downstream_link: Arc<carrier::Link>,
     server_client_link: Arc<carrier::Link>,
     server_downstream_link: Arc<carrier::Link>,
-    client_endpoint: quinn::Endpoint,
-    downstream_endpoint: quinn::Endpoint,
-    server_endpoint: Arc<quinn::Endpoint>,
+    client_endpoint: carrier::LinkEndpoint,
+    downstream_endpoint: carrier::LinkEndpoint,
+    server_endpoint: Arc<carrier::LinkEndpoint>,
     runtime: Runtime,
     router: Arc<Router>,
     supervisor: crate::task::DaemonSupervisor,
@@ -3400,15 +3242,8 @@ impl ThreeNodeHarness {
         let downstream_identity = identity::NodeId::of(&downstream_key.verifying_key());
         let server_public = server_key.verifying_key();
 
-        let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let server_endpoint =
+            crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
         let server_address = server_endpoint.local_addr().unwrap();
         let server_endpoint = Arc::new(server_endpoint);
         let peer = |name: &str, key: &ed25519_dalek::SigningKey| {
@@ -3428,88 +3263,30 @@ impl ThreeNodeHarness {
             let peers = peers.clone();
             let key = server_key.clone();
             let endpoint = server_endpoint.clone();
-            let bare = server_bare.clone();
-            async move {
-                carrier::accept_with_bare_and_fec(
-                    &endpoint,
-                    bare.as_ref(),
-                    crate::config::CarrierProtocol::Quic,
-                    &peers,
-                    false,
-                    &key,
-                    0,
-                )
-                .await
-                .unwrap()
-            }
+            async move { endpoint.accept(&peers, false, &key, 0).await.unwrap() }
         });
         let accept_downstream = tokio::spawn({
             let peers = peers.clone();
             let key = server_key.clone();
             let endpoint = server_endpoint.clone();
-            let bare = server_bare.clone();
-            async move {
-                carrier::accept_with_bare_and_fec(
-                    &endpoint,
-                    bare.as_ref(),
-                    crate::config::CarrierProtocol::Quic,
-                    &peers,
-                    false,
-                    &key,
-                    0,
-                )
-                .await
-                .unwrap()
-            }
+            async move { endpoint.accept(&peers, false, &key, 0).await.unwrap() }
         });
 
-        let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let client_endpoint =
+            crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
         let client_link = Arc::new(
-            carrier::connect_with_link_health_and_bare_and_fec(
-                &client_endpoint,
-                client_bare.as_ref(),
-                server_address,
-                crate::config::CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                &client_key,
-                &crate::config::LinkHealthConfig::default(),
-                0,
-            )
-            .await
-            .unwrap(),
+            client_endpoint
+                .connect(server_address, "server", &server_public, &client_key, 0)
+                .await
+                .unwrap(),
         );
-        let (downstream_endpoint, downstream_bare) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let downstream_endpoint =
+            crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::Quic);
         let downstream_link = Arc::new(
-            carrier::connect_with_link_health_and_bare_and_fec(
-                &downstream_endpoint,
-                downstream_bare.as_ref(),
-                server_address,
-                crate::config::CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                &downstream_key,
-                &crate::config::LinkHealthConfig::default(),
-                0,
-            )
-            .await
-            .unwrap(),
+            downstream_endpoint
+                .connect(server_address, "server", &server_public, &downstream_key, 0)
+                .await
+                .unwrap(),
         );
         let first_accept = Arc::new(accept_client.await.unwrap());
         let second_accept = Arc::new(accept_downstream.await.unwrap());

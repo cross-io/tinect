@@ -1,5 +1,5 @@
 use super::*;
-use crate::carrier::Link;
+use crate::carrier::{Link, LinkEndpoint};
 use crate::circuit::CircuitId;
 use crate::config::{CarrierProtocol, TunConfig};
 use crate::identity;
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-async fn connected_links() -> (Arc<Link>, Arc<Link>, quinn::Endpoint, quinn::Endpoint) {
+async fn connected_links() -> (Arc<Link>, Arc<Link>, LinkEndpoint, LinkEndpoint) {
     let pair = LinkPairSpec {
         protocol: CarrierProtocol::QuicFull,
         ..Default::default()

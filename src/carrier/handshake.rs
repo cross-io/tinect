@@ -1,13 +1,229 @@
 //! The authenticated Link handshake: the signed Hello and its acknowledgement.
 
-use super::CarrierError;
+use super::{CarrierError, read_bytes, write_bytes};
 use crate::{
-    identity::{self, NodeId},
+    config::Peer,
+    identity::{self, NodeId, encode_public},
+    physical::PhysicalSession,
+    priority::{self, PriorityClass},
     wire::{Reader, Writer},
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use parking_lot::Mutex;
+use quinn::Connection;
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::SocketAddr,
+    sync::OnceLock,
+};
 
 pub const CAP_RELIABLE_TOPOLOGY_STREAM: u32 = 1;
+
+/// What a completed handshake establishes for one Link.
+pub(super) struct Handshake {
+    /// The peer key proven by the handshake signature.
+    pub(super) peer_key: VerifyingKey,
+    pub(super) peer_identity: NodeId,
+    pub(super) physical: PhysicalSession,
+    /// The id the peer puts on bare frames addressed to this Link.
+    pub(super) local_receive_id: ReceiveId,
+    /// The id this Link puts on bare frames addressed to the peer.
+    pub(super) remote_receive_id: u32,
+    /// The negotiated FEC repair rate; zero disables FEC.
+    pub(super) repair_rate: u16,
+    /// The connection's RFC-0017 gate. The identity exchange is its first S0
+    /// writer, and the same admission domain then serves the Link.
+    pub(super) priority: priority::Gate,
+}
+
+/// Initiator side: send a signed Hello with a fresh nonce and verify that
+/// the acknowledgement comes from `peer_key`.
+pub(super) async fn initiate(
+    connection: &Connection,
+    local_key: &SigningKey,
+    peer_key: &VerifyingKey,
+    repair_rate: u16,
+) -> Result<Handshake, CarrierError> {
+    let priority = priority::Gate::default();
+    if !priority.admit_stream(PriorityClass::S0, 0).await {
+        return Err(CarrierError::AdmissionRejected);
+    }
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(|e| CarrierError::Protocol(e.to_string()))?;
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).expect("OS random source unavailable");
+    let local_receive_id = ReceiveId::allocate();
+    let hello = HandshakeFrame::sign(
+        local_key,
+        &nonce,
+        local_receive_id.get(),
+        CAP_RELIABLE_TOPOLOGY_STREAM,
+        (repair_rate != 0).then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
+    );
+    write_bytes(&mut send, &hello.encode_hello(&nonce)?).await?;
+    let ack = HandshakeFrame::decode_ack(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)?;
+    ack.verify_from(peer_key, &nonce)?;
+    require_reliable_topology(ack.capabilities)?;
+    Ok(Handshake {
+        peer_key: *peer_key,
+        peer_identity: ack.identity,
+        physical: physical_session(local_key, peer_key, &nonce)?,
+        local_receive_id,
+        remote_receive_id: ack.receive_id,
+        repair_rate: negotiated_repair_rate(repair_rate, ack.repair_rate),
+        priority,
+    })
+}
+
+/// Responder side: authenticate the Hello as one of `peers` and answer it.
+/// Returns the configured name of the authenticated peer.
+pub(super) async fn respond(
+    connection: &Connection,
+    peers: &BTreeMap<String, Peer>,
+    accept_connections: bool,
+    local_key: &SigningKey,
+    repair_rate: u16,
+) -> Result<(String, Handshake), CarrierError> {
+    let remote = connection.remote_address();
+    let priority = priority::Gate::default();
+    let (mut send, mut recv) = connection
+        .accept_bi()
+        .await
+        .map_err(inbound_failure(remote, "opening identity stream"))?;
+    let (hello, nonce) =
+        HandshakeFrame::decode_hello(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)
+            .map_err(inbound_failure(remote, "reading identity hello"))?;
+    let public_key = encode_public(&hello.public_key);
+    let Some((peer_name, peer)) = peers.iter().find(|(_, peer)| peer.public_key == public_key)
+    else {
+        return Err(CarrierError::Identity(
+            "unknown peer cannot establish a link".into(),
+        ));
+    };
+    if !peer.accepts_connections(accept_connections) {
+        return Err(CarrierError::Identity(
+            "peer is not allowed to connect".into(),
+        ));
+    }
+    if hello.identity != NodeId::of(&hello.public_key) {
+        return Err(CarrierError::Identity(
+            "peer identity does not match public key".into(),
+        ));
+    }
+    hello.verify(&nonce)?;
+    require_reliable_topology(hello.capabilities)?;
+    let local_receive_id = ReceiveId::allocate();
+    let ack = HandshakeFrame::sign(
+        local_key,
+        &nonce,
+        local_receive_id.get(),
+        CAP_RELIABLE_TOPOLOGY_STREAM,
+        (repair_rate != 0 && hello.repair_rate.is_some_and(|rate| rate != 0))
+            .then_some(repair_rate.min(crate::fec::MAX_RATE_MILLI)),
+    );
+    if !priority.admit_stream(PriorityClass::S0, 0).await {
+        return Err(CarrierError::AdmissionRejected);
+    }
+    write_bytes(&mut send, &ack.encode_ack()?)
+        .await
+        .map_err(inbound_failure(remote, "sending identity acknowledgement"))?;
+    Ok((
+        peer_name.clone(),
+        Handshake {
+            peer_key: hello.public_key,
+            peer_identity: hello.identity,
+            physical: physical_session(local_key, &hello.public_key, &nonce)?,
+            local_receive_id,
+            remote_receive_id: hello.receive_id,
+            repair_rate: negotiated_repair_rate(repair_rate, hello.repair_rate),
+            priority,
+        },
+    ))
+}
+
+fn inbound_failure<E: std::fmt::Display>(
+    remote: SocketAddr,
+    stage: &'static str,
+) -> impl FnOnce(E) -> CarrierError {
+    move |error| CarrierError::InboundHandshake {
+        remote,
+        stage,
+        reason: error.to_string(),
+    }
+}
+
+fn require_reliable_topology(capabilities: u32) -> Result<(), CarrierError> {
+    if capabilities & CAP_RELIABLE_TOPOLOGY_STREAM == 0 {
+        return Err(CarrierError::Protocol(
+            "peer does not support reliable topology stream".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn physical_session(
+    local_key: &SigningKey,
+    peer_key: &VerifyingKey,
+    nonce: &[u8; 32],
+) -> Result<PhysicalSession, CarrierError> {
+    PhysicalSession::new(local_key, peer_key, nonce)
+        .map_err(|e| CarrierError::Protocol(e.to_string()))
+}
+
+/// FEC runs only when both sides offer it, at the lower of the two rates.
+fn negotiated_repair_rate(local: u16, peer: Option<u16>) -> u16 {
+    local.min(peer.unwrap_or(0)).min(crate::fec::MAX_RATE_MILLI)
+}
+
+/// A process-unique, non-zero bare receive id. Dropping it releases the id,
+/// so a failed handshake cannot leak one.
+#[derive(Debug)]
+pub(super) struct ReceiveId(u32);
+
+impl ReceiveId {
+    fn allocate() -> Self {
+        Self(receive_id_allocator().allocate().unwrap_or(1))
+    }
+
+    pub(super) fn get(&self) -> u32 {
+        self.0
+    }
+}
+
+impl Drop for ReceiveId {
+    fn drop(&mut self) {
+        receive_id_allocator().release(self.0);
+    }
+}
+
+fn receive_id_allocator() -> parking_lot::MutexGuard<'static, ReceiveIdAllocator> {
+    static ALLOCATOR: OnceLock<Mutex<ReceiveIdAllocator>> = OnceLock::new();
+    ALLOCATOR.get_or_init(Default::default).lock()
+}
+
+#[derive(Default)]
+struct ReceiveIdAllocator {
+    active: HashSet<u32>,
+    next: u32,
+}
+
+impl ReceiveIdAllocator {
+    fn allocate(&mut self) -> Option<u32> {
+        for _ in 0..u32::MAX {
+            self.next = self.next.wrapping_add(1).max(1);
+            if self.active.insert(self.next) {
+                return Some(self.next);
+            }
+        }
+        None
+    }
+
+    fn release(&mut self, id: u32) {
+        self.active.remove(&id);
+    }
+}
 
 /// The two Link handshake frames. The initiator's Hello carries a fresh
 /// nonce; the acceptor's acknowledgement omits it from the wire but still
@@ -424,5 +640,17 @@ mod tests {
         assert!(extended.verify(&nonce).is_err());
         let rated = HandshakeFrame::sign(&key, &nonce, 12, CAP_RELIABLE_TOPOLOGY_STREAM, Some(750));
         assert!(rated.verify(&nonce).is_ok());
+    }
+
+    #[test]
+    fn receive_ids_are_nonzero_unique_and_reusable() {
+        let mut ids = ReceiveIdAllocator::default();
+        let first = ids.allocate().unwrap();
+        let second = ids.allocate().unwrap();
+        assert_ne!(first, 0);
+        assert_ne!(first, second);
+        ids.release(first);
+        let reused = ids.allocate().unwrap();
+        assert_ne!(reused, second);
     }
 }

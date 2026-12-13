@@ -247,28 +247,24 @@ mod tests {
             idle_timeout_secs: 35,
             reconnect_interval_secs: 2,
         };
-        let (listener, _) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &health,
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let bind = |address| {
+            carrier::LinkEndpoint::bind(
+                crate::config::CarrierProtocol::Quic,
+                address,
+                &health,
+                &carrier::UnderlayOptions::default(),
+            )
+            .unwrap()
+        };
+        let listener = bind("127.0.0.1:0".parse().unwrap());
         let listener_addr = listener.local_addr().unwrap();
         let listener_port = listener_addr.port();
         assert_ne!(listener_port, 0);
 
-        let (outbound, _) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            outbound_bind_address(listener_addr, "198.51.100.20:4433".parse().unwrap()),
-            &health,
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
+        let outbound = bind(outbound_bind_address(
+            listener_addr,
+            "198.51.100.20:4433".parse().unwrap(),
+        ));
         let outbound_port = outbound.local_addr().unwrap().port();
         assert_ne!(outbound_port, 0);
         assert_ne!(outbound_port, listener_port);

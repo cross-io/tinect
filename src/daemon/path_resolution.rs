@@ -1,7 +1,12 @@
 //! Topology-backed path and capacity proof resolution for circuit workers.
 
-use super::support::{link_inner_mtu, unix_now, wire_identity};
-use crate::{carrier, config::Config, identity::NodeId, topology::Topology};
+use super::support::{link_inner_mtu, unix_now};
+use crate::{
+    carrier,
+    config::Config,
+    identity::{NodeDirectory, NodeId},
+    topology::Topology,
+};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -74,6 +79,7 @@ pub(crate) async fn path_proof_valid_until(
 
 pub(crate) async fn resolve_paths(
     config: &Config,
+    directory: &NodeDirectory,
     destination: &str,
     topology: &Arc<tokio::sync::RwLock<Topology>>,
 ) -> Vec<Vec<NodeId>> {
@@ -88,7 +94,7 @@ pub(crate) async fn resolve_paths(
                 configured
                     .path
                     .iter()
-                    .filter_map(|name| wire_identity(config, name))
+                    .filter_map(|name| directory.identity(name))
                     .collect()
             })
             .collect();
@@ -96,12 +102,10 @@ pub(crate) async fn resolve_paths(
     let policy = config
         .path_policies
         .get(destination)
-        .map(|policy| policy.resolve(|name| wire_identity(config, name)))
+        .map(|policy| policy.resolve(|name| directory.identity(name)))
         .unwrap_or_default();
-    let Some(local) = wire_identity(config, &config.id) else {
-        return Vec::new();
-    };
-    let Some(destination) = wire_identity(config, destination) else {
+    let local = directory.local();
+    let Some(destination) = directory.identity(destination) else {
         return Vec::new();
     };
     topology
@@ -118,7 +122,7 @@ pub(crate) async fn resolve_paths(
 mod tests {
     use super::*;
     use crate::identity;
-    use crate::test_support::{link_pair, node};
+    use crate::test_support::{directory, link_pair, node};
     use crate::topology::LinkMetric;
 
     fn lsa_for(
@@ -171,11 +175,34 @@ mod tests {
     async fn manual_paths_filter_short_paths_and_translate_names_to_wire_ids() {
         let config = config_with_identity();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let paths = resolve_paths(&config, "exit", &topology).await;
+        let paths = resolve_paths(&config, &directory(&config), "exit", &topology).await;
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].len(), 2);
-        assert_eq!(paths[0][0], config.local_identity().unwrap());
+        assert_eq!(paths[0][0], directory(&config).local());
         assert_eq!(paths[0][1], config.peer_identity("exit").unwrap());
+    }
+
+    #[tokio::test]
+    async fn resolution_never_rereads_the_identity_key_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("node.key");
+        let key = identity::generate();
+        identity::save_secret(&key_path, &key).unwrap();
+        let mut config = config_with_identity();
+        config.identity_key = None;
+        config.identity_key_path = Some(key_path.to_string_lossy().into_owned());
+        let directory = config.node_directory(&config.load_identity().unwrap().verifying_key());
+        // A key file that disappears after startup must not change paths.
+        std::fs::remove_file(&key_path).unwrap();
+        let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
+        let paths = resolve_paths(&config, &directory, "exit", &topology).await;
+        assert_eq!(
+            paths,
+            vec![vec![
+                NodeId::of(&key.verifying_key()),
+                config.peer_identity("exit").unwrap()
+            ]]
+        );
     }
 
     #[tokio::test]
@@ -183,13 +210,17 @@ mod tests {
         let config = config_with_identity();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         assert!(
-            resolve_paths(&config, "missing", &topology)
+            resolve_paths(&config, &directory(&config), "missing", &topology)
                 .await
                 .is_empty()
         );
         let mut config = config;
         config.peers.get_mut("exit").unwrap().paths.clear();
-        assert!(resolve_paths(&config, "exit", &topology).await.is_empty());
+        assert!(
+            resolve_paths(&config, &directory(&config), "exit", &topology)
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -218,7 +249,7 @@ mod tests {
                 max_hops: Some(4),
             },
         );
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let now = unix_now();
         topology
@@ -258,7 +289,7 @@ mod tests {
             )
             .unwrap();
 
-        let paths = resolve_paths(&config, "exit", &topology).await;
+        let paths = resolve_paths(&config, &directory(&config), "exit", &topology).await;
         assert_eq!(paths, vec![vec![local, relay, exit]]);
     }
 

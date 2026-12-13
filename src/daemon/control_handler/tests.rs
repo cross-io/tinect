@@ -4576,6 +4576,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         crate::daemon::circuit_reconciler::CircuitReconcileContext::new(
             &source_runtime,
             Arc::new(client_key.clone()),
+            crate::test_support::directory(&source_runtime.config),
             source_supervisor.clone(),
         ),
     );

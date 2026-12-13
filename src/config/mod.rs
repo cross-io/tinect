@@ -1,8 +1,9 @@
 use crate::{
-    identity::{self, NodeId},
+    identity::{self, NodeDirectory, NodeId},
     policy::Protocol,
     route_sets::{RouteSetLoader, RouteSetRegistry, SetId},
 };
+use ed25519_dalek::VerifyingKey;
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -2034,54 +2035,33 @@ impl Config {
     /// later route refreshes do not need to infer the path again.
     pub fn route_overrides_for_wire(
         &self,
+        directory: &NodeDirectory,
         destination: &str,
         wire_path: &[NodeId],
     ) -> Vec<RouteOverride> {
-        let Some(peer) = self.peers.get(destination) else {
-            return Vec::new();
-        };
-        peer.paths
-            .iter()
-            .find(|configured| {
-                configured.path.len() == wire_path.len()
-                    && configured
-                        .path
-                        .iter()
-                        .zip(wire_path)
-                        .all(|(name, identity)| self.wire_identity(name) == Some(*identity))
-            })
+        self.peers
+            .get(destination)
+            .and_then(|peer| configured_path_for_wire(peer, directory, wire_path))
             .map(|configured| configured.override_routes.clone())
             .unwrap_or_default()
     }
 
     /// Resolves the DNS upstream precedence for one Circuit lease:
     /// path override, destination peer override, then the global FakeIP list.
-    pub fn upstream_dns_for_wire(&self, destination: &str, wire_path: &[NodeId]) -> Vec<DnsServer> {
+    pub fn upstream_dns_for_wire(
+        &self,
+        directory: &NodeDirectory,
+        destination: &str,
+        wire_path: &[NodeId],
+    ) -> Vec<DnsServer> {
         let Some(peer) = self.peers.get(destination) else {
             return Vec::new();
         };
-        peer.paths
-            .iter()
-            .find(|configured| {
-                configured.path.len() == wire_path.len()
-                    && configured
-                        .path
-                        .iter()
-                        .zip(wire_path)
-                        .all(|(name, identity)| self.wire_identity(name) == Some(*identity))
-            })
+        configured_path_for_wire(peer, directory, wire_path)
             .and_then(|configured| configured.override_upstream_dns.clone())
             .or_else(|| peer.upstream_dns.clone())
             .or_else(|| self.fake_ip.as_ref().map(|fake| fake.upstream_dns.clone()))
             .unwrap_or_default()
-    }
-
-    fn wire_identity(&self, name: &str) -> Option<NodeId> {
-        if name == self.id {
-            self.local_identity().ok()
-        } else {
-            self.peer_identity(name)
-        }
     }
 
     /// Returns all prefixes that may be introduced by a path override. These
@@ -2177,9 +2157,10 @@ impl Config {
             .collect()
     }
 
-    /// Resolves a local operator-facing node name to its wire identity.
-    /// Node names never cross the network boundary; wire protocols use the
-    /// stable hash of the configured Ed25519 public key instead.
+    /// Resolves a peer name to its wire identity for the static status
+    /// snapshot. Node names never cross the network boundary; wire protocols
+    /// use the stable hash of the configured Ed25519 public key instead. A
+    /// running daemon resolves names through its [`NodeDirectory`].
     pub fn peer_identity(&self, name: &str) -> Option<NodeId> {
         self.peers.get(name).and_then(|peer| {
             identity::decode_public(&peer.public_key)
@@ -2188,27 +2169,39 @@ impl Config {
         })
     }
 
-    /// Looks up a configured peer by its wire identity. Paths use identities
-    /// rather than local configuration names.
-    pub fn peer_by_identity(&self, identity: &NodeId) -> Option<&Peer> {
-        self.peers
-            .iter()
-            .find_map(|(name, peer)| (self.peer_identity(name) == Some(*identity)).then_some(peer))
-    }
-
-    /// Returns the local operator-facing name for a configured wire identity.
-    /// This is intentionally only a presentation lookup: authorization and
-    /// all wire protocols continue to use the public-key fingerprint.
-    pub fn peer_name_by_identity(&self, identity: &NodeId) -> Option<&str> {
-        self.peers.iter().find_map(|(name, _)| {
-            (self.peer_identity(name) == Some(*identity)).then_some(name.as_str())
-        })
-    }
-
-    pub fn local_identity(&self) -> Result<NodeId, identity::IdentityError> {
-        Ok(NodeId::of(&self.load_identity()?.verifying_key()))
+    /// Builds the identity directory of this node from its loaded public key,
+    /// parsing every configured peer key once. A peer whose key does not parse
+    /// (which validation rejects) is absent.
+    pub fn node_directory(&self, local_key: &VerifyingKey) -> NodeDirectory {
+        NodeDirectory::new(
+            &self.id,
+            local_key,
+            self.peers.iter().filter_map(|(name, peer)| {
+                Some((
+                    name.clone(),
+                    identity::decode_public(&peer.public_key).ok()?,
+                ))
+            }),
+        )
     }
 }
+
+/// The configured manual path of `peer` whose nodes are exactly `wire_path`.
+fn configured_path_for_wire<'a>(
+    peer: &'a Peer,
+    directory: &NodeDirectory,
+    wire_path: &[NodeId],
+) -> Option<&'a ConfiguredPath> {
+    peer.paths.iter().find(|configured| {
+        configured.path.len() == wire_path.len()
+            && configured
+                .path
+                .iter()
+                .zip(wire_path)
+                .all(|(name, identity)| directory.identity(name) == Some(*identity))
+    })
+}
+
 fn validate_path(
     local: &str,
     dest: &str,
@@ -2629,12 +2622,20 @@ connect_to: [b]
         let wire_path = vec![configured.peer_identity("b").unwrap()];
 
         assert_eq!(
-            configured.route_overrides_for_wire("b", &wire_path),
+            configured.route_overrides_for_wire(
+                &crate::test_support::directory(&configured),
+                "b",
+                &wire_path
+            ),
             overrides
         );
         assert!(
             configured
-                .route_overrides_for_wire("unknown", &wire_path)
+                .route_overrides_for_wire(
+                    &crate::test_support::directory(&configured),
+                    "unknown",
+                    &wire_path
+                )
                 .is_empty()
         );
     }
@@ -2653,22 +2654,37 @@ connect_to: [b]
         let peer: Vec<DnsServer> = serde_yaml::from_str("[8.8.8.8]\n").unwrap();
         let path: Vec<DnsServer> = serde_yaml::from_str("[9.9.9.9:5353]\n").unwrap();
         let wire_path = vec![
-            configured.local_identity().unwrap(),
+            crate::test_support::directory(&configured).local(),
             configured.peer_identity("b").unwrap(),
         ];
 
         assert_eq!(
-            configured.upstream_dns_for_wire("b", &wire_path)[0].socket_addr(),
+            configured.upstream_dns_for_wire(
+                &crate::test_support::directory(&configured),
+                "b",
+                &wire_path
+            )[0]
+            .socket_addr(),
             "1.1.1.1:53".parse().unwrap()
         );
         configured.peers.get_mut("b").unwrap().upstream_dns = Some(peer);
         assert_eq!(
-            configured.upstream_dns_for_wire("b", &wire_path)[0].socket_addr(),
+            configured.upstream_dns_for_wire(
+                &crate::test_support::directory(&configured),
+                "b",
+                &wire_path
+            )[0]
+            .socket_addr(),
             "8.8.8.8:53".parse().unwrap()
         );
         configured.peers.get_mut("b").unwrap().paths[0].override_upstream_dns = Some(path);
         assert_eq!(
-            configured.upstream_dns_for_wire("b", &wire_path)[0].socket_addr(),
+            configured.upstream_dns_for_wire(
+                &crate::test_support::directory(&configured),
+                "b",
+                &wire_path
+            )[0]
+            .socket_addr(),
             "9.9.9.9:5353".parse().unwrap()
         );
     }
@@ -2965,13 +2981,26 @@ paths:
     }
 
     #[test]
-    fn looks_up_peer_by_wire_identity() {
+    fn node_directory_maps_names_and_wire_identities_both_ways() {
         let configured = config();
+        let local = crate::test_support::verifying_key("local");
+        let directory = configured.node_directory(&local);
         let identity = configured.peer_identity("b").unwrap();
-        assert!(configured.peer_by_identity(&identity).is_some());
-        assert_eq!(configured.peer_name_by_identity(&identity), Some("b"));
-        assert!(configured.peer_by_identity(&node("not-a-peer")).is_none());
-        assert_eq!(configured.peer_name_by_identity(&node("not-a-peer")), None);
+        assert_eq!(directory.local(), NodeId::of(&local));
+        assert_eq!(directory.identity(&configured.id), Some(directory.local()));
+        assert_eq!(directory.identity("b"), Some(identity));
+        assert_eq!(directory.name(&identity), Some("b"));
+        assert_eq!(
+            directory.name(&directory.local()),
+            Some(configured.id.as_str())
+        );
+        assert_eq!(
+            directory.peer_key_by_identity(&identity),
+            directory.peer_key("b")
+        );
+        assert_eq!(directory.name(&node("not-a-peer")), None);
+        assert_eq!(directory.peer_key_by_identity(&node("not-a-peer")), None);
+        assert_eq!(directory.peer_key_by_identity(&directory.local()), None);
     }
 
     #[test]
@@ -4025,7 +4054,11 @@ tun: {enabled: false}
     #[test]
     fn upstream_dns_for_unknown_destination_is_empty() {
         let configured = config();
-        assert!(configured.upstream_dns_for_wire("unknown", &[]).is_empty());
+        assert!(
+            configured
+                .upstream_dns_for_wire(&crate::test_support::directory(&configured), "unknown", &[])
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4685,30 +4718,46 @@ tun: {enabled: false}
             priority_delta: None,
             ..Default::default()
         }];
-        let local = configured.local_identity().unwrap();
+        let local = crate::test_support::directory(&configured).local();
         let peer = configured.peer_identity("b").unwrap();
 
         // Length mismatch and first-hop identity mismatch both miss.
         assert!(
             configured
-                .route_overrides_for_wire("b", std::slice::from_ref(&peer))
+                .route_overrides_for_wire(
+                    &crate::test_support::directory(&configured),
+                    "b",
+                    std::slice::from_ref(&peer)
+                )
                 .is_empty()
         );
         assert!(
             configured
-                .route_overrides_for_wire("b", &[node("deadbeef"), peer])
+                .route_overrides_for_wire(
+                    &crate::test_support::directory(&configured),
+                    "b",
+                    &[node("deadbeef"), peer]
+                )
                 .is_empty()
         );
         assert_eq!(
             configured
-                .route_overrides_for_wire("b", &[local, peer])
+                .route_overrides_for_wire(
+                    &crate::test_support::directory(&configured),
+                    "b",
+                    &[local, peer]
+                )
                 .len(),
             1
         );
 
         // upstream_dns falls back to the global FakeIP list when the wire
         // path matches no configured manual path.
-        let upstream = configured.upstream_dns_for_wire("b", &[peer]);
+        let upstream = configured.upstream_dns_for_wire(
+            &crate::test_support::directory(&configured),
+            "b",
+            &[peer],
+        );
         assert_eq!(upstream[0].socket_addr(), "1.1.1.1:53".parse().unwrap());
     }
 
@@ -4743,8 +4792,9 @@ tun: {enabled: false}
         let mut configured = config();
         configured.peers.get_mut("b").unwrap().public_key = "not-base64".into();
         assert_eq!(configured.peer_identity("b"), None);
-        assert!(configured.peer_by_identity(&node("anything")).is_none());
-        assert_eq!(configured.peer_name_by_identity(&node("anything")), None);
+        let directory = configured.node_directory(&crate::test_support::verifying_key("local"));
+        assert_eq!(directory.identity("b"), None);
+        assert_eq!(directory.peers().count(), 0);
     }
 
     #[test]

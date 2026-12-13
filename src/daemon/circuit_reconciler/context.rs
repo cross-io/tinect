@@ -12,12 +12,14 @@ pub(crate) struct CircuitReconcileContext {
     pub(crate) circuit_dns: dataplane::CircuitDnsClient,
     pub(crate) supervisor: DaemonSupervisor,
     pub(crate) source_key: Arc<ed25519_dalek::SigningKey>,
+    pub(crate) directory: Arc<NodeDirectory>,
 }
 
 impl CircuitReconcileContext {
     pub(crate) fn new(
         runtime: &Runtime,
         key: Arc<ed25519_dalek::SigningKey>,
+        directory: Arc<NodeDirectory>,
         supervisor: DaemonSupervisor,
     ) -> Self {
         Self {
@@ -31,6 +33,7 @@ impl CircuitReconcileContext {
             circuit_dns: runtime.circuits.circuit_dns.clone(),
             supervisor,
             source_key: key,
+            directory,
         }
     }
 }

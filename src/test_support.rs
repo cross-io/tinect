@@ -7,7 +7,7 @@ use crate::{
     carrier::{self, BareEndpoint, Link},
     config::{CarrierProtocol, Config, LinkHealthConfig, Peer, TunConfig},
     control::ControlMessage,
-    identity::{self, NodeId},
+    identity::{self, NodeDirectory, NodeId},
     link::{LinkError, LinkFuture, LinkHandle},
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -21,6 +21,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// The identity directory a daemon builds for `config` at startup. A config
+/// without a loadable key gets a stand-in local key derived from its id.
+pub(crate) fn directory(config: &Config) -> Arc<NodeDirectory> {
+    let local = config
+        .load_identity()
+        .map_or_else(|_| verifying_key(&config.id), |key| key.verifying_key());
+    Arc::new(config.node_directory(&local))
+}
 
 /// A minimal valid configuration: node `a` with a TUN and no peers.
 pub(crate) fn minimal_config() -> Config {

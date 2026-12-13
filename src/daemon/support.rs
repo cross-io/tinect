@@ -8,16 +8,18 @@
 #[cfg(target_os = "linux")]
 use crate::dataplane::RouteSnapshot;
 use crate::{
-    carrier::Link, config::Config, daemon::runtime::LinkRegistry, dataplane, dns::DnsResolver,
-    identity::NodeId, status::DaemonState,
+    carrier::Link,
+    config::Config,
+    daemon::runtime::LinkRegistry,
+    dataplane,
+    dns::DnsResolver,
+    identity::{NodeDirectory, NodeId},
+    status::DaemonState,
 };
 use anyhow::Result;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
-use std::{
-    collections::{BTreeMap, HashMap},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 pub(crate) const MAX_TOPOLOGY_SYNC_MESSAGE: usize = u16::MAX as usize + 3;
 pub(crate) const MAX_TOPOLOGY_SNAPSHOT_CHUNKS: usize = 256;
@@ -108,58 +110,24 @@ pub(crate) fn initial_user_ip_limit_with_fec(
     }) as u16
 }
 
-pub(crate) fn wire_identity(c: &Config, name: &str) -> Option<NodeId> {
-    if name == c.id {
-        c.local_identity().ok()
-    } else {
-        c.peer_identity(name)
-    }
-}
-
-/// Resolves a wire identity for operator-facing output only.  This mapping is
-/// local configuration and is never used for routing or authorization.
-pub(crate) fn observable_name(c: &Config, identity: &NodeId) -> Option<String> {
-    c.peer_name_by_identity(identity)
-        .map(str::to_owned)
-        .or_else(|| (c.local_identity().ok().as_ref() == Some(identity)).then(|| c.id.clone()))
-}
-
-pub(crate) fn observable_node_names(c: &Config) -> HashMap<NodeId, String> {
-    let mut names = c
-        .peers
-        .keys()
-        .filter_map(|name| {
-            c.peer_identity(name)
-                .map(|identity| (identity, name.clone()))
-        })
-        .collect::<HashMap<_, _>>();
-    if let Ok(identity) = c.local_identity() {
-        names.insert(identity, c.id.clone());
-    }
-    names
-}
-
-pub(crate) fn display_path(c: &Config, path: &[NodeId]) -> String {
-    path.iter()
-        .map(|identity| observable_name(c, identity).unwrap_or_else(|| identity.to_string()))
-        .collect::<Vec<_>>()
-        .join("->")
-}
-
-pub(crate) fn wire_paths(c: &Config) -> BTreeMap<NodeId, Vec<Vec<NodeId>>> {
+/// Configured manual paths by destination, as wire identities.
+pub(crate) fn wire_paths(
+    c: &Config,
+    directory: &NodeDirectory,
+) -> BTreeMap<NodeId, Vec<Vec<NodeId>>> {
     c.peers
         .iter()
         .filter(|(_, peer)| !peer.paths.is_empty())
         .filter_map(|(destination, peer)| {
             Some((
-                wire_identity(c, destination)?,
+                directory.identity(destination)?,
                 peer.paths
                     .iter()
                     .map(|configured| {
                         configured
                             .path
                             .iter()
-                            .filter_map(|name| wire_identity(c, name))
+                            .filter_map(|name| directory.identity(name))
                             .collect()
                     })
                     .collect(),
@@ -273,7 +241,7 @@ mod tests {
         runtime::Runtime,
     };
     use crate::{identity, observability::Observability, status};
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
     #[test]
     fn physical_idle_deadline_allows_in_flight_keepalive_to_be_received() {
@@ -298,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn operator_identity_helpers_preserve_wire_paths_and_fallback_names() {
+    fn node_directory_names_paths_and_falls_back_to_identities() {
         let mut config = crate::test_support::minimal_config();
         let local_key = identity::generate();
         let peer_key = identity::generate();
@@ -315,28 +283,22 @@ mod tests {
                 ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
             },
         );
-        let local_identity = config.local_identity().unwrap();
+        let directory = config.node_directory(&local_key.verifying_key());
+        let local_identity = directory.local();
         let peer_identity = config.peer_identity("exit").unwrap();
-        assert_eq!(wire_identity(&config, "a"), Some(local_identity));
-        assert_eq!(wire_identity(&config, "exit"), Some(peer_identity));
-        assert_eq!(wire_identity(&config, "unknown"), None);
-        assert_eq!(observable_name(&config, &local_identity), Some("a".into()));
+        assert_eq!(local_identity, NodeId::of(&local_key.verifying_key()));
+        assert_eq!(directory.identity("a"), Some(local_identity));
+        assert_eq!(directory.identity("exit"), Some(peer_identity));
+        assert_eq!(directory.identity("unknown"), None);
+        assert_eq!(directory.name(&local_identity), Some("a"));
+        assert_eq!(directory.name(&peer_identity), Some("exit"));
+        let unknown = crate::test_support::node("unknown");
+        assert_eq!(directory.name(&unknown), None);
         assert_eq!(
-            observable_name(&config, &peer_identity),
-            Some("exit".into())
+            directory.display_path(&[local_identity, peer_identity, unknown]),
+            format!("a->exit->{unknown}")
         );
-        assert_eq!(
-            observable_name(&config, &crate::test_support::node("unknown")),
-            None
-        );
-        assert_eq!(
-            display_path(&config, &[local_identity, peer_identity]),
-            "a->exit"
-        );
-        let names = observable_node_names(&config);
-        assert_eq!(names.get(&local_identity), Some(&"a".to_owned()));
-        assert_eq!(names.get(&peer_identity), Some(&"exit".to_owned()));
-        let paths = wire_paths(&config);
+        let paths = wire_paths(&config, &directory);
         assert_eq!(
             paths[&peer_identity],
             vec![vec![local_identity, peer_identity]]

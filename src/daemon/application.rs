@@ -152,13 +152,17 @@ async fn up_loaded(
             return Err(error);
         }
     };
-    let circuit_router = match start_links(&c, &runtime, supervisor.clone(), &daemon_key).await {
-        Ok((router, _listen_addr)) => router,
-        Err(error) => {
-            network_resources.rollback(&supervisor, &c).await;
-            return Err(error);
-        }
-    };
+    // Every runtime name <-> identity lookup goes through this directory, so
+    // no worker needs the key file or re-parses a configured peer key.
+    let directory = Arc::new(c.node_directory(&daemon_key.verifying_key()));
+    let circuit_router =
+        match start_links(&c, &runtime, supervisor.clone(), &daemon_key, &directory).await {
+            Ok((router, _listen_addr)) => router,
+            Err(error) => {
+                network_resources.rollback(&supervisor, &c).await;
+                return Err(error);
+            }
+        };
     // Exact event-driven lease cleanup: the heap always sleeps only until
     // its nearest binding deadline (or a new earlier deadline notification),
     // never by periodically scanning all circuits.
@@ -191,14 +195,13 @@ async fn up_loaded(
             }
         })
         .await;
-    state.write().await.status.node_identity =
-        c.local_identity().ok().map(|identity| identity.to_string());
+    state.write().await.status.node_identity = Some(directory.local().to_string());
     super::start_status_refresh(
         state.clone(),
         links.clone(),
         topology.clone(),
         observability.clone(),
-        c.clone(),
+        directory.clone(),
         supervisor.clone(),
     )
     .await;
@@ -211,7 +214,13 @@ async fn up_loaded(
         supervisor.clone(),
     )
     .await;
-    start_circuit_reconciler(&runtime, daemon_key.clone(), supervisor.clone()).await;
+    start_circuit_reconciler(
+        &runtime,
+        daemon_key.clone(),
+        directory.clone(),
+        supervisor.clone(),
+    )
+    .await;
     let has_routes = !c.route_imports().is_empty()
         || !c.domain_site_ids().is_empty()
         || !c.override_route_prefixes().is_empty()
@@ -307,13 +316,9 @@ async fn up_loaded(
         };
         let local_identity = daemon_key.clone();
         let egress = {
-            let names = c
-                .peers
-                .iter()
-                .filter_map(|(name, peer)| {
-                    let key = crate::identity::decode_public(&peer.public_key).ok()?;
-                    Some((key, name.clone()))
-                })
+            let names = directory
+                .peers()
+                .map(|(name, _, key)| (key, name.to_owned()))
                 .collect();
             dataplane::EgressPolicy {
                 names: Arc::new(names),
@@ -325,7 +330,7 @@ async fn up_loaded(
         };
         if has_routes || has_egress_acl || c.direct.is_some() {
             let route_snapshot =
-                build_route_snapshot(&c, &links, &topology, &control_plane.opens).await;
+                build_route_snapshot(&c, &directory, &links, &topology, &control_plane.opens).await;
             #[cfg(target_os = "linux")]
             if let Some(manager) = healthy_set_manager.as_mut()
                 && let Err(error) =
@@ -379,8 +384,12 @@ async fn up_loaded(
                     })
                     .await;
             }
-            let ensure_context =
-                CircuitReconcileContext::new(&runtime, daemon_key.clone(), supervisor.clone());
+            let ensure_context = CircuitReconcileContext::new(
+                &runtime,
+                daemon_key.clone(),
+                directory.clone(),
+                supervisor.clone(),
+            );
             let ensure_opens = ensure_context.circuit_opens.clone();
             let ensure_cancel = supervisor.token();
             let ensure_supervisor = supervisor.clone();
@@ -415,6 +424,7 @@ async fn up_loaded(
                 })
                 .await;
             let refresh_config = runtime_config.clone();
+            let refresh_directory = directory.clone();
             let refresh_links = links.clone();
             let refresh_topology = topology.clone();
             let refresh_circuit_opens = control_plane.opens.clone();
@@ -447,6 +457,7 @@ async fn up_loaded(
                         let config = refresh_config.as_ref();
                         let snapshot = build_route_snapshot(
                             config,
+                            &refresh_directory,
                             &refresh_links,
                             &refresh_topology,
                             &refresh_circuit_opens,

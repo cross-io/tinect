@@ -11,7 +11,7 @@ main (thin binary entry point)
   -> cli::run (argument parsing, local management commands)
   -> daemon::application::up
      -> daemon::runtime::Runtime + task::DaemonSupervisor
-├─ daemon::support (time, identity, path, endpoint, and Link-tag helpers)
+├─ daemon::support (time, path, endpoint, and Link-tag helpers)
         ├─ link_lifecycle / control_handler / topology_sync
         │    └─ carrier::Link
 │ ├─ QUIC stream/datagram or bare Physical underlay
@@ -147,10 +147,12 @@ to cover the situation. Instantaneous Renew failure will not interrupt the activ
 1. `Config::load` completes YAML, identity reference, endpoint, ACL, route-set and
    platform-independent verification; `--dry-run` only prints the network plan and does not
    create network resources.
-2. `up` creates `Runtime`, loads daemon identity once, starts listener, active connector,
-   status/metrics, topology advertisement and circuit reconcile. Link can be used as a path edge
-   for automatic path finding only after bidirectional reliable Topology Snapshot/ACK is
-   completed; Delta and LSA TTL lease renewals use the control stream.
+2. `up` creates `Runtime`, loads daemon identity once and derives the immutable
+   `identity::NodeDirectory` (local and peer names, NodeIds and keys) from it, then starts listener,
+   active connector, status/metrics, topology advertisement and circuit reconcile. Workers resolve
+   names and identities only through that directory and never re-read key material at runtime.
+   Link can be used as a path edge for automatic path finding only after bidirectional reliable
+   Topology Snapshot/ACK is completed; Delta and LSA TTL lease renewals use the control stream.
 3. If the configuration requires a local data plane, the application creates TUN, address,
    managed routes, direct/NAT/ firewall and lifecycle hooks, and then publishes the route
    snapshot. Whether TUN is created is determined by the `owns_tun` role; pure relay can close

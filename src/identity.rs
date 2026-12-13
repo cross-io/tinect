@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ed25519_dalek::{Signature, SignatureError, SigningKey, Verifier, VerifyingKey};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use sha2::{Digest, Sha256};
-use std::{fmt, fs, path::Path, str::FromStr};
+use std::{collections::HashMap, fmt, fs, path::Path, str::FromStr};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -65,6 +65,89 @@ impl FromStr for NodeId {
             *byte = (nibble(*high).ok_or_else(invalid)? << 4) | nibble(*low).ok_or_else(invalid)?;
         }
         Ok(Self(bytes))
+    }
+}
+
+/// The local node and its configured peers, keyed by both their
+/// operator-facing names and their wire identities. The daemon builds it once
+/// at startup from its loaded signing key and never re-reads key material or
+/// re-parses peer keys afterwards. Names stay local: they never cross the
+/// network boundary and never decide authorization.
+#[derive(Debug)]
+pub struct NodeDirectory {
+    local_name: String,
+    local: NodeId,
+    peers: HashMap<String, (NodeId, VerifyingKey)>,
+    peer_names: HashMap<NodeId, String>,
+}
+
+impl NodeDirectory {
+    pub fn new(
+        local_name: &str,
+        local_key: &VerifyingKey,
+        peers: impl IntoIterator<Item = (String, VerifyingKey)>,
+    ) -> Self {
+        let peers: HashMap<_, _> = peers
+            .into_iter()
+            .map(|(name, key)| (name, (NodeId::of(&key), key)))
+            .collect();
+        let peer_names = peers
+            .iter()
+            .map(|(name, (identity, _))| (*identity, name.clone()))
+            .collect();
+        Self {
+            local_name: local_name.to_owned(),
+            local: NodeId::of(local_key),
+            peers,
+            peer_names,
+        }
+    }
+
+    pub fn local(&self) -> NodeId {
+        self.local
+    }
+
+    /// The wire identity of the local node or a configured peer.
+    pub fn identity(&self, name: &str) -> Option<NodeId> {
+        if name == self.local_name {
+            return Some(self.local);
+        }
+        self.peers.get(name).map(|(identity, _)| *identity)
+    }
+
+    pub fn peer_key(&self, name: &str) -> Option<VerifyingKey> {
+        self.peers.get(name).map(|(_, key)| *key)
+    }
+
+    pub fn peer_key_by_identity(&self, identity: &NodeId) -> Option<VerifyingKey> {
+        self.peer_key(self.peer_names.get(identity)?)
+    }
+
+    /// Every configured peer: name, wire identity and key.
+    pub fn peers(&self) -> impl Iterator<Item = (&str, NodeId, VerifyingKey)> {
+        self.peers
+            .iter()
+            .map(|(name, (identity, key))| (name.as_str(), *identity, *key))
+    }
+
+    /// The operator-facing name of a wire identity, for status and logs.
+    pub fn name(&self, identity: &NodeId) -> Option<&str> {
+        self.peer_names
+            .get(identity)
+            .map(String::as_str)
+            .or_else(|| (*identity == self.local).then_some(self.local_name.as_str()))
+    }
+
+    /// Renders a wire path with operator-facing names, falling back to the
+    /// identity for nodes this directory does not know.
+    pub fn display_path(&self, path: &[NodeId]) -> String {
+        path.iter()
+            .map(|identity| {
+                self.name(identity)
+                    .map_or_else(|| identity.to_string(), str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join("->")
     }
 }
 

@@ -11,12 +11,13 @@ use crate::{
     config::Config,
     daemon::runtime::{LinkRegistry, SharedTopology},
     dataplane,
-    identity::{self, NodeId},
+    identity::{NodeDirectory, NodeId},
 };
 use std::{collections::HashMap, sync::Arc};
 
 pub(crate) async fn build_route_snapshot(
     c: &Config,
+    directory: &NodeDirectory,
     links: &LinkRegistry,
     topology: &SharedTopology,
     circuit_opens: &dataplane::CircuitOpenManager,
@@ -64,10 +65,7 @@ pub(crate) async fn build_route_snapshot(
         if !destinations.contains(&candidate.node) {
             continue;
         }
-        let Some(peer) = c.peers.get(&candidate.node) else {
-            continue;
-        };
-        if identity::decode_public(&peer.public_key).is_err() {
+        if directory.peer_key(&candidate.node).is_none() {
             continue;
         }
         let Some(active) = active_circuits.get(&candidate.node) else {
@@ -141,7 +139,7 @@ pub(crate) async fn build_route_snapshot(
             let upstream_dns = domain_upstreams
                 .entry(candidate.node.clone())
                 .or_insert_with(|| {
-                    c.upstream_dns_for_wire(&candidate.node, &active.path)
+                    c.upstream_dns_for_wire(directory, &candidate.node, &active.path)
                         .into()
                 })
                 .clone();
@@ -165,7 +163,7 @@ pub(crate) async fn build_route_snapshot(
 mod tests {
     use super::*;
     use crate::identity;
-    use crate::test_support::{LinkPairSpec, link_pair};
+    use crate::test_support::{LinkPairSpec, directory, link_pair};
     use crate::topology::Topology;
     use std::{collections::HashMap, sync::Arc};
 
@@ -198,7 +196,8 @@ mod tests {
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = dataplane::CircuitOpenManager::default();
 
-        let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
 
         assert_eq!(snapshot.all_bindings().count(), 0);
         assert!(!snapshot.has_healthy_domain_binding());
@@ -211,7 +210,7 @@ mod tests {
             &pair.client_key,
             vec![ip_route("198.51.100.0/24"), ip_route("198.51.101.0/24")],
         );
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
@@ -229,7 +228,8 @@ mod tests {
             )
             .await;
 
-        let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         let bindings = snapshot.all_bindings().collect::<Vec<_>>();
         assert_eq!(bindings.len(), 2);
         // Bindings name the configured peer, not the wire identity.
@@ -252,12 +252,14 @@ mod tests {
         let mut bad_key =
             config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
         bad_key.peers.get_mut("exit").unwrap().public_key = "not-a-key".into();
-        let snapshot = build_route_snapshot(&bad_key, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&bad_key, &directory(&bad_key), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
 
         // A valid route import with no active lease for the exit is skipped.
         let config = config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
-        let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
     }
 
@@ -265,7 +267,7 @@ mod tests {
     async fn route_snapshot_skips_leases_without_next_hop_or_matching_link() {
         let pair = link_pair().await;
         let config = config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
@@ -281,7 +283,8 @@ mod tests {
                 (vec![local], 1200),
             )
             .await;
-        let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
 
         // A lease whose link instance is not registered has no bridge Link.
@@ -295,7 +298,8 @@ mod tests {
                 (vec![local, exit], 1200),
             )
             .await;
-        let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
     }
 
@@ -315,7 +319,7 @@ mod tests {
             "relay".into(),
             crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),
         );
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
@@ -334,7 +338,8 @@ mod tests {
                 (vec![local, relay, exit], 1200),
             )
             .await;
-        let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
     }
 
@@ -347,18 +352,18 @@ mod tests {
         }
         .connect()
         .await;
-        let directory = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let yaml = format!(
             "id: a\nidentity_key_path: node.key\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\nfake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  exit:\n    public_key: {}\n    endpoints: []\n    routes: [{{domain: example.test, priority: 100}}]\n",
             identity::encode_public(&peer_key.verifying_key())
         );
-        let path = directory.path().join("node.yaml");
+        let path = temp.path().join("node.yaml");
         std::fs::write(&path, yaml).unwrap();
         let mut config = Config::load(&path).unwrap();
         config.identity_key = Some(identity::encode_secret(&identity::generate()));
         config.identity_key_path = None;
         assert!(!config.domain_route_imports().is_empty());
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
@@ -378,7 +383,8 @@ mod tests {
         // The binding's health snapshot mirrors the Link's current health.
         pair.server_link.set_healthy(true);
 
-        let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
+        let snapshot =
+            build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 1);
         assert!(snapshot.has_healthy_domain_binding());
     }

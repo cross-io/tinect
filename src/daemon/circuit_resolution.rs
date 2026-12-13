@@ -12,6 +12,7 @@ use crate::{
     config::Config,
     daemon::runtime::{LinkRegistry, SharedTopology},
     dataplane,
+    identity::NodeDirectory,
 };
 use std::sync::Arc;
 
@@ -82,11 +83,12 @@ pub(crate) struct DestinationResolution {
 /// Consumers must not independently reconstruct these facts from raw paths.
 async fn resolve_candidates(
     c: &Config,
+    directory: &NodeDirectory,
     destination: &str,
     links: &LinkRegistry,
     topology: &SharedTopology,
 ) -> Vec<ResolvedCandidate> {
-    let paths = resolve_paths(c, destination, topology).await;
+    let paths = resolve_paths(c, directory, destination, topology).await;
     let connected = links.lock().values().cloned().collect::<Vec<_>>();
     let mut candidates = Vec::new();
     for (candidate_rank, path) in paths.into_iter().enumerate() {
@@ -128,8 +130,10 @@ async fn resolve_candidates(
     candidates
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_destination(
     c: &Config,
+    directory: &NodeDirectory,
     destination: &str,
     links: &LinkRegistry,
     topology: &SharedTopology,
@@ -137,7 +141,7 @@ pub(crate) async fn resolve_destination(
     config_generation: u64,
     resolution_generation: u64,
 ) -> DestinationResolution {
-    let candidates = resolve_candidates(c, destination, links, topology).await;
+    let candidates = resolve_candidates(c, directory, destination, links, topology).await;
     let preferred = candidates.first().cloned();
     let desired = if let Some(candidate) = preferred.as_ref() {
         crate::reconcile::DesiredResolution {
@@ -196,7 +200,7 @@ pub(crate) async fn resolve_destination(
 pub(crate) mod tests {
     use super::*;
     use crate::identity::{self, NodeId};
-    use crate::test_support::{link_pair, node};
+    use crate::test_support::{directory, link_pair, node};
     use crate::topology::Topology;
     use ed25519_dalek::SigningKey;
     use std::collections::HashMap;
@@ -285,7 +289,17 @@ pub(crate) mod tests {
         let config = crate::test_support::minimal_config();
         let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let result = resolve_destination(&config, "missing", &links, &topology, None, 4, 9).await;
+        let result = resolve_destination(
+            &config,
+            &directory(&config),
+            "missing",
+            &links,
+            &topology,
+            None,
+            4,
+            9,
+        )
+        .await;
         assert!(result.candidates.is_empty());
         assert!(result.preferred.is_none());
         assert!(matches!(
@@ -298,7 +312,7 @@ pub(crate) mod tests {
     async fn active_path_proof_requires_the_exact_registered_first_hop_link() {
         let pair = link_pair().await;
         let config = config_with_client_peer(&pair.client_key, Vec::new());
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
@@ -353,7 +367,17 @@ pub(crate) mod tests {
         );
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let result = resolve_destination(&config, "exit", &links, &topology, None, 1, 1).await;
+        let result = resolve_destination(
+            &config,
+            &directory(&config),
+            "exit",
+            &links,
+            &topology,
+            None,
+            1,
+            1,
+        )
+        .await;
         // The manual path resolves to [local, relay, exit], but no registered
         // Link serves the relay first hop, so no candidate can be built.
         assert!(result.candidates.is_empty());
@@ -390,7 +414,17 @@ pub(crate) mod tests {
             pair.server_link.clone(),
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let result = resolve_destination(&config, "exit", &links, &topology, None, 1, 1).await;
+        let result = resolve_destination(
+            &config,
+            &directory(&config),
+            "exit",
+            &links,
+            &topology,
+            None,
+            1,
+            1,
+        )
+        .await;
         assert!(result.candidates.is_empty());
     }
 
@@ -398,7 +432,7 @@ pub(crate) mod tests {
     async fn resolve_destination_keeps_active_lease_as_proof_stale_without_candidates() {
         let pair = link_pair().await;
         let config = config_with_client_peer(&pair.client_key, Vec::new());
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
@@ -406,8 +440,17 @@ pub(crate) mod tests {
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let active = active_circuit(vec![local, exit], pair.server_link.instance());
-        let resolution =
-            resolve_destination(&config, "exit", &links, &topology, Some(&active), 3, 7).await;
+        let resolution = resolve_destination(
+            &config,
+            &directory(&config),
+            "exit",
+            &links,
+            &topology,
+            Some(&active),
+            3,
+            7,
+        )
+        .await;
         assert!(resolution.candidates.is_empty());
         assert!(matches!(
             resolution.desired.availability,

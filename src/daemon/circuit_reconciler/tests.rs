@@ -1,8 +1,23 @@
 use super::*;
+use crate::identity;
 use crate::observability::Observability;
 use crate::status;
-use crate::test_support::node;
+use crate::test_support::{directory, node};
 use crate::topology::Topology;
+
+/// A reconcile context whose directory is built from the runtime config.
+fn reconcile_context(
+    runtime: &Runtime,
+    key: Arc<ed25519_dalek::SigningKey>,
+    supervisor: DaemonSupervisor,
+) -> CircuitReconcileContext {
+    CircuitReconcileContext::new(
+        runtime,
+        key,
+        crate::test_support::directory(&runtime.config),
+        supervisor,
+    )
+}
 
 fn identity(destination: &str, hop: u64) -> crate::reconcile::CircuitIdentity {
     crate::reconcile::CircuitIdentity {
@@ -134,8 +149,7 @@ async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
 async fn renewal_failure_grace_is_cleared_when_the_active_lease_is_gone() {
     let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let mut grace = Some(RenewalFailureGrace {
         circuit_id: crate::circuit::CircuitId([24; 16]),
         lease_epoch: 24,
@@ -157,8 +171,7 @@ async fn renewal_failure_grace_is_cleared_when_the_active_lease_is_gone() {
 async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
     let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let circuit_id = crate::circuit::CircuitId([25; 16]);
     runtime
         .circuits
@@ -238,7 +251,7 @@ async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
         .await;
     assert!(
         !renew_active_circuit_once(
-            &config,
+            &directory(&config),
             "exit",
             &runtime.links,
             &runtime.circuits.opens,
@@ -261,8 +274,7 @@ async fn unconfigured_circuit_worker_exits_before_resolving_topology() {
     let config = crate::test_support::minimal_config();
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     open_configured_circuit(&context, "removed").await.unwrap();
     assert_eq!(supervisor.task_count(), 0);
     supervisor
@@ -276,8 +288,7 @@ async fn expired_renewal_grace_performs_complete_local_revoke() {
     let config = crate::test_support::minimal_config();
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let circuit_id = crate::circuit::CircuitId([23; 16]);
     let circuit_key = chacha20poly1305::Key::from([23; 32]);
     runtime
@@ -433,8 +444,7 @@ async fn configured_destination_without_a_ready_path_starts_one_worker() {
     );
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     open_configured_circuits(&context).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(supervisor.task_count() >= 1);
@@ -448,8 +458,7 @@ async fn configured_destination_without_a_ready_path_starts_one_worker() {
 async fn removed_destination_worker_exits_before_path_resolution() {
     let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     open_configured_circuit(&context, "removed").await.unwrap();
     assert!(runtime.circuits.opens.active_circuits().await.is_empty());
     supervisor
@@ -464,7 +473,7 @@ async fn renewal_rejects_missing_active_state_peer_and_link() {
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = dataplane::CircuitOpenManager::default();
     let key = identity::generate();
-    assert!(!renew_active_circuit_once(&config, "exit", &links, &opens, &key).await);
+    assert!(!renew_active_circuit_once(&directory(&config), "exit", &links, &opens, &key).await);
 
     let peer_key = identity::generate();
     config.peers.insert(
@@ -487,7 +496,7 @@ async fn renewal_rejects_missing_active_state_peer_and_link() {
             (vec![node("a"), node("exit")], 1200),
         )
         .await;
-    assert!(!renew_active_circuit_once(&config, "exit", &links, &opens, &key).await);
+    assert!(!renew_active_circuit_once(&directory(&config), "exit", &links, &opens, &key).await);
     assert!(opens.active_for_destination("exit").await.is_none());
 }
 
@@ -635,7 +644,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
 
     assert!(
         renew_active_circuit_once(
-            runtime.config.as_ref(),
+            &directory(runtime.config.as_ref()),
             "destination",
             &runtime.links,
             &runtime.circuits.opens,
@@ -780,8 +789,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     });
 
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(source_key.clone()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(source_key.clone()), supervisor.clone());
     let worker =
         tokio::spawn(async move { open_configured_circuit(&context, "destination").await });
     let active = tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -800,7 +808,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     .await
     .unwrap();
     assert_eq!(active.path.len(), 2);
-    assert_eq!(active.path[0], runtime.config.local_identity().unwrap());
+    assert_eq!(active.path[0], directory(&runtime.config).local());
     assert_eq!(
         active.path[1],
         runtime.config.peer_identity("destination").unwrap()
@@ -872,7 +880,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
             .unwrap();
     });
     let rejection_context =
-        CircuitReconcileContext::new(&runtime, Arc::new(source_key.clone()), supervisor.clone());
+        reconcile_context(&runtime, Arc::new(source_key.clone()), supervisor.clone());
     let rejection_worker =
         tokio::spawn(
             async move { open_configured_circuit(&rejection_context, "destination").await },
@@ -916,8 +924,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
     );
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     runtime
         .circuits
         .opens
@@ -946,7 +953,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
 
     let removed_runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let removed_supervisor = DaemonSupervisor::default();
-    let removed_context = CircuitReconcileContext::new(
+    let removed_context = reconcile_context(
         &removed_runtime,
         Arc::new(identity::generate()),
         removed_supervisor.clone(),
@@ -1106,7 +1113,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
     // Unknown destinations are ignored entirely.
     update_migration_status(
         &runtime.state,
-        &config,
+        &directory(&config),
         "missing",
         &[node("a"), node("missing")],
         MigrationState::MigrationOverdue,
@@ -1128,7 +1135,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
 
     update_migration_status(
         &runtime.state,
-        &config,
+        &directory(&config),
         "exit",
         &[node("a"), node("exit")],
         MigrationState::MigrationPending,
@@ -1157,7 +1164,7 @@ async fn migration_failure_logging_requires_a_started_migration() {
     let config = crate::test_support::minimal_config();
     let opens = dataplane::CircuitOpenManager::default();
     // No migration record at all: nothing to log.
-    log_migration_failure(&config, "exit", &opens, "no migration").await;
+    log_migration_failure(&directory(&config), "exit", &opens, "no migration").await;
 
     let target = identity("exit", 3);
     assert!(
@@ -1168,10 +1175,10 @@ async fn migration_failure_logging_requires_a_started_migration() {
     );
     // A readiness record without a start timestamp is not a failed
     // migration attempt yet.
-    log_migration_failure(&config, "exit", &opens, "not started").await;
+    log_migration_failure(&directory(&config), "exit", &opens, "not started").await;
 
     assert!(opens.begin_migration("exit").await.is_some());
-    log_migration_failure(&config, "exit", &opens, "open failed").await;
+    log_migration_failure(&directory(&config), "exit", &opens, "open failed").await;
     let (_, started, _) = opens.migration_snapshot("exit").await.expect("migration");
     assert!(started.is_some());
 }
@@ -1294,7 +1301,14 @@ async fn renewal_without_a_configured_peer_keeps_the_lease() {
     // A vanished peer entry fails the renewal but must not withdraw the
     // lease: only a missing first-hop Link authorizes deactivation.
     assert!(
-        !renew_active_circuit_once(&config, "ghost", &links, &opens, &identity::generate()).await
+        !renew_active_circuit_once(
+            &directory(&config),
+            "ghost",
+            &links,
+            &opens,
+            &identity::generate()
+        )
+        .await
     );
     assert!(opens.active_for_destination("ghost").await.is_some());
 }
@@ -1323,7 +1337,14 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
         .await;
     pair.server_link.close("renewal send failure test");
     assert!(
-        !renew_active_circuit_once(&config, "exit", &links, &opens, &identity::generate()).await
+        !renew_active_circuit_once(
+            &directory(&config),
+            "exit",
+            &links,
+            &opens,
+            &identity::generate()
+        )
+        .await
     );
     // A transient control-stream failure retracts the waiter but retains
     // the active lease.
@@ -1340,7 +1361,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         Vec::new(),
     );
     let active_path = vec![
-        config.local_identity().unwrap(),
+        directory(&config).local(),
         config.peer_identity("exit").unwrap(),
     ];
     let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
@@ -1361,6 +1382,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         circuit_dns: base_runtime.circuits.circuit_dns.clone(),
         supervisor: supervisor.clone(),
         source_key: Arc::new(identity::generate()),
+        directory: directory(&config),
     };
     let circuit_id = crate::circuit::CircuitId([47; 16]);
     opens
@@ -1400,7 +1422,14 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         );
     });
     assert!(
-        !renew_active_circuit_once(&config, "exit", &links, &opens, &identity::generate(),).await
+        !renew_active_circuit_once(
+            &directory(&config),
+            "exit",
+            &links,
+            &opens,
+            &identity::generate(),
+        )
+        .await
     );
     responder.await.unwrap();
     assert!(opens.active_for_destination("exit").await.is_some());
@@ -1477,8 +1506,7 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
     );
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     runtime
         .circuits
         .opens
@@ -1591,8 +1619,7 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
     });
 
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     // A grace record for a different circuit is cleared, then the
     // successful renewal is acknowledged.
     let mut grace = Some(RenewalFailureGrace {
@@ -1633,8 +1660,7 @@ async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
     );
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     runtime
         .circuits
         .opens
@@ -1675,7 +1701,7 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    let local = config.local_identity().unwrap();
+    let local = directory(&config).local();
     let exit = config.peer_identity("exit").unwrap();
     pair.server_link.mark_topology_snapshot_received();
     pair.server_link.mark_topology_snapshot_acknowledged();
@@ -1717,8 +1743,7 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
         .claim_worker("exit")
         .expect("worker claim");
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     open_configured_circuits(&context).await.unwrap();
     // The active circuit already matches the resolved desired identity:
     // it stays, its stale migration marker is cleared, and no new worker
@@ -1763,7 +1788,7 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
         &active_pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    let local = config.local_identity().unwrap();
+    let local = directory(&config).local();
     let exit = config.peer_identity("exit").unwrap();
     candidate_pair.server_link.mark_topology_snapshot_received();
     candidate_pair
@@ -1792,8 +1817,7 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
         .claim_worker("exit")
         .expect("worker claim");
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     open_configured_circuits(&context).await.unwrap();
     // The preferred candidate uses a different Link instance, but the
     // active path's proof is still valid: a pending migration must keep
@@ -1882,7 +1906,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
             crate::daemon::support::unix_now(),
         )
         .unwrap();
-    let local_identity = runtime.config.local_identity().unwrap();
+    let local_identity = directory(&runtime.config).local();
     runtime
         .circuits
         .opens
@@ -1902,6 +1926,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .unwrap();
     let resolution = resolve_destination(
         runtime.config.as_ref(),
+        &directory(runtime.config.as_ref()),
         "exit",
         &runtime.links,
         &runtime.topology,
@@ -1962,8 +1987,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
     });
 
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -2031,7 +2055,13 @@ async fn reconciler_worker_reconciles_on_active_generation_changes() {
     );
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
-    start(&runtime, Arc::new(identity::generate()), supervisor.clone()).await;
+    start(
+        &runtime,
+        Arc::new(identity::generate()),
+        crate::test_support::directory(&runtime.config),
+        supervisor.clone(),
+    )
+    .await;
     // A Link/lease lifecycle event must wake the idle reconciler, which
     // then spawns the per-destination OPEN worker. Keep poking until the
     // worker observes a generation change: a notify_waiters that lands
@@ -2069,8 +2099,7 @@ async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     pair.server_link.close("open send failure test");
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
     // The send fails fast; the candidate is quarantined and the worker
@@ -2105,8 +2134,7 @@ async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
 
     // Let the OPEN reach the peer, then revoke its Link token.  The
@@ -2157,8 +2185,7 @@ async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
 
     assert!(matches!(
@@ -2399,7 +2426,7 @@ async fn migration_harness(
     let relay_identity = identity::NodeId::of(&candidate_pair.client_key.verifying_key());
     let exit_identity = config.peer_identity("exit").unwrap();
     let exit_public = identity::decode_public(&config.peers["exit"].public_key).unwrap();
-    let local_identity = config.local_identity().unwrap();
+    let local_identity = directory(&config).local();
     let runtime = Runtime::new(config).unwrap();
     {
         let mut links = runtime.links.lock();
@@ -2472,6 +2499,7 @@ async fn begin_relay_migration(harness: &MigrationHarness, marker: u8) -> datapl
     let active = activate_direct_circuit(harness, marker).await;
     let resolution = resolve_destination(
         harness.runtime.config.as_ref(),
+        &directory(harness.runtime.config.as_ref()),
         "exit",
         &harness.runtime.links,
         &harness.runtime.topology,
@@ -2589,7 +2617,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
         Vec::new(),
     );
     let active_path = vec![
-        config.local_identity().unwrap(),
+        directory(&config).local(),
         config.peer_identity("exit").unwrap(),
     ];
     let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
@@ -2641,12 +2669,26 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
     // Two transient admission rejections are retried; the third attempt is
     // acknowledged.
     assert!(
-        renew_active_circuit_once(&config, "exit", &links, &opens, &identity::generate()).await
+        renew_active_circuit_once(
+            &directory(&config),
+            "exit",
+            &links,
+            &opens,
+            &identity::generate()
+        )
+        .await
     );
     // Exhausting the bounded retry budget fails the renewal without
     // withdrawing the active lease.
     assert!(
-        !renew_active_circuit_once(&config, "exit", &links, &opens, &identity::generate()).await
+        !renew_active_circuit_once(
+            &directory(&config),
+            "exit",
+            &links,
+            &opens,
+            &identity::generate()
+        )
+        .await
     );
     assert!(opens.active_for_destination("exit").await.is_some());
     responder.await.unwrap();
@@ -2661,7 +2703,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         Vec::new(),
     );
     let active_path = vec![
-        config.local_identity().unwrap(),
+        directory(&config).local(),
         config.peer_identity("exit").unwrap(),
     ];
     let runtime = Runtime::new(config).unwrap();
@@ -2683,8 +2725,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         )
         .await;
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
 
     // Replace the lease while the renewal acknowledgement is in flight:
     // the confirmation belongs to the retired lease and must not be
@@ -2785,7 +2826,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         Vec::new(),
     );
     let active_path = vec![
-        config.local_identity().unwrap(),
+        directory(&config).local(),
         config.peer_identity("exit").unwrap(),
     ];
     let runtime = Runtime::new(config).unwrap();
@@ -2807,8 +2848,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         )
         .await;
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let active = runtime
         .circuits
         .opens
@@ -2894,8 +2934,7 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
     let client_driver = spawn_client_ack_driver(&pair);
     let server_driver = spawn_server_resolve_driver(&pair, opens.clone(), exit_public);
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
 
     let initial = wait_for_active_paused(&opens, "exit").await;
@@ -3002,8 +3041,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
         }
     });
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
 
     let active = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -3058,8 +3096,7 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
         .await
         .expect("blocking attempt");
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
 
     // While the foreign attempt is pending, no OPEN may leave the node.
@@ -3133,7 +3170,7 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
         spawn_server_resolve_driver(&harness.candidate_pair, opens.clone(), harness.exit_public),
     );
     let supervisor = DaemonSupervisor::default();
-    let context = CircuitReconcileContext::new(
+    let context = reconcile_context(
         &harness.runtime,
         Arc::new(identity::generate()),
         supervisor.clone(),
@@ -3247,7 +3284,7 @@ async fn migration_open_ack_timeout_marks_overdue_and_retains_old_lease() {
         spawn_drain_driver(&harness.candidate_pair.server_link),
     );
     let supervisor = DaemonSupervisor::default();
-    let context = CircuitReconcileContext::new(
+    let context = reconcile_context(
         &harness.runtime,
         Arc::new(identity::generate()),
         supervisor.clone(),
@@ -3327,7 +3364,7 @@ async fn migration_open_send_failure_marks_pending_and_retains_old_lease() {
     // candidate is quarantined while the old lease keeps renewing.
     harness.candidate_pair.server_link.close("relay link down");
     let supervisor = DaemonSupervisor::default();
-    let context = CircuitReconcileContext::new(
+    let context = reconcile_context(
         &harness.runtime,
         Arc::new(identity::generate()),
         supervisor.clone(),
@@ -3463,7 +3500,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
         }
     });
     let supervisor = DaemonSupervisor::default();
-    let context = CircuitReconcileContext::new(
+    let context = reconcile_context(
         &harness.runtime,
         Arc::new(identity::generate()),
         supervisor.clone(),
@@ -3532,8 +3569,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
     let client_driver = spawn_client_ack_driver(&pair);
     let server_driver = spawn_server_resolve_driver(&pair, opens.clone(), exit_public);
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
     let committed = wait_for_active_paused(&opens, "exit").await;
 
@@ -3582,7 +3618,7 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
         .insert("client".into(), pair.server_link.clone());
     let exit_public = identity::decode_public(&runtime.config.peers["exit"].public_key).unwrap();
     let replacement_path = vec![
-        runtime.config.local_identity().unwrap(),
+        directory(&runtime.config).local(),
         runtime.config.peer_identity("exit").unwrap(),
     ];
     let opens = runtime.circuits.opens.clone();
@@ -3656,8 +3692,7 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
         }
     });
     let supervisor = DaemonSupervisor::default();
-    let context =
-        CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let worker = tokio::spawn(async move { open_configured_circuit(&context, "exit").await });
     let committed = wait_for_active_paused(&opens, "exit").await;
 
@@ -3711,7 +3746,7 @@ async fn unbounded_readiness_stability_keeps_migration_pending() {
         spawn_server_resolve_driver(&harness.candidate_pair, opens.clone(), harness.exit_public),
     );
     let supervisor = DaemonSupervisor::default();
-    let context = CircuitReconcileContext::new(
+    let context = reconcile_context(
         &harness.runtime,
         Arc::new(identity::generate()),
         supervisor.clone(),
@@ -3861,11 +3896,7 @@ async fn empty_configuration_does_not_start_circuit_workers() {
     let config = crate::test_support::minimal_config();
     let runtime = Runtime::new(config.clone()).unwrap();
     let supervisor = DaemonSupervisor::default();
-    let context = crate::daemon::circuit_reconciler::CircuitReconcileContext::new(
-        &runtime,
-        Arc::new(identity::generate()),
-        supervisor.clone(),
-    );
+    let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
     open_configured_circuits(&context).await.unwrap();
     assert_eq!(supervisor.task_count(), 0);
     supervisor
@@ -3989,7 +4020,7 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
         });
     update_migration_status(
         &state,
-        &config,
+        &directory(&config),
         "exit",
         &[node("unknown")],
         MigrationState::MigrationOverdue,
@@ -4020,7 +4051,7 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
         Some(dataplane::MigrationReadiness::Ready)
     ));
     opens.begin_migration("exit").await;
-    log_migration_failure(&config, "exit", &opens, "test failure").await;
+    log_migration_failure(&directory(&config), "exit", &opens, "test failure").await;
 }
 
 #[tokio::test]
@@ -4028,7 +4059,17 @@ async fn candidate_resolution_without_a_candidate_preserves_unavailable_state() 
     let config = crate::test_support::minimal_config();
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-    let resolution = resolve_destination(&config, "missing", &links, &topology, None, 0, 0).await;
+    let resolution = resolve_destination(
+        &config,
+        &directory(&config),
+        "missing",
+        &links,
+        &topology,
+        None,
+        0,
+        0,
+    )
+    .await;
     let desired = desired_resolution_for_candidate(&resolution, None);
     assert!(matches!(
         desired.availability,

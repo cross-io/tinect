@@ -25,6 +25,9 @@ fn return_flow_ttl() -> Duration {
     crate::timing::active().return_flow_ttl
 }
 const MAX_RETURN_FLOWS: usize = 65_536;
+/// Expired flows are swept at most once per interval; lookups in between
+/// treat an expired flow as already gone.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct ReturnTarget {
@@ -71,6 +74,7 @@ struct State {
     reverse: HashMap<FlowTuple, Flow>,
     forward: HashMap<ForwardTuple, FlowTuple>,
     next_id: u16,
+    next_prune: Option<Instant>,
     keys: HashMap<(u64, CircuitId), chacha20poly1305::Key>,
     senders: HashMap<(u64, CircuitId), crate::crypto::SenderSession>,
     dns_senders: HashMap<(u64, CircuitId), crate::crypto::SenderSession>,
@@ -157,21 +161,27 @@ impl ReturnFlowTable {
         };
         let now = Instant::now();
         let mut state = self.state.lock();
-        prune(&mut state, now);
-        if let Some(reverse_key) = state.forward.get(&forward).copied()
-            && let Some(flow) = state.reverse.get_mut(&reverse_key)
-        {
-            flow.expires = now + return_flow_ttl();
-            if flow.fake_destination != fake_destination {
-                return Err("FakeIP metadata changed for an existing return flow");
+        state.prune_if_due(now);
+        if let Some(reverse_key) = state.forward.get(&forward).copied() {
+            match state.reverse.get_mut(&reverse_key) {
+                Some(flow) if flow.expires > now => {
+                    flow.expires = now + return_flow_ttl();
+                    if flow.fake_destination != fake_destination {
+                        return Err("FakeIP metadata changed for an existing return flow");
+                    }
+                    if reverse_key.local_id != ids.local {
+                        ids.rewrite(packet, reverse_key.local_id);
+                    }
+                    return Ok(ids.is_rewritable());
+                }
+                _ => state.remove(&reverse_key),
             }
-            if reverse_key.local_id != ids.local {
-                ids.rewrite(packet, reverse_key.local_id);
-            }
-            return Ok(ids.is_rewritable());
         }
         if state.reverse.len() >= MAX_RETURN_FLOWS {
-            return Err("return-flow capacity exhausted");
+            state.prune(now);
+            if state.reverse.len() >= MAX_RETURN_FLOWS {
+                return Err("return-flow capacity exhausted");
+            }
         }
         let base = FlowTuple {
             remote: view.destination,
@@ -180,13 +190,14 @@ impl ReturnFlowTable {
             remote_id: ids.remote,
             local_id: ids.local,
         };
-        let translated = if !state.reverse.contains_key(&base) {
+        let State {
+            reverse, next_id, ..
+        } = &mut *state;
+        let live = |key: &FlowTuple| reverse.get(key).is_some_and(|flow| flow.expires > now);
+        let translated = if !live(&base) {
             ids.local
         } else if ids.is_rewritable() {
-            let State {
-                reverse, next_id, ..
-            } = &mut *state;
-            allocate_id(next_id, base, |candidate| reverse.contains_key(&candidate))
+            allocate_id(next_id, base, |candidate| live(&candidate))
                 .ok_or("transport identifier space exhausted")?
         } else {
             return Err("ambiguous protocol without a rewritable identifier");
@@ -195,6 +206,8 @@ impl ReturnFlowTable {
             local_id: translated,
             ..base
         };
+        // An expired flow still holding the identifier gives way.
+        state.remove(&reverse_key);
         if translated != ids.local {
             ids.rewrite(packet, translated);
         }
@@ -234,12 +247,15 @@ impl ReturnFlowTable {
         };
         let now = Instant::now();
         let mut state = self.state.lock();
-        prune(&mut state, now);
+        state.prune_if_due(now);
         if state.reverse.is_empty() {
             self.active.store(false, Ordering::Release);
             return None;
         }
-        let flow = state.reverse.get_mut(&key)?;
+        let flow = state
+            .reverse
+            .get_mut(&key)
+            .filter(|flow| flow.expires > now)?;
         flow.expires = now + return_flow_ttl();
         let original = flow.original_local_id;
         let target = flow.target.clone();
@@ -310,10 +326,26 @@ fn allocate_id(
     None
 }
 
-fn prune(state: &mut State, now: Instant) {
-    state.reverse.retain(|_, flow| flow.expires > now);
-    let reverse = &state.reverse;
-    state.forward.retain(|_, key| reverse.contains_key(key));
+impl State {
+    /// Sweeps expired flows, at most once per `PRUNE_INTERVAL`.
+    fn prune_if_due(&mut self, now: Instant) {
+        if self.next_prune.is_none_or(|due| now >= due) {
+            self.prune(now);
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.reverse.retain(|_, flow| flow.expires > now);
+        let reverse = &self.reverse;
+        self.forward.retain(|_, key| reverse.contains_key(key));
+        self.next_prune = Some(now + PRUNE_INTERVAL);
+    }
+
+    fn remove(&mut self, key: &FlowTuple) {
+        if let Some(flow) = self.reverse.remove(key) {
+            self.forward.remove(&flow.forward);
+        }
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -760,5 +792,32 @@ mod tests {
             table.track_forward(&mut packet, None, link, first_circuit),
             Ok(true)
         );
+    }
+
+    #[tokio::test]
+    async fn expired_flows_are_swept_once_per_interval() {
+        let (link, _peer) = connected_full_quic_links().await;
+        let table = ReturnFlowTable::default();
+        let mut request = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
+        assert_eq!(
+            table.track_forward(&mut request, None, link, CircuitId([51; 16])),
+            Ok(true)
+        );
+        expire_all(&table);
+        let swept = |table: &ReturnFlowTable| {
+            let state = table.state.lock();
+            state.reverse.is_empty() && state.forward.is_empty()
+        };
+        let mut unrelated = udp([192, 0, 2, 9], [10, 0, 0, 9], 53, 40_000);
+
+        table.state.lock().next_prune = Some(Instant::now() + Duration::from_secs(3600));
+        assert!(table.translate_return(&mut unrelated).is_none());
+        assert!(!swept(&table));
+        assert!(table.active.load(Ordering::Acquire));
+
+        table.state.lock().next_prune = Some(Instant::now());
+        assert!(table.translate_return(&mut unrelated).is_none());
+        assert!(swept(&table));
+        assert!(!table.active.load(Ordering::Acquire));
     }
 }

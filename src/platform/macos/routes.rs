@@ -1,6 +1,5 @@
 //! Overlay and underlay routes through the `route` utility.
 
-use super::run_checked;
 use crate::platform::{
     PlatformError,
     routes::{OverlayRouteOwnership, RouteInstallOwnership},
@@ -44,10 +43,7 @@ pub async fn install_overlay_routes(
                 Ok(false) => {}
                 Err(error) => return Err(install_rollback_error(tun_name, ownership, error)),
             }
-            if let Err(error) = run_checked(
-                "route",
-                &["-n", "add", "-host", &endpoint.to_string(), gateway],
-            ) {
+            if let Err(error) = RouteChange::Add.run(&["-host", &endpoint.to_string(), gateway]) {
                 return Err(install_rollback_error(tun_name, ownership, error));
             }
             ownership.underlay.routes.push(UnderlayRoute {
@@ -57,9 +53,7 @@ pub async fn install_overlay_routes(
         }
     }
     for prefix in prefixes {
-        let args = route_args("add", tun_name, prefix);
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Err(error) = delete_route(&args) {
+        if let Err(error) = RouteChange::Add.run_overlay(tun_name, prefix) {
             return Err(install_rollback_error(tun_name, ownership, error));
         }
         ownership.overlay.prefixes.push(*prefix);
@@ -102,9 +96,7 @@ fn cleanup_overlay_routes(
 ) -> Result<(), PlatformError> {
     let mut failures = Vec::new();
     for prefix in ownership.prefixes.iter().rev().copied().collect::<Vec<_>>() {
-        let args = route_args("delete", tun_name, &prefix);
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        match delete_route(&args) {
+        match RouteChange::Delete.run_overlay(tun_name, &prefix) {
             Ok(()) => {
                 ownership.prefixes.retain(|owned| *owned != prefix);
                 ownership.delete_pending.remove(&prefix);
@@ -126,13 +118,9 @@ pub async fn cleanup_underlay_routes(routes: &[UnderlayRoute]) -> Result<(), Pla
 fn cleanup_underlay(routes: &[UnderlayRoute]) -> Result<(), PlatformError> {
     let mut failures = Vec::new();
     for route in routes.iter().rev() {
-        if let Err(error) = delete_route(&[
-            "-n",
-            "delete",
-            "-host",
-            &route.endpoint.to_string(),
-            &route.gateway,
-        ]) {
+        if let Err(error) =
+            RouteChange::Delete.run(&["-host", &route.endpoint.to_string(), &route.gateway])
+        {
             failures.push(error.to_string());
         }
     }
@@ -143,19 +131,52 @@ fn cleanup_underlay(routes: &[UnderlayRoute]) -> Result<(), PlatformError> {
     }
 }
 
-fn delete_route(args: &[&str]) -> Result<(), PlatformError> {
-    let output = Command::new("route")
-        .args(args)
-        .output()
-        .map_err(|error| PlatformError::Command(error.to_string()))?;
-    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not in table") {
-        return Ok(());
+/// One `route` invocation that adds or deletes a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteChange {
+    Add,
+    Delete,
+}
+
+impl RouteChange {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Delete => "delete",
+        }
     }
-    Err(PlatformError::Command(format!(
-        "route {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+
+    /// Whether a change `route` rejected with `stderr` still leaves the
+    /// table as intended: deleting a route that is already gone does, while
+    /// an add must always take effect.
+    fn is_settled_by(self, stderr: &str) -> bool {
+        self == Self::Delete && stderr.contains("not in table")
+    }
+
+    /// Runs `route -n <verb> <args>`.
+    fn run(self, args: &[&str]) -> Result<(), PlatformError> {
+        let output = Command::new("route")
+            .args(["-n", self.verb()])
+            .args(args)
+            .output()
+            .map_err(PlatformError::command)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || self.is_settled_by(&stderr) {
+            return Ok(());
+        }
+        Err(PlatformError::Command(format!(
+            "route -n {} {}: {}",
+            self.verb(),
+            args.join(" "),
+            stderr.trim()
+        )))
+    }
+
+    /// Changes the route to `prefix` through the TUN `tun_name`.
+    fn run_overlay(self, tun_name: &str, prefix: &IpNet) -> Result<(), PlatformError> {
+        let args = overlay_route_args(tun_name, prefix);
+        self.run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    }
 }
 
 fn route_network(prefix: &IpNet) -> String {
@@ -166,8 +187,8 @@ fn route_network(prefix: &IpNet) -> String {
     }
 }
 
-fn route_args(action: &str, tun_name: &str, prefix: &IpNet) -> Vec<String> {
-    let mut args = vec!["-n".into(), action.into()];
+fn overlay_route_args(tun_name: &str, prefix: &IpNet) -> Vec<String> {
+    let mut args = Vec::new();
     if prefix.addr().is_ipv6() {
         args.push("-inet6".into());
     }
@@ -223,21 +244,21 @@ mod tests {
     #[test]
     fn route_arguments_preserve_family_and_interface() {
         assert_eq!(
-            route_args("add", "tinect0", &"192.0.2.0/24".parse().unwrap()),
-            vec!["-n", "add", "-net", "192.0.2.0/24", "-interface", "tinect0"]
+            overlay_route_args("tinect0", &"192.0.2.0/24".parse().unwrap()),
+            vec!["-net", "192.0.2.0/24", "-interface", "tinect0"]
         );
         assert_eq!(
-            route_args("delete", "tinect0", &"2001:db8::/32".parse().unwrap()),
-            vec![
-                "-n",
-                "delete",
-                "-inet6",
-                "-net",
-                "2001:db8::/32",
-                "-interface",
-                "tinect0"
-            ]
+            overlay_route_args("tinect0", &"2001:db8::/32".parse().unwrap()),
+            vec!["-inet6", "-net", "2001:db8::/32", "-interface", "tinect0"]
         );
+    }
+
+    #[test]
+    fn only_deleting_tolerates_a_missing_route() {
+        let missing = "route: writing to routing socket: not in table";
+        assert!(RouteChange::Delete.is_settled_by(missing));
+        assert!(!RouteChange::Add.is_settled_by(missing));
+        assert!(!RouteChange::Delete.is_settled_by("route: Operation not permitted"));
     }
 
     #[test]

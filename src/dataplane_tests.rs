@@ -1,6 +1,7 @@
 use super::*;
 use crate::carrier::{Link, LinkEndpoint};
 use crate::circuit::CircuitId;
+use crate::circuit::lease::OpenResult;
 use crate::config::{CarrierProtocol, TunConfig};
 use crate::identity;
 use crate::link::{LinkError, LinkHandle, LinkRef};

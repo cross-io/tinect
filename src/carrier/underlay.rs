@@ -4,6 +4,7 @@ use crate::config::CarrierProtocol;
 use quinn::{AsyncUdpSocket, Endpoint, ServerConfig, UdpPoller};
 use std::{
     collections::{HashMap, hash_map::Entry},
+    future::Future,
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
@@ -12,15 +13,91 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc};
 
+/// Clear receive-id demultiplexer shared by every bare Physical underlay.
+///
+/// A duplicate registration is refused without touching the live route: it
+/// is a local failure, not a reason to disconnect the established carrier.
+#[derive(Debug, Default)]
+pub(crate) struct ReceiveIdRoutes(Mutex<HashMap<u32, mpsc::Sender<BareDatagram>>>);
+
+impl ReceiveIdRoutes {
+    /// Per-route queue bound; datagrams beyond it are shed, never buffered.
+    const QUEUE_CAPACITY: usize = 1024;
+
+    pub(crate) fn register(&self, id: u32) -> io::Result<mpsc::Receiver<BareDatagram>> {
+        if id == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zero receive id",
+            ));
+        }
+        match self.0.lock().expect("receive-id route lock").entry(id) {
+            Entry::Occupied(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "receive id already registered",
+            )),
+            Entry::Vacant(slot) => {
+                let (sender, receiver) = mpsc::channel(Self::QUEUE_CAPACITY);
+                slot.insert(sender);
+                Ok(receiver)
+            }
+        }
+    }
+
+    pub(crate) fn unregister(&self, id: u32) {
+        self.0.lock().expect("receive-id route lock").remove(&id);
+    }
+
+    /// Routes a bare Physical packet by the clear receive id in bytes 1..5.
+    /// Short packets, unregistered ids and full queues drop the packet.
+    pub(crate) fn dispatch(&self, source: SocketAddr, packet: &[u8]) {
+        let Some(id) = packet.get(1..5) else {
+            return;
+        };
+        let id = u32::from_be_bytes(id.try_into().expect("four-byte receive id"));
+        if let Some(sender) = self.0.lock().expect("receive-id route lock").get(&id) {
+            let _ = sender.try_send(BareDatagram {
+                source,
+                frame: packet.to_vec(),
+            });
+        }
+    }
+}
+
+/// Stops a socket's single reader task once the socket is dropped, even
+/// while the reader is parked in a receive that may never complete.  The
+/// reader holds only a weak reference to its socket between packets.
+#[derive(Debug, Default)]
+pub(crate) struct ReaderShutdown(Arc<Notify>);
+
+impl ReaderShutdown {
+    /// Resolves once the owner has been dropped.
+    pub(crate) fn signal(&self) -> impl Future<Output = ()> + Send + 'static {
+        let notify = self.0.clone();
+        async move { notify.notified().await }
+    }
+}
+
+impl Drop for ReaderShutdown {
+    fn drop(&mut self) {
+        // `notify_waiters` loses the notification when the reader task has
+        // been spawned but has not polled its signal yet.  That race is
+        // common for a failed outbound attempt, and would leave the reader
+        // holding the socket forever.  There is exactly one reader, so
+        // retain a permit until it observes the shutdown with `notify_one`.
+        self.0.notify_one();
+    }
+}
+
 /// Quinn and bare Physical consume the same socket. A packet with QUIC's
 /// fixed bit is returned to Quinn; a registered RFC-0015 form is routed by
 /// its clear receive-id and never reaches Quinn.
 #[derive(Debug)]
 pub struct MixedUdpSocket {
     io: Arc<tokio::net::UdpSocket>,
-    routes: Mutex<HashMap<u32, mpsc::Sender<BareDatagram>>>,
+    pub(super) receive_ids: ReceiveIdRoutes,
     quic_packets: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
-    shutdown: Arc<Notify>,
+    shutdown: ReaderShutdown,
 }
 
 impl MixedUdpSocket {
@@ -30,23 +107,24 @@ impl MixedUdpSocket {
         let (quic_sender, quic_packets) = mpsc::channel(1024);
         let mixed = Arc::new(Self {
             io: io.clone(),
-            routes: Mutex::new(HashMap::new()),
+            receive_ids: ReceiveIdRoutes::default(),
             quic_packets: Mutex::new(quic_packets),
-            shutdown: Arc::new(Notify::new()),
+            shutdown: ReaderShutdown::default(),
         });
         // Keep the demultiplexer task from keeping the socket alive after the
         // endpoint and all carrier handles have been dropped.
         let reader = Arc::downgrade(&mixed);
         let reader_io = io.clone();
-        let reader_shutdown = mixed.shutdown.clone();
+        let shutdown = mixed.shutdown.signal();
         tokio::runtime::Handle::try_current()
             .map_err(|_| io::Error::other("mixed UDP socket requires a Tokio runtime"))?
             .spawn(async move {
+                tokio::pin!(shutdown);
                 let mut packet = vec![0u8; 65_535];
                 loop {
                     let received = tokio::select! {
                         result = reader_io.recv_from(&mut packet) => result,
-                        _ = reader_shutdown.notified() => break,
+                        () = &mut shutdown => break,
                     };
                     let Ok((len, source)) = received else {
                         break;
@@ -60,7 +138,9 @@ impl MixedUdpSocket {
                             // reader from servicing bare Physical packets.
                             let _ = quic_sender.try_send((source, packet[..len].to_vec()));
                         }
-                        InboundPacketKind::BarePhysical => reader.divert(source, &packet[..len]),
+                        InboundPacketKind::BarePhysical => {
+                            reader.receive_ids.dispatch(source, &packet[..len])
+                        }
                         InboundPacketKind::Drop => {}
                     }
                 }
@@ -68,68 +148,8 @@ impl MixedUdpSocket {
         Ok(mixed)
     }
 
-    pub(crate) fn register_receive_id(&self, id: u32) -> io::Result<mpsc::Receiver<BareDatagram>> {
-        if id == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "zero receive id",
-            ));
-        }
-        let (sender, receiver) = mpsc::channel(1024);
-        match self.routes.lock().expect("bare route lock").entry(id) {
-            Entry::Vacant(slot) => {
-                slot.insert(sender);
-            }
-            Entry::Occupied(_) => {
-                // Do not replace the existing sender before returning an
-                // error.  A duplicate registration is a local failure, not
-                // a reason to disconnect the already-established carrier.
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "receive id already registered",
-                ));
-            }
-        }
-        Ok(receiver)
-    }
-
-    pub(crate) fn unregister_receive_id(&self, id: u32) {
-        self.routes.lock().expect("bare route lock").remove(&id);
-    }
-
     pub(crate) fn send_bare(&self, remote: SocketAddr, frame: &[u8]) -> io::Result<usize> {
         self.io.try_send_to(frame, remote)
-    }
-
-    fn divert(&self, source: SocketAddr, packet: &[u8]) {
-        if packet.len() < 5 {
-            return;
-        }
-        let id = u32::from_be_bytes(packet[1..5].try_into().expect("receive id"));
-        let sender = self
-            .routes
-            .lock()
-            .expect("bare route lock")
-            .get(&id)
-            .cloned();
-        if let Some(sender) = sender {
-            let _ = sender.try_send(BareDatagram {
-                source,
-                frame: packet.to_vec(),
-            });
-        }
-    }
-}
-
-impl Drop for MixedUdpSocket {
-    fn drop(&mut self) {
-        // `notify_waiters` loses the notification when the reader task has
-        // been spawned but has not reached its `select!` yet.  That race is
-        // common for a failed outbound attempt, and would leave the reader
-        // holding `reader_io` (and therefore the UDP socket) forever.  There
-        // is exactly one reader, so retain a permit until it observes the
-        // shutdown with `notify_one`.
-        self.shutdown.notify_one();
     }
 }
 
@@ -334,7 +354,7 @@ fn open_quicp(
 mod tests {
     #[cfg(target_os = "linux")]
     use super::set_path_mtu_discovery;
-    use super::{CarrierError, MixedUdpSocket, open_endpoint_with_bare};
+    use super::{CarrierError, MixedUdpSocket, ReceiveIdRoutes, open_endpoint_with_bare};
     use crate::{config::CarrierProtocol, physical::FORM_FORWARD};
     use quinn::AsyncUdpSocket;
     use std::{
@@ -374,44 +394,48 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn duplicate_receive_id_keeps_the_existing_route_alive() {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mixed = MixedUdpSocket::new(socket).unwrap();
-        let mut receiver = mixed.register_receive_id(7).unwrap();
+    #[test]
+    fn duplicate_receive_id_keeps_the_existing_route_alive() {
+        let routes = ReceiveIdRoutes::default();
+        let mut receiver = routes.register(7).unwrap();
 
-        let error = mixed.register_receive_id(7).unwrap_err();
+        let error = routes.register(7).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
 
-        mixed.divert(
+        routes.dispatch(
             "127.0.0.1:9000".parse().unwrap(),
             &[FORM_FORWARD, 0, 0, 0, 7, 1],
         );
-        let delivered = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
-            .await
-            .expect("original route must remain registered")
-            .expect("original sender must remain open");
+        let delivered = receiver
+            .try_recv()
+            .expect("original route must remain registered and open");
         assert_eq!(delivered.frame, vec![FORM_FORWARD, 0, 0, 0, 7, 1]);
     }
 
+    #[test]
+    fn receive_id_routes_reject_zero_and_drop_short_or_unrouted_packets() {
+        let routes = ReceiveIdRoutes::default();
+        assert_eq!(
+            routes.register(0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        routes.unregister(91);
+        let mut receiver = routes.register(91).unwrap();
+        let source = "127.0.0.1:9000".parse().unwrap();
+        routes.dispatch(source, &[]);
+        routes.dispatch(source, &[FORM_FORWARD, 0, 0, 0]);
+        routes.dispatch(source, &[FORM_FORWARD, 0, 0, 0, 92]);
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[tokio::test]
-    async fn underlay_handles_registration_send_and_empty_datagrams() {
+    async fn underlay_handles_send_and_empty_datagrams() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap();
         let mixed = MixedUdpSocket::new(socket).unwrap();
 
         assert_eq!(mixed.local_addr().unwrap(), address);
         assert!(mixed.may_fragment());
-        assert_eq!(
-            mixed.register_receive_id(0).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        mixed.unregister_receive_id(91);
-        mixed.divert("127.0.0.1:9000".parse().unwrap(), &[]);
-        mixed.divert(
-            "127.0.0.1:9000".parse().unwrap(),
-            &[FORM_FORWARD, 0, 0, 0, 91],
-        );
 
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let transmit = quinn::udp::Transmit {
@@ -570,42 +594,39 @@ mod tests {
         assert_eq!(&packet[..meta[0].len], &[0x40, 9, 9, 9]);
     }
 
-    #[tokio::test]
-    async fn divert_drops_datagrams_when_the_route_queue_is_full() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mixed = MixedUdpSocket::new(socket).unwrap();
-        let mut receiver = mixed.register_receive_id(3).unwrap();
+    #[test]
+    fn dispatch_drops_datagrams_when_the_route_queue_is_full() {
+        let routes = ReceiveIdRoutes::default();
+        let mut receiver = routes.register(3).unwrap();
 
         // The route queue holds 1024 datagrams; anything beyond is dropped.
         for sequence in 0..1100u32 {
             let mut frame = vec![FORM_FORWARD, 0, 0, 0, 3];
             frame.extend_from_slice(&sequence.to_be_bytes());
-            mixed.divert("127.0.0.1:9000".parse().unwrap(), &frame);
+            routes.dispatch("127.0.0.1:9000".parse().unwrap(), &frame);
         }
         for sequence in 0..1024u32 {
-            let delivered = receiver.recv().await.expect("queued datagram");
+            let delivered = receiver.try_recv().expect("queued datagram");
             assert_eq!(delivered.frame[5..], sequence.to_be_bytes());
         }
         assert!(receiver.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn unregistered_receive_id_can_be_registered_again() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mixed = MixedUdpSocket::new(socket).unwrap();
-        let receiver = mixed.register_receive_id(5).unwrap();
-        mixed.unregister_receive_id(5);
+    #[test]
+    fn unregistered_receive_id_can_be_registered_again() {
+        let routes = ReceiveIdRoutes::default();
+        let receiver = routes.register(5).unwrap();
+        routes.unregister(5);
         drop(receiver);
 
-        let mut receiver = mixed.register_receive_id(5).unwrap();
-        mixed.divert(
+        let mut receiver = routes.register(5).unwrap();
+        routes.dispatch(
             "127.0.0.1:9000".parse().unwrap(),
             &[FORM_FORWARD, 0, 0, 0, 5, 42],
         );
-        let delivered = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
-            .await
-            .expect("re-registered route must accept datagrams")
-            .expect("sender must be open");
+        let delivered = receiver
+            .try_recv()
+            .expect("re-registered route must accept datagrams");
         assert_eq!(delivered.frame, vec![FORM_FORWARD, 0, 0, 0, 5, 42]);
     }
 

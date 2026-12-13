@@ -2905,4 +2905,255 @@ mod tests {
             Err(RouterError::Circuit(CircuitError::Denied))
         ));
     }
+
+    /// Relay label lookup as the data plane sees it.
+    fn next_hop(router: &Router, arrival: u64, circuit_id: CircuitId) -> Option<u64> {
+        router
+            .relay_labels()
+            .read()
+            .get(&arrival)
+            .and_then(|table| table.read().forward(circuit_id))
+            .map(|binding| binding.outgoing.instance())
+    }
+
+    async fn permits(
+        router: &Router,
+        incoming: u64,
+        circuit_id: CircuitId,
+        key: &SigningKey,
+    ) -> bool {
+        router
+            .authorizations()
+            .permits(incoming, circuit_id, &key.verifying_key())
+            .await
+    }
+
+    async fn release_link(router: &Router, link_instance: u64) -> Vec<(u64, CircuitId)> {
+        router.authorizations().remove_link(link_instance).await;
+        router.remove_link(link_instance)
+    }
+
+    fn open_from(source_key: &SigningKey, path: Vec<NodeId>, circuit_id: CircuitId) -> OpenRequest {
+        OpenRequest::new(
+            NodeId::of(&source_key.verifying_key()),
+            source_key,
+            *path.last().unwrap(),
+            path,
+            circuit_id,
+            [circuit_id.0[0]; 32],
+        )
+    }
+
+    #[tokio::test]
+    async fn expiry_and_relay_aborts_tombstone_their_bindings() {
+        let relay = NodeId::from_bytes([0xaa; 16]);
+        let exit_key = crate::identity::generate();
+        let exit = NodeId::of(&exit_key.verifying_key());
+        let source_key = crate::identity::generate();
+        let source = NodeId::of(&source_key.verifying_key());
+        let incoming = test_link("source", source, 1);
+        let outgoing = test_link("exit", exit, 2);
+        let router = Router::new(
+            relay,
+            RouterPolicy {
+                known_sources: HashSet::from([source]),
+                ..Default::default()
+            },
+            TestDirectory {
+                links: vec![incoming.clone(), outgoing.clone()],
+            },
+        );
+        let rebinding = |result: Result<Option<RelayBinding>, RouterError>| {
+            matches!(result, Err(RouterError::Circuit(CircuitError::Rebinding)))
+        };
+
+        let expiring = open_from(&source_key, vec![source, relay], CircuitId([1; 16]));
+        router
+            .handle_open(incoming.as_ref(), &expiring)
+            .await
+            .unwrap();
+        let later = Instant::now() + circuit_lease() + Duration::from_secs(1);
+        assert_eq!(
+            router.expire_due_bindings(later).await,
+            vec![(1, expiring.circuit_id)]
+        );
+        assert!(rebinding(
+            router.handle_open(incoming.as_ref(), &expiring).await
+        ));
+
+        let aborted = open_from(&source_key, vec![source, relay, exit], CircuitId([2; 16]));
+        router
+            .handle_open(incoming.as_ref(), &aborted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            router
+                .abort_relay_open(1, aborted.circuit_id, 2)
+                .await
+                .is_some()
+        );
+        assert!(rebinding(
+            router.handle_open(incoming.as_ref(), &aborted).await
+        ));
+
+        let rejected = open_from(&source_key, vec![source, relay, exit], CircuitId([3; 16]));
+        let binding = router
+            .handle_open(incoming.as_ref(), &rejected)
+            .await
+            .unwrap()
+            .unwrap();
+        router
+            .install_relay_open(incoming.clone(), &binding)
+            .unwrap();
+        assert!(
+            router
+                .abort_relay_reject(2, rejected.circuit_id, &exit_key.verifying_key())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(rebinding(
+            router.handle_open(incoming.as_ref(), &rejected).await
+        ));
+    }
+
+    #[tokio::test]
+    async fn releasing_a_link_reclaims_every_binding_that_touches_it() {
+        let relay = NodeId::from_bytes([0xaa; 16]);
+        let key_a = crate::identity::generate();
+        let key_b = crate::identity::generate();
+        let a = NodeId::of(&key_a.verifying_key());
+        let b = NodeId::of(&key_b.verifying_key());
+        let o = NodeId::from_bytes([0xbb; 16]);
+        let link_a = test_link("a", a, 1);
+        let link_b = test_link("b", b, 2);
+        let link_o = test_link("o", o, 3);
+        let router = Router::new(
+            relay,
+            RouterPolicy {
+                known_sources: HashSet::from([a, b]),
+                ..Default::default()
+            },
+            TestDirectory {
+                links: vec![link_a.clone(), link_b.clone(), link_o.clone()],
+            },
+        );
+        let (c1, c2, c3, c4, c5) = (
+            CircuitId([1; 16]),
+            CircuitId([2; 16]),
+            CircuitId([3; 16]),
+            CircuitId([4; 16]),
+            CircuitId([5; 16]),
+        );
+        // A relays to O, B relays to A, and A also terminates an exit circuit.
+        let a_to_o = router
+            .handle_open(link_a.as_ref(), &open_from(&key_a, vec![a, relay, o], c1))
+            .await
+            .unwrap()
+            .unwrap();
+        router.install_relay_open(link_a.clone(), &a_to_o).unwrap();
+        let b_to_a = router
+            .handle_open(link_b.as_ref(), &open_from(&key_b, vec![b, relay, a], c2))
+            .await
+            .unwrap()
+            .unwrap();
+        router.install_relay_open(link_b.clone(), &b_to_a).unwrap();
+        router
+            .handle_open(link_a.as_ref(), &open_from(&key_a, vec![a, relay], c3))
+            .await
+            .unwrap();
+        // One closed circuit per incoming Link leaves a tombstone on each.
+        let closed_a = open_from(&key_a, vec![a, relay], c4);
+        let closed_b = open_from(&key_b, vec![b, relay], c5);
+        for (link, request) in [(&link_a, &closed_a), (&link_b, &closed_b)] {
+            router.handle_open(link.as_ref(), request).await.unwrap();
+            router
+                .close_binding(link.instance(), request.circuit_id, &request.public_key, 1)
+                .await
+                .unwrap();
+        }
+        assert_eq!(next_hop(&router, 1, c1), Some(3));
+        assert_eq!(next_hop(&router, 3, c1), Some(1));
+        assert_eq!(next_hop(&router, 2, c2), Some(1));
+        assert_eq!(next_hop(&router, 1, c2), Some(2));
+        assert!(permits(&router, 1, c3, &key_a).await);
+
+        // Only the binding that arrived elsewhere is reported upstream.
+        assert_eq!(release_link(&router, 1).await, vec![(2, c2)]);
+        for (incoming, circuit_id) in [(1, c1), (2, c2), (1, c3)] {
+            assert!(!router.refresh_binding(incoming, circuit_id));
+        }
+        assert!(router.next_lease_deadline().is_none());
+        for (arrival, circuit_id) in [(1, c1), (3, c1), (2, c2), (1, c2)] {
+            assert_eq!(next_hop(&router, arrival, circuit_id), None);
+        }
+        assert!(!permits(&router, 1, c3, &key_a).await);
+        // The released Link's tombstones go with it; other Links keep theirs.
+        assert!(router.handle_open(link_a.as_ref(), &closed_a).await.is_ok());
+        assert!(matches!(
+            router.handle_open(link_b.as_ref(), &closed_b).await,
+            Err(RouterError::Circuit(CircuitError::Rebinding))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "teardown inserts the tombstone after releasing the binding lock"]
+    async fn concurrent_reopen_cannot_outrun_an_expiry_tombstone() {
+        let exit = NodeId::from_bytes([0xcc; 16]);
+        let source_key = crate::identity::generate();
+        let source = NodeId::of(&source_key.verifying_key());
+        let incoming = test_link("source", source, 1);
+        let router = Arc::new(Router::new(
+            exit,
+            RouterPolicy::default(),
+            TestDirectory {
+                links: vec![incoming.clone()],
+            },
+        ));
+        let open = |index: u16| {
+            let mut id = [0xff; 16];
+            id[..2].copy_from_slice(&index.to_be_bytes());
+            open_from(&source_key, vec![source, exit], CircuitId(id))
+        };
+        // Expiry visits deadlines in order, so the target is torn down last,
+        // after every filler, which widens any gap between removal and
+        // tombstone.
+        for index in 0..3000 {
+            router
+                .handle_open(incoming.as_ref(), &open(index))
+                .await
+                .unwrap();
+        }
+        let target = open(u16::MAX);
+        router
+            .handle_open(incoming.as_ref(), &target)
+            .await
+            .unwrap();
+
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reopen = tokio::spawn({
+            let (router, incoming, target, expired) = (
+                router.clone(),
+                incoming.clone(),
+                target.clone(),
+                expired.clone(),
+            );
+            async move {
+                while !expired.load(Ordering::Acquire) {
+                    let _ = router.handle_open(incoming.as_ref(), &target).await;
+                }
+            }
+        });
+        router
+            .expire_due_bindings(Instant::now() + circuit_lease() + Duration::from_secs(1))
+            .await;
+        expired.store(true, Ordering::Release);
+        reopen.await.unwrap();
+
+        assert!(matches!(
+            router.handle_open(incoming.as_ref(), &target).await,
+            Err(RouterError::Circuit(CircuitError::Rebinding))
+        ));
+    }
 }

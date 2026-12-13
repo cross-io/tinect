@@ -1,9 +1,9 @@
 //! Request/response exchanges on NETLINK_NETFILTER, shared by the nftables
 //! queries and ctnetlink, with a bounds-checked reader for the replies.
 
+use crate::platform::set_socket_option;
 use std::io;
 use std::ops::ControlFlow;
-use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 const HEADER_LEN: usize = std::mem::size_of::<libc::nlmsghdr>();
@@ -151,20 +151,7 @@ impl NetfilterSocket {
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_usec: timeout.subsec_micros() as libc::suseconds_t,
         };
-        let rc = unsafe {
-            libc::setsockopt(
-                self.socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVTIMEO,
-                std::ptr::from_ref(&timeout).cast(),
-                std::mem::size_of_val(&timeout) as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        set_socket_option(&self.socket, libc::SOL_SOCKET, libc::SO_RCVTIMEO, timeout)
     }
 
     /// The sequence number for the next request: never zero, which the

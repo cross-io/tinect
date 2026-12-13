@@ -74,6 +74,7 @@ pub(super) fn replace_owned_tables<const N: usize>(
 
 /// A daemon-owned table: one name, present in each of a fixed set of
 /// families. Only Tinect writes to it, so it is replaced and deleted whole.
+#[derive(Debug)]
 pub struct OwnedTables {
     name: String,
     families: &'static [ProtoFamily],

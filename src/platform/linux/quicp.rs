@@ -2,43 +2,69 @@
 //! kernel from resetting its connections.
 
 use super::nft::{INET, OwnedTables, RuleExt, add_base_chain, replace_owned_tables};
-use crate::platform::PlatformError;
+use crate::platform::{PlatformError, set_socket_option};
 use nftnl::expr::{CmpOp, Meta};
 use nftnl::{Batch, ChainType, Hook, MsgType, Rule, nft_expr};
+use parking_lot::Mutex;
 use std::{
-    io,
+    fmt, io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     task::{Context, Poll},
 };
 use tokio::io::unix::AsyncFd;
 
-#[derive(Debug)]
-struct Fd(RawFd);
-impl AsRawFd for Fd {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
+/// Linux raw IP transport. Packet shape and fake-TCP state remain in
+/// `carrier`; this platform boundary owns all raw socket I/O.
+pub struct RawTcpSocket {
+    // Fields drop in declaration order, so the RST guard is removed before
+    // the socket closes.
+    transport: Transport,
+    inner: AsyncFd<OwnedFd>,
+    family: AddressFamily,
+    local: SocketAddr,
+    /// Receive space reused by every read; packets are copied out of it.
+    buffer: Mutex<Vec<u8>>,
+}
+
+impl fmt::Debug for RawTcpSocket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawTcpSocket")
+            .field("transport", &self.transport)
+            .field("inner", &self.inner)
+            .field("local", &self.local)
+            .finish_non_exhaustive()
     }
 }
-impl Drop for Fd {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
+
+/// What carries the fake-TCP packets.
+#[derive(Debug)]
+enum Transport {
+    /// A raw IP socket, whose fake-TCP port the guard keeps the kernel from
+    /// resetting.
+    Raw { _rst_guard: RstGuard },
+    /// The UDP-backed test double.
+    #[cfg(test)]
+    Udp,
+}
+
+impl Transport {
+    /// Raw IP sockets ignore the sockaddr port, which lives in the IP
+    /// payload; the UDP test double routes datagrams by it.
+    fn routes_by_port(&self) -> bool {
+        match self {
+            Self::Raw { .. } => false,
+            #[cfg(test)]
+            Self::Udp => true,
         }
     }
 }
 
-/// Linux raw IP transport. Packet shape and fake-TCP state remain in
-/// `carrier`; this platform boundary owns all raw socket I/O.
-#[derive(Debug)]
-pub struct RawTcpSocket {
-    inner: AsyncFd<Fd>,
-    family: AddressFamily,
-    local: SocketAddr,
-    rst_guard_port: u16,
-}
-
 const RAW_SOCKET_BUFFER_SIZE: libc::c_int = 16 * 1024 * 1024;
+const MAX_PACKET_SIZE: usize = 65_535;
+/// The IPv6 header the receive path reconstructs; see [`RawTcpSocket::recv_ipv6`].
+const IPV6_HEADER_LEN: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AddressFamily {
@@ -64,6 +90,13 @@ impl AddressFamily {
             Self::Ipv6 => libc::AF_INET6,
         }
     }
+
+    fn unspecified(self) -> SocketAddr {
+        match self {
+            Self::Ipv4 => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            Self::Ipv6 => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        }
+    }
 }
 
 impl RawTcpSocket {
@@ -79,132 +112,39 @@ impl RawTcpSocket {
         let family = AddressFamily::for_address(requested_local)?;
         let mut local = requested_local;
         if local.port() == 0 {
-            let wildcard = match family {
-                AddressFamily::Ipv4 => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-                AddressFamily::Ipv6 => {
-                    SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
-                }
-            };
-            let socket = UdpSocket::bind(wildcard)?;
+            let socket = UdpSocket::bind(family.unspecified())?;
             local.set_port(socket.local_addr()?.port());
         }
-        let port = local.port();
-        install_rst_guard(port, configured_mark)
+        let rst_guard = RstGuard::install(local.port(), configured_mark)
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let fd = unsafe {
-            libc::socket(
-                family.domain(),
-                libc::SOCK_RAW | libc::SOCK_NONBLOCK,
-                libc::IPPROTO_TCP,
-            )
+        let socket = raw_tcp_socket(family, configured_mark)?;
+        let transport = Transport::Raw {
+            _rst_guard: rst_guard,
         };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            let _ = cleanup_rst_guard(port);
-            return Err(error);
-        }
-        for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
-            let result = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    option,
-                    (&RAW_SOCKET_BUFFER_SIZE as *const libc::c_int).cast(),
-                    std::mem::size_of_val(&RAW_SOCKET_BUFFER_SIZE) as libc::socklen_t,
-                )
-            };
-            if result < 0 {
-                let error = io::Error::last_os_error();
-                unsafe { libc::close(fd) };
-                let _ = cleanup_rst_guard(port);
-                return Err(error);
-            }
-        }
-        if family == AddressFamily::Ipv6 {
-            let enabled: libc::c_int = 1;
-            let result = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_RECVPKTINFO,
-                    (&enabled as *const libc::c_int).cast(),
-                    std::mem::size_of_val(&enabled) as libc::socklen_t,
-                )
-            };
-            if result < 0 {
-                let error = io::Error::last_os_error();
-                unsafe { libc::close(fd) };
-                let _ = cleanup_rst_guard(port);
-                return Err(error);
-            }
-        }
-        let enabled: libc::c_int = 1;
-        if let Some(mark) = configured_mark {
-            let result = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_MARK,
-                    (&mark as *const u32).cast(),
-                    std::mem::size_of_val(&mark) as libc::socklen_t,
-                )
-            };
-            if result < 0 {
-                let error = io::Error::last_os_error();
-                unsafe { libc::close(fd) };
-                let _ = cleanup_rst_guard(port);
-                return Err(error);
-            }
-        }
-        let (level, option) = match family {
-            AddressFamily::Ipv4 => (libc::IPPROTO_IP, libc::IP_HDRINCL),
-            // Linux exposes IPV6_HDRINCL in the UAPI but libc does not
-            // expose it consistently across supported distributions.
-            AddressFamily::Ipv6 => (libc::IPPROTO_IPV6, 36),
-        };
-        let result = unsafe {
-            libc::setsockopt(
-                fd,
-                level,
-                option,
-                (&enabled as *const libc::c_int).cast(),
-                std::mem::size_of_val(&enabled) as libc::socklen_t,
-            )
-        };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            unsafe { libc::close(fd) };
-            let _ = cleanup_rst_guard(port);
-            return Err(error);
-        }
-        AsyncFd::new(Fd(fd))
-            .map(|inner| {
-                (
-                    Self {
-                        inner,
-                        family,
-                        local,
-                        rst_guard_port: port,
-                    },
-                    local,
-                )
-            })
-            .inspect_err(|_| {
-                let _ = cleanup_rst_guard(port);
-            })
+        Ok((Self::new(transport, socket, family, local)?, local))
     }
+
+    fn new(
+        transport: Transport,
+        socket: OwnedFd,
+        family: AddressFamily,
+        local: SocketAddr,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            transport,
+            inner: AsyncFd::new(socket)?,
+            family,
+            local,
+            buffer: Mutex::new(vec![0; MAX_PACKET_SIZE]),
+        })
+    }
+
     pub fn try_send(&self, packet: &[u8], destination: SocketAddr) -> io::Result<()> {
         match (self.family, destination) {
             (AddressFamily::Ipv4, SocketAddr::V4(destination)) => {
                 let address = libc::sockaddr_in {
                     sin_family: libc::AF_INET as libc::sa_family_t,
-                    // Raw IP sockets ignore the port.  The UDP-backed
-                    // test double uses it to route the datagram.
-                    sin_port: if self.rst_guard_port == 0 {
-                        destination.port().to_be()
-                    } else {
-                        0
-                    },
+                    sin_port: self.sockaddr_port(destination.port()),
                     sin_addr: libc::in_addr {
                         s_addr: u32::from_ne_bytes(destination.ip().octets()),
                     },
@@ -219,13 +159,7 @@ impl RawTcpSocket {
             (AddressFamily::Ipv6, SocketAddr::V6(destination)) if destination.scope_id() == 0 => {
                 let address = libc::sockaddr_in6 {
                     sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    // See the IPv4 branch: raw sockets ignore the port,
-                    // while the UDP-backed test double does not.
-                    sin6_port: if self.rst_guard_port == 0 {
-                        destination.port().to_be()
-                    } else {
-                        0
-                    },
+                    sin6_port: self.sockaddr_port(destination.port()),
                     sin6_flowinfo: 0,
                     sin6_addr: libc::in6_addr {
                         s6_addr: destination.ip().octets(),
@@ -245,83 +179,43 @@ impl RawTcpSocket {
         }
     }
 
+    /// The network-order sockaddr port for a datagram to `port`.
+    fn sockaddr_port(&self, port: u16) -> u16 {
+        if self.transport.routes_by_port() {
+            port.to_be()
+        } else {
+            0
+        }
+    }
+
     /// Builds a UDP-backed stand-in so carrier unit tests can exercise the
     /// fake-TCP session table without raw-socket privileges.  Datagrams are
     /// delivered nowhere useful; only the syscall surface is shared.
     #[cfg(test)]
     pub(crate) fn udp_backed_for_test(bind: SocketAddr) -> io::Result<(Self, SocketAddr)> {
-        use std::os::fd::IntoRawFd;
-        let family = AddressFamily::for_address(bind)?;
-        let socket = UdpSocket::bind(bind)?;
-        socket.set_nonblocking(true)?;
-        let local = socket.local_addr()?;
-        let inner = AsyncFd::new(Fd(socket.into_raw_fd()))?;
-        Ok((
-            Self {
-                inner,
-                family,
-                local,
-                rst_guard_port: 0,
-            },
-            local,
-        ))
+        Self::udp_backed(bind, false)
     }
 
-    /// UDP stand-in variant with `IPV6_RECVPKTINFO` enabled so tests can
-    /// exercise the ancillary-data destination lookup without raw-socket
-    /// privileges.
+    /// The UDP stand-in, optionally with `IPV6_RECVPKTINFO` enabled so tests
+    /// can exercise the ancillary-data destination lookup.
     #[cfg(test)]
-    pub(crate) fn udp_backed_v6_pktinfo_for_test(
-        bind: SocketAddr,
-    ) -> io::Result<(Self, SocketAddr)> {
-        use std::os::fd::IntoRawFd;
+    fn udp_backed(bind: SocketAddr, recv_pktinfo: bool) -> io::Result<(Self, SocketAddr)> {
         let family = AddressFamily::for_address(bind)?;
         let socket = UdpSocket::bind(bind)?;
         socket.set_nonblocking(true)?;
-        let enabled: libc::c_int = 1;
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
+        if recv_pktinfo {
+            set_socket_option(
+                &socket,
                 libc::IPPROTO_IPV6,
                 libc::IPV6_RECVPKTINFO,
-                (&enabled as *const libc::c_int).cast(),
-                std::mem::size_of_val(&enabled) as libc::socklen_t,
-            )
-        };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
+                1 as libc::c_int,
+            )?;
         }
         let local = socket.local_addr()?;
-        let inner = AsyncFd::new(Fd(socket.into_raw_fd()))?;
         Ok((
-            Self {
-                inner,
-                family,
-                local,
-                rst_guard_port: 0,
-            },
+            Self::new(Transport::Udp, socket.into(), family, local)?,
             local,
         ))
-    }
-
-    #[cfg(test)]
-    pub(super) fn socket_mark(&self) -> io::Result<u32> {
-        let mut mark = 0_u32;
-        let mut length = std::mem::size_of::<u32>() as libc::socklen_t;
-        let result = unsafe {
-            libc::getsockopt(
-                self.inner.get_ref().as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_MARK,
-                (&mut mark as *mut u32).cast(),
-                &mut length,
-            )
-        };
-        if result == 0 {
-            Ok(mark)
-        } else {
-            Err(io::Error::last_os_error())
-        }
     }
 
     fn send_to(
@@ -355,10 +249,8 @@ impl RawTcpSocket {
     pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<io::Result<Vec<u8>>> {
         loop {
             let mut ready = std::task::ready!(self.inner.poll_read_ready(cx))?;
-            let mut packet = vec![0_u8; 65_535];
-            match ready.try_io(|fd| self.recv_into(fd.as_raw_fd(), &mut packet, 0)) {
-                Ok(result) => return Poll::Ready(result.map(|()| packet)),
-                Err(_) => continue,
+            if let Ok(result) = ready.try_io(|_| self.recv(0)) {
+                return Poll::Ready(result);
             }
         }
     }
@@ -366,36 +258,41 @@ impl RawTcpSocket {
     /// Non-blocking drain helper for batching after a successful `poll_recv`.
     /// Returns `Ok(None)` when the socket has no more packets ready.
     pub fn try_recv(&self) -> io::Result<Option<Vec<u8>>> {
-        let mut packet = vec![0_u8; 65_535];
-        match self.recv_into(
-            self.inner.get_ref().as_raw_fd(),
-            &mut packet,
-            libc::MSG_DONTWAIT,
-        ) {
-            Ok(()) => Ok(Some(packet)),
+        match self.recv(libc::MSG_DONTWAIT) {
+            Ok(packet) => Ok(Some(packet)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    fn recv_into(&self, fd: RawFd, packet: &mut Vec<u8>, flags: libc::c_int) -> io::Result<()> {
-        if self.family == AddressFamily::Ipv4 {
-            let len = unsafe { libc::recv(fd, packet.as_mut_ptr().cast(), packet.len(), flags) };
-            if len < 0 {
-                return Err(io::Error::last_os_error());
+    fn recv(&self, flags: libc::c_int) -> io::Result<Vec<u8>> {
+        let fd = self.inner.get_ref().as_raw_fd();
+        let mut buffer = self.buffer.lock();
+        let length = match self.family {
+            AddressFamily::Ipv4 => {
+                let length =
+                    unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), flags) };
+                if length < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                length as usize
             }
-            packet.truncate(len as usize);
-            return Ok(());
-        }
+            AddressFamily::Ipv6 => self.recv_ipv6(fd, &mut buffer, flags)?,
+        };
+        Ok(buffer[..length].to_vec())
+    }
 
-        // Linux delivers only the TCP segment on an IPv6 raw TCP socket.
-        // Reconstruct the IPv6 header expected by the fake-TCP decoder
-        // from the peer address and PKTINFO.
+    /// Linux delivers only the TCP segment on an IPv6 raw TCP socket.
+    /// Receives it behind room for the IPv6 header the fake-TCP decoder
+    /// expects, then reconstructs that header from the peer address and
+    /// PKTINFO. Returns the packet length.
+    fn recv_ipv6(&self, fd: RawFd, packet: &mut [u8], flags: libc::c_int) -> io::Result<usize> {
+        let (header, segment) = packet.split_at_mut(IPV6_HEADER_LEN);
         unsafe {
             let mut source = std::mem::zeroed::<libc::sockaddr_in6>();
             let mut iov = libc::iovec {
-                iov_base: packet.as_mut_ptr().add(40).cast(),
-                iov_len: packet.len() - 40,
+                iov_base: segment.as_mut_ptr().cast(),
+                iov_len: segment.len(),
             };
             let mut control = [0_u8; 128];
             // `msghdr` carries libc-private padding fields on musl, so
@@ -431,19 +328,19 @@ impl RawTcpSocket {
                 _ => libc::in6_addr { s6_addr: [0; 16] },
             });
 
-            packet[0] = 0x60;
-            packet[1] = 0;
-            packet[2] = 0;
-            packet[3] = 0;
-            packet[4..6].copy_from_slice(&(len as u16).to_be_bytes());
-            packet[6] = libc::IPPROTO_TCP as u8;
-            packet[7] = 64;
-            packet[8..24].copy_from_slice(&source.sin6_addr.s6_addr);
-            packet[24..40].copy_from_slice(&destination.s6_addr);
-            packet.truncate(40 + len as usize);
-            Ok(())
+            header[0] = 0x60;
+            header[1] = 0;
+            header[2] = 0;
+            header[3] = 0;
+            header[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+            header[6] = libc::IPPROTO_TCP as u8;
+            header[7] = 64;
+            header[8..24].copy_from_slice(&source.sin6_addr.s6_addr);
+            header[24..40].copy_from_slice(&destination.s6_addr);
+            Ok(IPV6_HEADER_LEN + len as usize)
         }
     }
+
     pub fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut ready = std::task::ready!(self.inner.poll_write_ready(cx))?;
         ready.clear_ready();
@@ -459,13 +356,7 @@ impl RawTcpSocket {
                 "raw fake-TCP socket and destination address family differ",
             ));
         }
-        let bind = match self.family {
-            AddressFamily::Ipv4 => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-            AddressFamily::Ipv6 => {
-                SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
-            }
-        };
-        let socket = UdpSocket::bind(bind)?;
+        let socket = UdpSocket::bind(self.family.unspecified())?;
         socket.connect(remote)?;
         let mut local = socket.local_addr()?;
         local.set_port(port);
@@ -473,21 +364,61 @@ impl RawTcpSocket {
     }
 }
 
-impl Drop for RawTcpSocket {
-    fn drop(&mut self) {
-        tracing::warn!(local = %self.local, port = self.rst_guard_port, "quicp raw socket dropped");
-        let _ = cleanup_rst_guard(self.rst_guard_port);
+/// A configured raw TCP socket of `family` that sends its own IP headers.
+fn raw_tcp_socket(family: AddressFamily, mark: Option<u32>) -> io::Result<OwnedFd> {
+    let fd = unsafe {
+        libc::socket(
+            family.domain(),
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK,
+            libc::IPPROTO_TCP,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened descriptor nothing else owns.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        set_socket_option(&socket, libc::SOL_SOCKET, option, RAW_SOCKET_BUFFER_SIZE)?;
+    }
+    let enabled: libc::c_int = 1;
+    if family == AddressFamily::Ipv6 {
+        set_socket_option(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, enabled)?;
+    }
+    if let Some(mark) = mark {
+        set_socket_option(&socket, libc::SOL_SOCKET, libc::SO_MARK, mark)?;
+    }
+    let (level, option) = match family {
+        AddressFamily::Ipv4 => (libc::IPPROTO_IP, libc::IP_HDRINCL),
+        AddressFamily::Ipv6 => (libc::IPPROTO_IPV6, libc::IPV6_HDRINCL),
+    };
+    set_socket_option(&socket, level, option, enabled)?;
+    Ok(socket)
+}
+
+/// The nftables guard of one fake-TCP port, removed on drop.
+#[derive(Debug)]
+struct RstGuard(OwnedTables);
+
+impl RstGuard {
+    /// Suppresses only kernel-generated TCP RST packets for a fake-TCP
+    /// listener. When configured, packets emitted by the fake-TCP raw socket
+    /// carry `socket_mark` and are therefore excluded from the guard. Without
+    /// a mark, the guard retains the legacy behavior of dropping all matching
+    /// RSTs.
+    fn install(port: u16, socket_mark: Option<u32>) -> Result<Self, PlatformError> {
+        let tables = rst_guard_tables(port);
+        let batch = build_rst_guard(tables.name(), port, socket_mark);
+        tables.install(batch).map(Self)
     }
 }
 
-/// Suppresses only kernel-generated TCP RST packets for a fake-TCP listener.
-/// When configured, packets emitted by the fake-TCP raw socket carry
-/// `socket_mark` and are therefore excluded from the guard. Without a mark,
-/// the guard retains the legacy behavior of dropping all matching RSTs.
-fn install_rst_guard(port: u16, socket_mark: Option<u32>) -> Result<(), PlatformError> {
-    let guard = rst_guard(port);
-    let batch = build_rst_guard(guard.name(), port, socket_mark);
-    guard.install(batch).map(drop)
+impl Drop for RstGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.delete() {
+            tracing::warn!(table = self.0.name(), %error, "failed to remove the fake-TCP RST guard");
+        }
+    }
 }
 
 fn build_rst_guard(
@@ -519,23 +450,20 @@ fn build_rst_guard(
     })
 }
 
-fn cleanup_rst_guard(port: u16) -> Result<(), PlatformError> {
-    rst_guard(port).delete()
-}
-
-fn rst_guard(port: u16) -> OwnedTables {
+fn rst_guard_tables(port: u16) -> OwnedTables {
     OwnedTables::new(format!("tinect_quicp_rst_{port}"), &INET)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod tests {
+    use super::super::tests::socket_mark;
     use super::*;
     use crate::platform::linux::nft::{assert_replaces_owned_tables, batch_digest, send_nft_batch};
 
     #[test]
     fn rst_guard_is_an_atomically_replaced_pinned_ruleset() {
-        let table = rst_guard(45681);
+        let table = rst_guard_tables(45681);
         let build = |mark| build_rst_guard(table.name(), 45681, mark).unwrap();
         assert_replaces_owned_tables(build(Some(7)), &INET);
         // See `rulesets_are_pinned_to_their_netlink_transactions`.
@@ -625,7 +553,7 @@ mod tests {
                 .unwrap();
         });
 
-        assert_eq!(socket.socket_mark().unwrap(), 0);
+        assert_eq!(socket_mark(socket.inner.get_ref()).unwrap(), 0);
     }
 
     #[test]
@@ -674,8 +602,7 @@ mod tests {
     fn udp_backed_ipv6_pktinfo_supplies_the_destination_address() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
-        let (socket, local) =
-            RawTcpSocket::udp_backed_v6_pktinfo_for_test("[::1]:0".parse().unwrap()).unwrap();
+        let (socket, local) = RawTcpSocket::udp_backed("[::1]:0".parse().unwrap(), true).unwrap();
         assert!(local.is_ipv6());
 
         let sender = UdpSocket::bind("[::1]:0").unwrap();
@@ -730,7 +657,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
         let (socket, _) = RawTcpSocket::open("127.0.0.1:0".parse().unwrap(), Some(18)).unwrap();
-        assert_eq!(socket.socket_mark().unwrap(), 18);
+        assert_eq!(socket_mark(socket.inner.get_ref()).unwrap(), 18);
     }
 
     #[test]
@@ -786,16 +713,17 @@ mod tests {
             else {
                 return;
             };
-            install_rst_guard(45678, Some(7)).unwrap();
-            cleanup_rst_guard(45678).unwrap();
-            install_rst_guard(45679, None).unwrap();
-            cleanup_rst_guard(45679).unwrap();
+            for (port, mark) in [(45678, Some(7)), (45679, None)] {
+                drop(RstGuard::install(port, mark).unwrap());
+                // Dropping the guard deleted its table.
+                assert!(rst_guard_tables(port).delete().is_err());
+            }
             return;
         }
         // Without CAP_NET_ADMIN the kernel rejects both the install batch and
         // the cleanup.
-        assert!(install_rst_guard(45678, Some(7)).is_err());
-        assert!(cleanup_rst_guard(45678).is_err());
+        assert!(RstGuard::install(45678, Some(7)).is_err());
+        assert!(rst_guard_tables(45678).delete().is_err());
     }
 
     #[test]
@@ -817,7 +745,7 @@ mod tests {
         let port = 45680_u16;
         // A leftover table holding a regular chain named "output" conflicts
         // with the guard's base chain; appending to it was rejected.
-        let table_name = std::ffi::CString::new(rst_guard(port).name()).unwrap();
+        let table_name = std::ffi::CString::new(rst_guard_tables(port).name()).unwrap();
         let table = nftnl::Table::new(&table_name, nftnl::ProtoFamily::Inet);
         let chain = nftnl::Chain::new(c"output", &table);
         let mut batch = nftnl::Batch::new();
@@ -825,12 +753,12 @@ mod tests {
         batch.add(&chain, nftnl::MsgType::Add);
         send_nft_batch(batch.finalize()).unwrap();
 
-        install_rst_guard(port, None).unwrap();
-        // A restart over a live guard replaces it as well.
-        install_rst_guard(port, Some(7)).unwrap();
-        cleanup_rst_guard(port).unwrap();
+        // A crashed predecessor leaves its live guard behind, and a restart
+        // replaces it as well.
+        std::mem::forget(RstGuard::install(port, None).unwrap());
+        drop(RstGuard::install(port, Some(7)).unwrap());
         // One delete removed the whole table.
-        assert!(cleanup_rst_guard(port).is_err());
+        assert!(rst_guard_tables(port).delete().is_err());
     }
 
     #[test]

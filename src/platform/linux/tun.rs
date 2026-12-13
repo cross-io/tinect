@@ -6,6 +6,7 @@ use futures_util::TryStreamExt;
 use ipnet::IpNet;
 use rtnetlink::{Handle, LinkUnspec};
 use std::net::IpAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 pub fn configure_tun(
     config: &mut tun::Configuration,
@@ -51,42 +52,37 @@ fn disable_tun_offloads(name: &str) -> Result<(), PlatformError> {
         data: u32,
     }
     fn set_one(name: &str, cmd: u32) -> Result<(), PlatformError> {
-        // SAFETY: opens a datagram socket for a synchronous ETHTOOL ioctl,
-        // issues exactly one `SIOCETHTOOL` with a stack `ethtool_value`,
-        // then closes the socket. All pointers stay within their stack
-        // frames for the duration of the call.
-        unsafe {
-            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-            if fd < 0 {
-                return Err(PlatformError::Command(format!(
-                    "disabling TUN offloads on {name}: socket failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            let result = (|| {
-                let mut value = EthtoolValue { cmd, data: 0 };
-                let mut request: libc::ifreq = std::mem::zeroed();
-                let name_bytes = name.as_bytes();
-                if name_bytes.len() >= request.ifr_name.len() {
-                    return Err(PlatformError::Command(format!(
-                        "disabling TUN offloads on {name}: interface name too long"
-                    )));
-                }
-                for (slot, byte) in request.ifr_name.iter_mut().zip(name_bytes.iter()) {
-                    *slot = *byte as libc::c_char;
-                }
-                request.ifr_ifru.ifru_data = std::ptr::addr_of_mut!(value).cast::<libc::c_char>();
-                if libc::ioctl(fd, libc::SIOCETHTOOL as _, &mut request) != 0 {
-                    return Err(PlatformError::Command(format!(
-                        "disabling TUN offloads on {name}: ethtool 0x{cmd:08x} failed: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                Ok(())
-            })();
-            libc::close(fd);
-            result
+        let fail = |what: String| {
+            PlatformError::Command(format!("disabling TUN offloads on {name}: {what}"))
+        };
+        // SAFETY: opens a datagram socket for a synchronous ETHTOOL ioctl.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(fail(format!(
+                "socket failed: {}",
+                std::io::Error::last_os_error()
+            )));
         }
+        // SAFETY: `fd` is a freshly opened descriptor nothing else owns.
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `ifreq` is plain data, valid when zeroed.
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        if name.len() >= request.ifr_name.len() {
+            return Err(fail("interface name too long".into()));
+        }
+        for (slot, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+            *slot = byte as libc::c_char;
+        }
+        let mut value = EthtoolValue { cmd, data: 0 };
+        request.ifr_ifru.ifru_data = std::ptr::addr_of_mut!(value).cast::<libc::c_char>();
+        // SAFETY: one `SIOCETHTOOL` whose pointers stay within this frame.
+        if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL as _, &mut request) } != 0 {
+            return Err(fail(format!(
+                "ethtool 0x{cmd:08x} failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
     }
     // Try every knob even if an earlier one is unsupported: TUN drivers differ
     // in which legacy ioctls they implement, and GRO/TSO are still worth

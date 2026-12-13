@@ -29,11 +29,7 @@ impl SourceAddressPolicy {
     pub fn from_config(config: &crate::config::Config, metrics: Arc<Observability>) -> Self {
         let mut bindings = HashMap::<IpNet, HashSet<VerifyingKey>>::new();
         for (prefix, public_key) in config.source_bindings() {
-            // A binding restricts its prefix even if its owner key is unusable.
-            let owners = bindings.entry(prefix).or_default();
-            if let Ok(key) = identity::decode_public(&public_key) {
-                owners.insert(key);
-            }
+            bindings.entry(prefix).or_default().insert(public_key);
         }
         Self {
             bindings: Arc::new(bindings),

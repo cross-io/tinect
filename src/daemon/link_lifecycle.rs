@@ -6,7 +6,7 @@ use super::link_helpers::{
     outbound_attempt_timeout, outbound_bind_address, reconnect_delay_with_jitter,
     reconnect_jitter_seed, register_link, remove_link_if_current,
 };
-use super::support::{mark_current_link, mark_unbound_link, resolve_quic_endpoint, wire_paths};
+use super::support::{mark_current_link, mark_unbound_link, wire_paths};
 use crate::{
     carrier,
     circuit::{Router, RouterPolicy},
@@ -135,10 +135,9 @@ pub(crate) async fn start_links(
         let peer_name = target.peer_name().to_owned();
         let active_repair_rate = target.repair_rate_milli();
         let peer = &c.peers[&peer_name];
-        let endpoint_url = &peer.endpoints[0];
-        let endpoint_url = endpoint_url.clone();
-        let outbound_protocol =
-            crate::config::CarrierEndpoint::parse(&endpoint_url, "peer endpoint")?.protocol;
+        let endpoint = peer.endpoints[0].clone();
+        let endpoint_url = endpoint.to_string();
+        let outbound_protocol = endpoint.protocol;
         let public_key = directory
             .peer_key(&peer_name)
             .with_context(|| format!("peer {peer_name} has no valid public key"))?;
@@ -201,7 +200,7 @@ pub(crate) async fn start_links(
                 let outcome = match tokio::time::timeout(
                     outbound_attempt_timeout(&link_health),
                     async {
-                        let addresses = resolve_quic_endpoint(&endpoint_url, &dns).await?;
+                        let addresses = dns.resolve_socket_addrs(&endpoint.address).await?;
                         let mut errors = Vec::new();
                         for addr in addresses {
                             // Every active dial gets a fresh client endpoint and an
@@ -339,15 +338,19 @@ mod tests {
 
     fn peer_config(key: &SigningKey, endpoints: Vec<String>) -> crate::config::Peer {
         crate::config::Peer {
-            endpoints,
+            endpoints: endpoints.iter().map(|url| endpoint(url)).collect(),
             ..crate::test_support::peer(identity::encode_public(&key.verifying_key()))
         }
+    }
+
+    fn endpoint(url: &str) -> crate::config::CarrierEndpoint {
+        crate::config::CarrierEndpoint::parse(url, "endpoint").unwrap()
     }
 
     fn loopback_config(id: &str) -> Config {
         let mut config = crate::test_support::minimal_config();
         config.id = id.into();
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         config
     }
 
@@ -406,36 +409,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_a_listen_url_with_an_unknown_scheme() {
-        let key = Arc::new(identity::generate());
-        let mut config = crate::test_support::minimal_config();
-        config.listen = "http://127.0.0.1:0".into();
-        let runtime = Runtime::new(config.clone()).unwrap();
-        let error = match start_links(
-            &config,
-            &runtime,
-            DaemonSupervisor::default(),
-            &key,
-            &config.node_directory(&key.verifying_key()),
-        )
-        .await
-        {
-            Ok(_) => panic!("an unknown listen scheme must fail"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("listen"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[tokio::test]
     async fn fails_when_the_listen_port_is_already_bound() {
         let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = blocker.local_addr().unwrap().port();
         let key = Arc::new(identity::generate());
         let mut config = crate::test_support::minimal_config();
-        config.listen = format!("quic://127.0.0.1:{port}");
+        config.listen = Some(format!("quic://127.0.0.1:{port}").parse().unwrap());
         let runtime = Runtime::new(config.clone()).unwrap();
         let result = start_links(
             &config,
@@ -450,40 +429,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_a_connect_target_with_an_unknown_endpoint_scheme() {
-        let key = Arc::new(identity::generate());
-        let peer_key = identity::generate();
-        let mut config = loopback_config("a");
-        config.peers.insert(
-            "b".into(),
-            peer_config(&peer_key, vec!["http://127.0.0.1:9".into()]),
-        );
-        config.connect_to = vec!["b".into()];
-        let runtime = Runtime::new(config.clone()).unwrap();
-        let error = match start_links(
-            &config,
-            &runtime,
-            DaemonSupervisor::default(),
-            &key,
-            &config.node_directory(&key.verifying_key()),
-        )
-        .await
-        {
-            Ok(_) => panic!("an unknown peer endpoint scheme must fail"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("peer endpoint"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[tokio::test]
     async fn derives_a_wildcard_listen_address_from_the_connect_target() {
         let key = Arc::new(identity::generate());
         let peer_key = identity::generate();
         let mut config = loopback_config("a");
-        config.listen = String::new();
+        config.listen = None;
         config.peers.insert(
             "b".into(),
             peer_config(&peer_key, vec!["quic://127.0.0.1:9".into()]),
@@ -855,7 +805,7 @@ mod tests {
     #[tokio::test]
     async fn start_links_starts_the_listener_without_creating_a_tun() {
         let mut config = crate::test_support::minimal_config();
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         let runtime = Runtime::new(config.clone()).unwrap();
         let supervisor = DaemonSupervisor::default();
         let (router, _listen_addr) = start_links(
@@ -884,7 +834,7 @@ mod tests {
         config.id = "server".into();
         config.identity_key = Some(identity::encode_secret(&server_key));
         config.identity_key_path = None;
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         config.peers.insert(
             "client".into(),
             crate::config::Peer {
@@ -940,12 +890,12 @@ mod tests {
     #[tokio::test]
     async fn start_links_registers_an_outbound_supervisor_for_a_configured_peer() {
         let mut config = crate::test_support::minimal_config();
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         let peer_key = identity::generate();
         config.peers.insert(
             "exit".into(),
             crate::config::Peer {
-                endpoints: vec!["quic://127.0.0.1:1".into()],
+                endpoints: vec![endpoint("quic://127.0.0.1:1")],
                 ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
             },
         );
@@ -985,16 +935,12 @@ mod tests {
         .connect()
         .await;
 
-        let mut config = crate::test_support::minimal_config();
+        let mut config = crate::test_support::config_with(&format!(
+            "peers:\n  exit:\n    public_key: {}\n    endpoints: []\n    routes: [{{ip_cidr: 10.0.0.0/8}}]\n",
+            identity::encode_public(&source_key.verifying_key())
+        ));
         config.identity_key = Some(identity::encode_secret(&server_key));
         config.identity_key_path = None;
-        config.peers.insert(
-            "exit".into(),
-            crate::config::Peer {
-                routes: vec![serde_yaml::from_str("ip_cidr: 10.0.0.0/8").unwrap()],
-                ..crate::test_support::peer(identity::encode_public(&source_key.verifying_key()))
-            },
-        );
         let runtime = Runtime::new(config.clone()).unwrap();
         runtime
             .links
@@ -1047,9 +993,9 @@ mod tests {
         // supervisor schedules its reconnect attempt.
         server_link.close("stale link");
         let mut reconnect_config = config.clone();
-        reconnect_config.listen = "quic://127.0.0.1:0".into();
+        reconnect_config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         reconnect_config.peers.get_mut("exit").unwrap().endpoints =
-            vec!["quic://127.0.0.1:1".into()];
+            vec![endpoint("quic://127.0.0.1:1")];
         reconnect_config.connect_to = vec!["exit".into()];
         let (_router, _listen_addr) = start_links(
             &reconnect_config,

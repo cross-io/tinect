@@ -229,7 +229,7 @@ mod tests {
         let local_key =
             identity::decode_secret(config.identity_key.as_ref().unwrap().expose()).unwrap();
         let relay_key = identity::generate();
-        let exit_key = identity::decode_public(&config.peers["exit"].public_key).unwrap();
+        let exit_key = config.peers["exit"].public_key;
         let relay = identity::NodeId::of(&relay_key.verifying_key());
         let exit = identity::NodeId::of(&exit_key);
         config.peers.insert(

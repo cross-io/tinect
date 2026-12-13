@@ -2404,10 +2404,9 @@ mod acl_tests {
     fn source_binding_accepts_configured_public_key() {
         let owner_key = crate::identity::generate();
         let public_key = crate::identity::encode_public(&owner_key.verifying_key());
-        let config: crate::config::Config = serde_yaml::from_str(&format!(
-            "id: receiver\nidentity_key_path: /tmp/receiver.key\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\npeers:\n  owner:\n    public_key: {public_key}\n    endpoints: []\n    bind_addresses: [10.0.0.0/8]\n"
-        ))
-        .unwrap();
+        let config = crate::test_support::config_with(&format!(
+            "peers:\n  owner:\n    public_key: {public_key}\n    endpoints: []\n    bind_addresses: [10.0.0.0/8]\n"
+        ));
         let policy = SourceAddressPolicy::from_config(&config, Arc::new(Observability::new(0)));
         let packet = ipv4_tcp_from([10, 0, 0, 1], [203, 0, 113, 1], 443);
         assert!(policy.authorize(&owner_key.verifying_key(), &packet));

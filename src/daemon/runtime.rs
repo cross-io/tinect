@@ -113,25 +113,8 @@ pub fn initial_daemon_state(config: &Config, observability: Arc<Observability>) 
 fn configured_route_statuses(config: &Config) -> Vec<RouteStatus> {
     let mut grouped = std::collections::BTreeMap::<String, (usize, Vec<String>)>::new();
     let mut record = |route: &crate::config::PeerRoute, candidate: String| {
-        let (selector, entries) = if let Some(ip_cidr) = route.ip_cidr {
-            (format!("ip_cidr:{ip_cidr}"), 1)
-        } else if let Some(domain) = &route.domain {
-            (
-                format!("domain:{domain}"),
-                route
-                    .site_id
-                    .map_or(0, |id| config.route_sets.entry_count(id)),
-            )
-        } else if let Some(path) = &route.site_set {
-            (
-                format!("site_set:{path}"),
-                route
-                    .site_id
-                    .map_or(0, |id| config.route_sets.entry_count(id)),
-            )
-        } else {
-            return;
-        };
+        let selector = route.selector.source.to_string();
+        let entries = config.route_sets.entry_count(route.selector.set);
         let entry = grouped.entry(selector).or_insert((entries, Vec::new()));
         entry.0 = entry.0.max(entries);
         entry.1.push(candidate);
@@ -192,12 +175,13 @@ pub fn circuit_statuses(config: &Config) -> Vec<CircuitStatus> {
 mod tests {
     use super::*;
 
+    // `direct` is Linux-only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn route_status_lists_direct_as_a_candidate() {
-        let configured: Config = serde_yaml::from_str(
-            "id: a\nidentity_key_path: unused\nlisten: quic://127.0.0.1:1\ntun: {name: tinea, addresses: [10.64.0.1/32]}\ndirect:\n  dscp: 46\n  conntrack_zone: 32123\n  routes:\n    - {ip_cidr: 192.0.2.0/24, priority: 120}\npeers: {}\n",
-        )
-        .unwrap();
+        let configured = crate::test_support::config_with(
+            "direct:\n  dscp: 46\n  conntrack_zone: 32123\n  routes:\n    - {ip_cidr: 192.0.2.0/24, priority: 120}\n",
+        );
 
         let routes = configured_route_statuses(&configured);
         assert_eq!(routes.len(), 1);
@@ -237,10 +221,10 @@ mod tests {
 
     #[test]
     fn route_status_selectors_cover_domain_and_site_set_routes() {
-        let configured: Config = serde_yaml::from_str(
-            "id: a\nidentity_key_path: node.key\nlisten: quic://127.0.0.1:1\ntun: {name: tinea, addresses: [10.64.0.1/32]}\nfake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  b:\n    public_key: deadbeef\n    endpoints: []\n    routes:\n      - {domain: example.test, priority: 90}\n      - {ip_cidr: 192.0.2.0/24, priority: 80}\n",
-        )
-        .unwrap();
+        let key = crate::identity::encode_public(&crate::identity::generate().verifying_key());
+        let configured = crate::test_support::config_with(&format!(
+            "fake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  b:\n    public_key: {key}\n    endpoints: []\n    routes:\n      - {{domain: example.test, priority: 90}}\n      - {{ip_cidr: 192.0.2.0/24, priority: 80}}\n"
+        ));
         let statuses = configured_route_statuses(&configured);
         assert_eq!(statuses.len(), 2);
         assert!(

@@ -52,11 +52,9 @@ pub(crate) fn minimal_config() -> Config {
         post_up: None,
         pre_down: None,
         tun: TunConfig {
-            enabled: true,
             name: "tinea".into(),
             addresses: vec!["10.64.0.1/32".parse().unwrap()],
-            mtu: 1280,
-            clamp_mss: true,
+            ..Default::default()
         },
         runtime: Default::default(),
         link_health: Default::default(),

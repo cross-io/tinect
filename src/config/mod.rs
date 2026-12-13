@@ -105,7 +105,7 @@ pub struct Config {
     pub connect_to: Vec<ConnectTarget>,
     /// Maximum number of repair datagrams per source datagram accepted from a
     /// peer. The active side's per-target value is negotiated independently.
-    #[serde(default = "default_repair_rate")]
+    #[serde(default)]
     pub repair_rate: f64,
     /// Optional constraints for automatic paths. Every destination without an
     /// explicit `paths` entry is automatically searched, even when it has no
@@ -129,7 +129,7 @@ pub enum ConnectTarget {
 #[serde(deny_unknown_fields)]
 pub struct ConnectTargetConfig {
     pub peer: String,
-    #[serde(default = "default_repair_rate")]
+    #[serde(default)]
     pub repair_rate: f64,
 }
 
@@ -165,10 +165,6 @@ impl From<&str> for ConnectTarget {
     }
 }
 
-fn default_repair_rate() -> f64 {
-    0.0
-}
-
 pub fn repair_rate_milli(rate: f64) -> u16 {
     (rate.clamp(0.0, crate::fec::MAX_RATE) * 1_000.0).round() as u16
 }
@@ -195,22 +191,17 @@ pub struct NftHealthySetTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct NftHealthySetConfig {
     /// Base name used to derive the per-family set names.
-    #[serde(default)]
     pub prefix: Option<String>,
     /// Explicit IPv4 healthy-route set, in `<inet-table>:<set>` form.
-    #[serde(default)]
     pub v4: Option<String>,
     /// Explicit IPv6 healthy-route set, in `<inet-table>:<set>` form.
-    #[serde(default)]
     pub v6: Option<String>,
     /// Delete configured sets when the daemon exits.
-    #[serde(default)]
     pub destroy_set: bool,
     /// Delete configured tables when the daemon exits.
-    #[serde(default)]
     pub destroy_table: bool,
 }
 
@@ -351,7 +342,7 @@ impl From<Vec<String>> for LifecycleCommands {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// Unix-domain status socket. Defaults to `/run/tinect/<node id>.sock`.
     pub status_socket: Option<String>,
@@ -359,90 +350,64 @@ pub struct RuntimeConfig {
     pub metrics_listen: Option<SocketAddr>,
     /// Number of decrypted inner IP packets retained for `tinect pcap`.
     /// Disabled by default because capture contains sensitive traffic.
-    #[serde(default)]
     pub pcap_buffer_packets: usize,
     /// Maximum time spent waiting for managed daemon tasks during shutdown.
-    #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
 }
-fn default_shutdown_timeout() -> u64 {
-    10
-}
+
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             status_socket: None,
             metrics_listen: None,
             pcap_buffer_packets: 0,
-            shutdown_timeout_secs: default_shutdown_timeout(),
+            shutdown_timeout_secs: 10,
         }
     }
 }
+
 /// Transport-level liveness values shared by inbound and outbound QUIC Links.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct LinkHealthConfig {
     /// Emit QUIC keepalive traffic at this interval.
-    #[serde(default = "default_link_keepalive")]
     pub keepalive_secs: u64,
     /// Reclaim a QUIC session that receives no peer traffic for this period.
-    #[serde(default = "default_link_idle_timeout")]
     pub idle_timeout_secs: u64,
     /// Delay before the deterministic connector retries a failed peer.
-    #[serde(default = "default_link_reconnect")]
     pub reconnect_interval_secs: u64,
 }
+
 impl Default for LinkHealthConfig {
     fn default() -> Self {
         Self {
-            keepalive_secs: default_link_keepalive(),
-            idle_timeout_secs: default_link_idle_timeout(),
-            reconnect_interval_secs: default_link_reconnect(),
+            keepalive_secs: 10,
+            idle_timeout_secs: 35,
+            reconnect_interval_secs: 2,
         }
     }
-}
-fn default_link_keepalive() -> u64 {
-    10
-}
-fn default_link_idle_timeout() -> u64 {
-    35
-}
-fn default_link_reconnect() -> u64 {
-    2
 }
 
 /// Lifecycle bounds for preferred-path migration. These values deliberately
 /// apply locally; they do not alter the circuit wire format.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct PathMigrationConfig {
-    #[serde(default = "default_path_migration_stability")]
     pub readiness_stability_secs: u64,
-    #[serde(default = "default_path_migration_deadline")]
     pub deadline_secs: u64,
-    #[serde(default = "default_path_migration_drain")]
     pub drain_timeout_secs: u64,
-}
-
-fn default_path_migration_stability() -> u64 {
-    1
-}
-fn default_path_migration_deadline() -> u64 {
-    5
-}
-fn default_path_migration_drain() -> u64 {
-    1
 }
 
 impl Default for PathMigrationConfig {
     fn default() -> Self {
         Self {
-            readiness_stability_secs: default_path_migration_stability(),
-            deadline_secs: default_path_migration_deadline(),
-            drain_timeout_secs: default_path_migration_drain(),
+            readiness_stability_secs: 1,
+            deadline_secs: 5,
+            drain_timeout_secs: 1,
         }
     }
 }
+
 fn default_accept_connections() -> bool {
     true
 }
@@ -564,32 +529,31 @@ impl Config {
     }
 }
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct TunConfig {
     /// Whether this node owns a local Layer-3 TUN device.  Relays that only
     /// forward encrypted circuits can disable it explicitly.
-    #[serde(default = "default_tun_enabled")]
     pub enabled: bool,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub addresses: Vec<IpNet>,
-    #[serde(default = "default_mtu")]
     pub mtu: u16,
     /// Whether outbound TCP SYN packets have their MSS limited to the active
     /// overlay path MTU. This avoids depending on ICMP PTB delivery.
-    #[serde(default = "default_clamp_mss")]
     pub clamp_mss: bool,
 }
-fn default_tun_enabled() -> bool {
-    true
+
+impl Default for TunConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: String::new(),
+            addresses: Vec::new(),
+            mtu: 1280,
+            clamp_mss: true,
+        }
+    }
 }
-fn default_mtu() -> u16 {
-    1280
-}
-fn default_clamp_mss() -> bool {
-    true
-}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {

@@ -1,3 +1,4 @@
+use crate::identity::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,7 +13,7 @@ pub enum Protocol {
 #[derive(Debug, Clone)]
 pub struct TransitPolicy {
     default_allow: bool,
-    peer_overrides: HashMap<String, Option<bool>>,
+    peer_overrides: HashMap<NodeId, Option<bool>>,
 }
 
 impl Default for TransitPolicy {
@@ -22,14 +23,14 @@ impl Default for TransitPolicy {
 }
 
 impl TransitPolicy {
-    pub fn new(default_allow: bool, peer_overrides: HashMap<String, Option<bool>>) -> Self {
+    pub fn new(default_allow: bool, peer_overrides: HashMap<NodeId, Option<bool>>) -> Self {
         Self {
             default_allow,
             peer_overrides,
         }
     }
 
-    pub fn permits(&self, source: &str) -> bool {
+    pub fn permits(&self, source: &NodeId) -> bool {
         self.peer_overrides
             .get(source)
             .copied()

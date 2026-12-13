@@ -103,7 +103,7 @@ async fn run_command(command: Cmd) -> Result<()> {
             identity::save_secret(&output, &key)?;
             println!(
                 "node_id: {}\npublic_key: {}",
-                identity::node_id(&key.verifying_key()),
+                identity::NodeId::of(&key.verifying_key()),
                 identity::encode_public(&key.verifying_key())
             );
         }

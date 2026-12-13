@@ -86,7 +86,7 @@ pub struct ActiveCircuit {
     /// Shared across migration attempts so an old active lease can continue
     /// renewing while a preferred replacement OPEN is failing.
     pub renewal_counter: Arc<AtomicU64>,
-    pub path: Vec<String>,
+    pub path: Vec<crate::identity::NodeId>,
     /// Local route overrides selected with this lease. They are lease
     /// metadata, not a route-snapshot cache, so a migration cannot make a
     /// previous path's policy disappear before the replacement commits.
@@ -469,7 +469,7 @@ impl CircuitOpenManager {
         circuit_id: CircuitId,
         key: chacha20poly1305::Key,
         link_instance: u64,
-        path: (Vec<String>, u16),
+        path: (Vec<crate::identity::NodeId>, u16),
     ) {
         let (path, path_inner_mtu) = path;
         let mut slots = self.slots.lock().await;
@@ -731,7 +731,7 @@ impl CircuitOpenManager {
         &self,
         attempt: &OpenAttempt,
         key: chacha20poly1305::Key,
-        path: Vec<String>,
+        path: Vec<crate::identity::NodeId>,
         circuit_ceiling: u16,
     ) -> Result<ActiveCircuit, CommitError> {
         let mut slots = self.slots.lock().await;
@@ -921,7 +921,12 @@ impl CircuitOpenManager {
     /// old circuit id/key with a replacement lease that reused the first hop.
     pub async fn update_active_budget_for_lease(
         &self,
-        (destination, circuit_id, path, link_instance): (&str, CircuitId, &[String], u64),
+        (destination, circuit_id, path, link_instance): (
+            &str,
+            CircuitId,
+            &[crate::identity::NodeId],
+            u64,
+        ),
         configured_inner_mtu: u16,
         verified_inner_mtu: u16,
         capacity_vector: CapacityVector,
@@ -1017,8 +1022,8 @@ impl CircuitOpenManager {
                 circuit.capacity_vector.edges.insert(
                     0,
                     CapacityEdge {
-                        from: circuit.path[0].clone(),
-                        to: next_hop.clone(),
+                        from: circuit.path[0],
+                        to: *next_hop,
                         capacity,
                         generation,
                     },
@@ -1396,6 +1401,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::node;
 
     #[tokio::test]
     async fn acknowledged_open_is_not_delivered_before_authorization_is_published() {
@@ -1481,7 +1487,7 @@ mod tests {
         let circuit_id = CircuitId([93; 16]);
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 19,
         };
         opens
@@ -1518,7 +1524,7 @@ mod tests {
         let circuit_id = CircuitId([94; 16]);
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 20,
         };
         opens

@@ -7,15 +7,15 @@
 //! transcript, so a transcript change cannot hide behind a matching codec.
 
 use super::*;
-use crate::{fec::FecReport, test_support::unhex, topology::LinkMetric};
+use crate::{fec::FecReport, identity::NodeId, test_support::unhex, topology::LinkMetric};
 use ed25519_dalek::{Signature, SigningKey, Verifier};
 
 fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn id(key: &SigningKey) -> String {
-    crate::identity::node_id(&key.verifying_key())
+fn id(key: &SigningKey) -> NodeId {
+    NodeId::of(&key.verifying_key())
 }
 
 fn circuit_id() -> CircuitId {

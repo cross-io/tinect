@@ -191,7 +191,8 @@ async fn up_loaded(
             }
         })
         .await;
-    state.write().await.status.node_identity = c.local_identity().ok();
+    state.write().await.status.node_identity =
+        c.local_identity().ok().map(|identity| identity.to_string());
     super::start_status_refresh(
         state.clone(),
         links.clone(),
@@ -306,13 +307,14 @@ async fn up_loaded(
         };
         let local_identity = daemon_key.clone();
         let egress = {
-            let mut names = std::collections::HashMap::new();
-            for (name, peer) in &c.peers {
-                names.insert(peer.public_key.clone(), name.clone());
-                if let Ok(key) = crate::identity::decode_public(&peer.public_key) {
-                    names.insert(crate::identity::node_id(&key), name.clone());
-                }
-            }
+            let names = c
+                .peers
+                .iter()
+                .filter_map(|(name, peer)| {
+                    let key = crate::identity::decode_public(&peer.public_key).ok()?;
+                    Some((key, name.clone()))
+                })
+                .collect();
             dataplane::EgressPolicy {
                 names: Arc::new(names),
                 allowed_routes: Arc::new(c.allowed_routes.clone()),

@@ -82,7 +82,10 @@ pub fn initial_daemon_state(config: &Config, observability: Arc<Observability>) 
                 .keys()
                 .map(|peer| LinkStatus {
                     peer: peer.clone(),
-                    peer_identity: config.peer_identity(peer).unwrap_or_default(),
+                    peer_identity: config
+                        .peer_identity(peer)
+                        .map(|identity| identity.to_string())
+                        .unwrap_or_default(),
                     healthy: false,
                     last_error: Some("carrier not connected".into()),
                     metrics: None,
@@ -159,7 +162,9 @@ pub fn circuit_statuses(config: &Config) -> Vec<CircuitStatus> {
         .into_iter()
         .map(|destination| CircuitStatus {
             destination: destination.clone(),
-            destination_identity: config.peer_identity(&destination),
+            destination_identity: config
+                .peer_identity(&destination)
+                .map(|identity| identity.to_string()),
             active_path: Vec::new(),
             active_path_names: Vec::new(),
             preferred_path: config

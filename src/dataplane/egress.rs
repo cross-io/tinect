@@ -3,14 +3,16 @@
 
 use super::*;
 use crate::identity;
+use ed25519_dalek::VerifyingKey;
+use std::borrow::Cow;
 
 /// Conditional source-address authorization. Valid IP addresses without any
 /// configured binding remain unrestricted; once one or more bindings match,
-/// the authenticated source identity must be one of their owners. Malformed
-/// or unsupported IP packets are always rejected.
+/// the authenticated source key must be one of their owners. Malformed or
+/// unsupported IP packets are always rejected.
 #[derive(Clone)]
 pub struct SourceAddressPolicy {
-    bindings: Arc<HashMap<IpNet, HashSet<String>>>,
+    bindings: Arc<HashMap<IpNet, HashSet<VerifyingKey>>>,
     metrics: Arc<Observability>,
 }
 
@@ -25,12 +27,12 @@ impl Default for SourceAddressPolicy {
 
 impl SourceAddressPolicy {
     pub fn from_config(config: &crate::config::Config, metrics: Arc<Observability>) -> Self {
-        let mut bindings = HashMap::<IpNet, HashSet<String>>::new();
+        let mut bindings = HashMap::<IpNet, HashSet<VerifyingKey>>::new();
         for (prefix, public_key) in config.source_bindings() {
+            // A binding restricts its prefix even if its owner key is unusable.
             let owners = bindings.entry(prefix).or_default();
-            owners.insert(public_key.clone());
             if let Ok(key) = identity::decode_public(&public_key) {
-                owners.insert(identity::node_id(&key));
+                owners.insert(key);
             }
         }
         Self {
@@ -41,10 +43,10 @@ impl SourceAddressPolicy {
 
     #[cfg(test)]
     pub(crate) fn from_bindings(
-        bindings: impl IntoIterator<Item = (IpNet, String)>,
+        bindings: impl IntoIterator<Item = (IpNet, VerifyingKey)>,
         metrics: Arc<Observability>,
     ) -> Self {
-        let mut grouped = HashMap::<IpNet, HashSet<String>>::new();
+        let mut grouped = HashMap::<IpNet, HashSet<VerifyingKey>>::new();
         for (prefix, owner) in bindings {
             grouped.entry(prefix).or_default().insert(owner);
         }
@@ -56,17 +58,17 @@ impl SourceAddressPolicy {
 
     /// Authorizes an already authenticated source identity against the inner
     /// IP source. Matching bindings are unioned across overlapping CIDRs.
-    pub fn authorize(&self, source_identity: &str, packet: &[u8]) -> bool {
-        let Some(source) = inspect_ip_source(packet) else {
+    pub fn authorize(&self, source: &VerifyingKey, packet: &[u8]) -> bool {
+        let Some(address) = inspect_ip_source(packet) else {
             self.metrics
                 .reject("source_binding:unsupported_or_malformed");
             return false;
         };
         let mut has_binding = false;
         for (prefix, owners) in self.bindings.iter() {
-            if prefix.contains(&source) {
+            if prefix.contains(&address) {
                 has_binding = true;
-                if owners.contains(source_identity) {
+                if owners.contains(source) {
                     return true;
                 }
             }
@@ -82,7 +84,9 @@ impl SourceAddressPolicy {
 
 #[derive(Clone)]
 pub struct EgressPolicy {
-    pub names: Arc<HashMap<String, String>>,
+    /// Configured node names of known source keys. ACL rules match these
+    /// names; an unknown source is matched by its encoded public key.
+    pub names: Arc<HashMap<VerifyingKey, String>>,
     pub allowed_routes: Arc<Vec<crate::config::AllowedRoute>>,
     pub allowed_local_ports: Arc<Vec<crate::config::AllowedLocalPort>>,
     /// Addresses assigned to this node's TUN. Local delivery is governed by
@@ -113,13 +117,9 @@ impl EgressPolicy {
 
     /// Egress ACL authorization. The source-address binding check is a
     /// separate unconditional gate in the receive paths.
-    pub(super) async fn authorize(&self, source_key: &str, packet: &[u8]) -> bool {
-        let known_source = self.names.contains_key(source_key);
-        let source = self
-            .names
-            .get(source_key)
-            .map(String::as_str)
-            .unwrap_or(source_key);
+    pub(super) async fn authorize(&self, source: &VerifyingKey, packet: &[u8]) -> bool {
+        let (source, known_source) = self.source_name(source);
+        let source = source.as_ref();
         let Some(meta) = inspect_packet(packet) else {
             self.metrics.reject("egress:unsupported_or_malformed");
             return false;
@@ -151,18 +151,25 @@ impl EgressPolicy {
     /// Authorize a DNS upstream selected by the source node. DNS transport is
     /// an internal Circuit service, so only the exported destination policy
     /// applies; `allowed_local_ports` continues to describe plaintext IP traffic.
-    pub(super) fn authorize_dns_upstream(&self, source_key: &str, destination: IpAddr) -> bool {
-        let known_source = self.names.contains_key(source_key);
-        let source = self
-            .names
-            .get(source_key)
-            .map(String::as_str)
-            .unwrap_or(source_key);
-        if self.permits_export(source, destination, known_source) {
+    pub(super) fn authorize_dns_upstream(
+        &self,
+        source: &VerifyingKey,
+        destination: IpAddr,
+    ) -> bool {
+        let (source, known_source) = self.source_name(source);
+        if self.permits_export(&source, destination, known_source) {
             true
         } else {
             self.metrics.reject("egress:dns_allowed_route_denied");
             false
+        }
+    }
+
+    /// The name ACL rules match for `source`, and whether it is a known node.
+    fn source_name(&self, source: &VerifyingKey) -> (Cow<'_, str>, bool) {
+        match self.names.get(source) {
+            Some(name) => (Cow::Borrowed(name), true),
+            None => (Cow::Owned(identity::encode_public(source)), false),
         }
     }
 

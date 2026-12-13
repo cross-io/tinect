@@ -195,14 +195,14 @@ pub(crate) async fn resolve_destination(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::identity;
-    use crate::test_support::link_pair;
+    use crate::identity::{self, NodeId};
+    use crate::test_support::{link_pair, node};
     use crate::topology::Topology;
     use ed25519_dalek::SigningKey;
     use std::collections::HashMap;
 
     pub(crate) fn active_circuit(
-        path: Vec<String>,
+        path: Vec<NodeId>,
         link_instance: u64,
     ) -> dataplane::ActiveCircuit {
         dataplane::ActiveCircuit {
@@ -256,14 +256,14 @@ pub(crate) mod tests {
             data_key: chacha20poly1305::Key::from([2; 32]),
             link_instance: 7,
             renewal_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            path: vec!["source".into(), "relay".into(), "exit".into()],
+            path: vec![node("source"), node("relay"), node("exit")],
             route_overrides: Vec::new(),
             circuit_ceiling: 1200,
             configured_inner_mtu: 1200,
             capacity_vector: crate::reconcile::CapacityVector {
                 edges: vec![crate::reconcile::CapacityEdge {
-                    from: "source".into(),
-                    to: "relay".into(),
+                    from: node("source"),
+                    to: node("relay"),
                     capacity: 1100,
                     generation: 1,
                 }],
@@ -306,10 +306,7 @@ pub(crate) mod tests {
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
 
-        let active = active_circuit(
-            vec![local.clone(), exit.clone()],
-            pair.server_link.instance(),
-        );
+        let active = active_circuit(vec![local, exit], pair.server_link.instance());
         assert_eq!(
             active_path_proof_valid_until(&active, &links, &topology).await,
             Some(u64::MAX)
@@ -326,7 +323,7 @@ pub(crate) mod tests {
         assert!(!active_path_has_valid_proof(&one_hop, &links, &topology).await);
 
         // The active link instance is not served by any registered Link.
-        let stale = active_circuit(vec!["source".into(), exit], 999);
+        let stale = active_circuit(vec![node("source"), exit], 999);
         assert!(
             active_path_proof_valid_until(&stale, &links, &topology)
                 .await
@@ -337,7 +334,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolved_active_path_falls_back_to_send_budget_without_capacity() {
-        let active = active_circuit(vec!["source".into(), "exit".into()], 7);
+        let active = active_circuit(vec![node("source"), node("exit")], 7);
         let resolved = resolved_active_path("exit", &active, 42);
         assert_eq!(resolved.verified_inner_mtu, 900);
         assert_eq!(resolved.proof_valid_until, 42);
@@ -375,7 +372,7 @@ pub(crate) mod tests {
         }
         .connect()
         .await;
-        let relay = identity::node_id(&relay_key.verifying_key());
+        let relay = identity::NodeId::of(&relay_key.verifying_key());
         let mut config =
             config_with_client_peer(&identity::generate(), vec![vec!["a", "relay", "exit"]]);
         config.peers.insert(

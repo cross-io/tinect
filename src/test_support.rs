@@ -7,10 +7,10 @@ use crate::{
     carrier::{self, BareEndpoint, Link},
     config::{CarrierProtocol, Config, LinkHealthConfig, Peer, TunConfig},
     control::ControlMessage,
-    identity,
+    identity::{self, NodeId},
     link::{LinkError, LinkFuture, LinkHandle},
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -76,6 +76,17 @@ pub(crate) fn peer(public_key: impl Into<String>) -> Peer {
     }
 }
 
+/// A deterministic public key named by a test label.
+pub(crate) fn verifying_key(label: &str) -> VerifyingKey {
+    use sha2::{Digest, Sha256};
+    SigningKey::from_bytes(&Sha256::digest(label.as_bytes()).into()).verifying_key()
+}
+
+/// The node identity of [`verifying_key`]`(label)`.
+pub(crate) fn node(label: &str) -> NodeId {
+    NodeId::of(&verifying_key(label))
+}
+
 /// Decodes a lowercase hex test vector.
 pub(crate) fn unhex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "hex test vector has an odd length");
@@ -117,7 +128,7 @@ pub(crate) fn privileged_network_namespace() -> Option<netns::NetworkNamespace> 
 /// Accepted forward frames and every attempted control message are recorded.
 pub(crate) struct TestLink {
     peer: String,
-    identity: String,
+    identity: NodeId,
     instance: u64,
     healthy: AtomicBool,
     forward_outcomes: Mutex<VecDeque<Result<(), LinkError>>>,
@@ -127,10 +138,10 @@ pub(crate) struct TestLink {
 }
 
 impl TestLink {
-    pub(crate) fn new(peer: impl Into<String>, identity: impl Into<String>, instance: u64) -> Self {
+    pub(crate) fn new(peer: impl Into<String>, identity: NodeId, instance: u64) -> Self {
         Self {
             peer: peer.into(),
-            identity: identity.into(),
+            identity,
             instance,
             healthy: AtomicBool::new(true),
             forward_outcomes: Mutex::default(),
@@ -176,8 +187,8 @@ impl LinkHandle for TestLink {
         &self.peer
     }
 
-    fn peer_identity(&self) -> &str {
-        &self.identity
+    fn peer_identity(&self) -> NodeId {
+        self.identity
     }
 
     fn instance(&self) -> u64 {

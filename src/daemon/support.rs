@@ -9,7 +9,7 @@
 use crate::dataplane::RouteSnapshot;
 use crate::{
     carrier::Link, config::Config, daemon::runtime::LinkRegistry, dataplane, dns::DnsResolver,
-    status::DaemonState,
+    identity::NodeId, status::DaemonState,
 };
 use anyhow::Result;
 #[cfg(target_os = "linux")]
@@ -108,7 +108,7 @@ pub(crate) fn initial_user_ip_limit_with_fec(
     }) as u16
 }
 
-pub(crate) fn wire_identity(c: &Config, name: &str) -> Option<String> {
+pub(crate) fn wire_identity(c: &Config, name: &str) -> Option<NodeId> {
     if name == c.id {
         c.local_identity().ok()
     } else {
@@ -118,13 +118,13 @@ pub(crate) fn wire_identity(c: &Config, name: &str) -> Option<String> {
 
 /// Resolves a wire identity for operator-facing output only.  This mapping is
 /// local configuration and is never used for routing or authorization.
-pub(crate) fn observable_name(c: &Config, identity: &str) -> Option<String> {
+pub(crate) fn observable_name(c: &Config, identity: &NodeId) -> Option<String> {
     c.peer_name_by_identity(identity)
         .map(str::to_owned)
-        .or_else(|| (c.local_identity().ok().as_deref() == Some(identity)).then(|| c.id.clone()))
+        .or_else(|| (c.local_identity().ok().as_ref() == Some(identity)).then(|| c.id.clone()))
 }
 
-pub(crate) fn observable_node_names(c: &Config) -> HashMap<String, String> {
+pub(crate) fn observable_node_names(c: &Config) -> HashMap<NodeId, String> {
     let mut names = c
         .peers
         .keys()
@@ -139,14 +139,14 @@ pub(crate) fn observable_node_names(c: &Config) -> HashMap<String, String> {
     names
 }
 
-pub(crate) fn display_path(c: &Config, path: &[String]) -> String {
+pub(crate) fn display_path(c: &Config, path: &[NodeId]) -> String {
     path.iter()
-        .map(|identity| observable_name(c, identity).unwrap_or_else(|| identity.clone()))
+        .map(|identity| observable_name(c, identity).unwrap_or_else(|| identity.to_string()))
         .collect::<Vec<_>>()
         .join("->")
 }
 
-pub(crate) fn wire_paths(c: &Config) -> BTreeMap<String, Vec<Vec<String>>> {
+pub(crate) fn wire_paths(c: &Config) -> BTreeMap<NodeId, Vec<Vec<NodeId>>> {
     c.peers
         .iter()
         .filter(|(_, peer)| !peer.paths.is_empty())
@@ -317,17 +317,20 @@ mod tests {
         );
         let local_identity = config.local_identity().unwrap();
         let peer_identity = config.peer_identity("exit").unwrap();
-        assert_eq!(wire_identity(&config, "a"), Some(local_identity.clone()));
-        assert_eq!(wire_identity(&config, "exit"), Some(peer_identity.clone()));
+        assert_eq!(wire_identity(&config, "a"), Some(local_identity));
+        assert_eq!(wire_identity(&config, "exit"), Some(peer_identity));
         assert_eq!(wire_identity(&config, "unknown"), None);
         assert_eq!(observable_name(&config, &local_identity), Some("a".into()));
         assert_eq!(
             observable_name(&config, &peer_identity),
             Some("exit".into())
         );
-        assert_eq!(observable_name(&config, "unknown"), None);
         assert_eq!(
-            display_path(&config, &[local_identity.clone(), peer_identity.clone()]),
+            observable_name(&config, &crate::test_support::node("unknown")),
+            None
+        );
+        assert_eq!(
+            display_path(&config, &[local_identity, peer_identity]),
             "a->exit"
         );
         let names = observable_node_names(&config);

@@ -2,6 +2,7 @@ use super::support::{observable_node_names, unix_now};
 use crate::{
     config::Config,
     daemon::runtime::{LinkRegistry, SharedDaemonState, SharedTopology},
+    identity::NodeId,
     observability::Observability,
     status::DaemonState,
     task::DaemonSupervisor,
@@ -14,7 +15,7 @@ pub(crate) async fn refresh_status_snapshot(
     links: &LinkRegistry,
     topology: &SharedTopology,
     observability: &Observability,
-    node_names: &HashMap<String, String>,
+    node_names: &HashMap<NodeId, String>,
     rendered_topology_generation: &mut Option<u64>,
     supervisor: &DaemonSupervisor,
 ) {

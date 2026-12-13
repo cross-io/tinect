@@ -2,15 +2,70 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{fmt, fs, path::Path, str::FromStr};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
     #[error("invalid Ed25519 key: {0}")]
     InvalidKey(String),
+    #[error("invalid node id: {0:?}")]
+    InvalidNodeId(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// A node's wire identity: the first 16 bytes of the SHA-256 digest of its
+/// Ed25519 public key. It travels as raw bytes; its text form, used only by
+/// status, logs and the CLI, is 32 lowercase hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId([u8; 16]);
+
+impl NodeId {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn of(key: &VerifyingKey) -> Self {
+        let digest = Sha256::digest(key.as_bytes());
+        Self(std::array::from_fn(|index| digest[index]))
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl FromStr for NodeId {
+    type Err = IdentityError;
+
+    /// Parses exactly the canonical text form: 32 lowercase hex digits.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = || IdentityError::InvalidNodeId(text.to_owned());
+        let nibble = |digit: u8| match digit {
+            b'0'..=b'9' => Some(digit - b'0'),
+            b'a'..=b'f' => Some(digit - b'a' + 10),
+            _ => None,
+        };
+        let digits: &[u8; 32] = text.as_bytes().try_into().map_err(|_| invalid())?;
+        let mut bytes = [0; 16];
+        for (byte, [high, low]) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
+            *byte = (nibble(*high).ok_or_else(invalid)? << 4) | nibble(*low).ok_or_else(invalid)?;
+        }
+        Ok(Self(bytes))
+    }
 }
 
 pub fn generate() -> SigningKey {
@@ -40,17 +95,6 @@ pub fn decode_public(s: &str) -> Result<VerifyingKey, IdentityError> {
         .map_err(|_| IdentityError::InvalidKey("public key must be 32 bytes".into()))?;
     VerifyingKey::from_bytes(&raw).map_err(|e| IdentityError::InvalidKey(e.to_string()))
 }
-pub fn node_id(key: &VerifyingKey) -> String {
-    let hash = Sha256::digest(key.as_bytes());
-    hex(&hash[..16])
-}
-
-/// Binary wire representation of a node identity.
-pub fn node_id_bytes(key: &VerifyingKey) -> [u8; 16] {
-    Sha256::digest(key.as_bytes())[..16]
-        .try_into()
-        .expect("SHA-256 prefix has sixteen bytes")
-}
 pub fn load_secret(path: impl AsRef<Path>) -> Result<SigningKey, IdentityError> {
     decode_secret(&fs::read_to_string(path)?)
 }
@@ -66,9 +110,6 @@ pub fn save_secret(path: impl AsRef<Path>, key: &SigningKey) -> Result<(), Ident
     }
     Ok(())
 }
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
@@ -81,8 +122,25 @@ mod tests {
             decode_secret(&encode_secret(&k)).unwrap().verifying_key(),
             k.verifying_key()
         );
-        assert_eq!(node_id(&k.verifying_key()).len(), 32);
-        assert_eq!(node_id_bytes(&k.verifying_key()).len(), 16);
+    }
+
+    #[test]
+    fn node_id_text_round_trips_and_rejects_non_canonical_forms() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let id = NodeId::of(&key.verifying_key());
+        assert_eq!(id.to_string(), "c5b940ed3f65c391965de8295fc5d25f");
+        assert_eq!(format!("{id:?}"), id.to_string());
+        assert_eq!(id.to_string().parse::<NodeId>().unwrap(), id);
+        for invalid in [
+            "",
+            "c5b940ed3f65c391965de8295fc5d25",
+            "c5b940ed3f65c391965de8295fc5d25f0",
+            "C5B940ED3F65C391965DE8295FC5D25F",
+            "+5b940ed3f65c391965de8295fc5d25f",
+            "c5b940ed3f65c391965de8295fc5d2é",
+        ] {
+            assert!(invalid.parse::<NodeId>().is_err(), "{invalid:?}");
+        }
     }
 
     #[cfg(unix)]

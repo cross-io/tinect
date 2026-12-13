@@ -21,7 +21,7 @@ fn key() -> SigningKey {
 
 fn hello(repair_rate: Option<u16>) -> Vec<u8> {
     let key = key();
-    let identity = node_id(&key.verifying_key());
+    let identity = NodeId::of(&key.verifying_key());
     let public_key = encode_public(&key.verifying_key());
     Hello {
         signature: sign_hello_with_rate(
@@ -46,7 +46,7 @@ fn hello(repair_rate: Option<u16>) -> Vec<u8> {
 
 fn ack(repair_rate: Option<u16>) -> Vec<u8> {
     let key = key();
-    let identity = node_id(&key.verifying_key());
+    let identity = NodeId::of(&key.verifying_key());
     let public_key = encode_public(&key.verifying_key());
     Ack {
         signature: sign_ack_with_rate(

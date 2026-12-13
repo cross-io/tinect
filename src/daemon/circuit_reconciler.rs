@@ -14,7 +14,8 @@ use crate::{
     config::Config,
     control::ControlMessage,
     daemon::runtime::{LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
-    dataplane, identity,
+    dataplane,
+    identity::{self, NodeId},
     status::{DaemonState, MigrationState},
     task::DaemonSupervisor,
 };

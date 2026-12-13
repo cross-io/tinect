@@ -10,7 +10,7 @@ pub(crate) async fn update_migration_status(
     state: &Arc<tokio::sync::RwLock<DaemonState>>,
     config: &Config,
     destination: &str,
-    preferred_path: &[String],
+    preferred_path: &[NodeId],
     migration_state: MigrationState,
     started_at: Option<u64>,
     error: Option<String>,
@@ -24,7 +24,7 @@ pub(crate) async fn update_migration_status(
         .find(|circuit| circuit.destination == destination)
     {
         circuit.migration_state = migration_state;
-        circuit.preferred_path = preferred_path.to_vec();
+        circuit.preferred_path = preferred_path.iter().map(NodeId::to_string).collect();
         circuit.preferred_path_names = preferred_path
             .iter()
             .map(|identity| observable_name(config, identity))

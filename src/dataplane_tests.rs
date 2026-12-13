@@ -5,7 +5,7 @@ use crate::config::{CarrierProtocol, TunConfig};
 use crate::identity;
 use crate::link::{LinkError, LinkHandle, LinkRef};
 use crate::task::DaemonSupervisor;
-use crate::test_support::{LinkPairSpec, TestLink, wait_until};
+use crate::test_support::{LinkPairSpec, TestLink, verifying_key, wait_until};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -203,7 +203,10 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
     let return_flows = crate::return_path::ReturnFlowTable::default();
     return_flows.install_circuit(server_link.instance(), circuit_id, circuit_key);
     let egress = crate::dataplane::EgressPolicy {
-        names: Arc::new(HashMap::from([(source_public.clone(), "source".into())])),
+        names: Arc::new(HashMap::from([(
+            source_key.verifying_key(),
+            "source".into(),
+        )])),
         allowed_routes: Arc::new(vec![crate::config::AllowedRoute {
             allow: vec!["127.0.0.0/8".parse().unwrap()],
             deny: Vec::new(),
@@ -218,8 +221,8 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         egress,
         source_policy: SourceAddressPolicy::from_bindings(
             vec![
-                ("10.64.0.2/32".parse().unwrap(), "other".into()),
-                ("198.18.0.0/15".parse().unwrap(), "other".into()),
+                ("10.64.0.2/32".parse().unwrap(), verifying_key("other")),
+                ("198.18.0.0/15".parse().unwrap(), verifying_key("other")),
             ],
             metrics.clone(),
         ),
@@ -228,7 +231,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         relay_labels: Default::default(),
         sessions: sessions.clone(),
         circuit_router: Arc::new(crate::circuit::Router::new(
-            "receiver",
+            crate::test_support::node("receiver"),
             crate::policy::TransitPolicy::new(false, HashMap::new()),
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
@@ -482,7 +485,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         cancellation: CancellationToken::new(),
         circuit_opens: CircuitOpenManager::default(),
         circuit_router: Arc::new(crate::circuit::Router::new(
-            "receiver",
+            crate::test_support::node("receiver"),
             crate::policy::TransitPolicy::new(false, HashMap::new()),
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
@@ -697,8 +700,12 @@ async fn secure_sender_drops_frames_on_admission_rejection_without_failing_route
     let data_key = chacha20poly1305::Key::from([232; 32]);
     let fixture = spawn_sender_worker(&source, false);
     let link = Arc::new(
-        TestLink::new("test-exit", "test-exit-identity", 1)
-            .with_forward_outcomes([Err(LinkError::AdmissionRejected)]),
+        TestLink::new(
+            "test-exit",
+            crate::test_support::node("test-exit-identity"),
+            1,
+        )
+        .with_forward_outcomes([Err(LinkError::AdmissionRejected)]),
     );
     link.set_healthy(false);
 
@@ -1027,7 +1034,7 @@ fn test_receive_context(
         relay_labels: RelayLabelTables::default(),
         sessions: SessionManager::default(),
         circuit_router: Arc::new(crate::circuit::Router::new(
-            "receiver",
+            crate::test_support::node("receiver"),
             crate::policy::TransitPolicy::new(false, HashMap::new()),
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
@@ -1048,7 +1055,7 @@ fn test_inbound_dispatch(identity: Arc<SigningKey>) -> InboundDispatch {
         cancellation: CancellationToken::new(),
         circuit_opens: CircuitOpenManager::default(),
         circuit_router: Arc::new(crate::circuit::Router::new(
-            "receiver",
+            crate::test_support::node("receiver"),
             crate::policy::TransitPolicy::new(false, HashMap::new()),
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
@@ -1159,7 +1166,7 @@ async fn single_link_tun_bridge_forwards_filters_and_stops() {
         client_link.clone(),
         EgressPolicy::allow_all_for_test(metrics.clone()),
         SourceAddressPolicy::from_bindings(
-            vec![("10.77.0.0/24".parse().unwrap(), "other".into())],
+            vec![("10.77.0.0/24".parse().unwrap(), verifying_key("other"))],
             metrics.clone(),
         ),
         supervisor.clone(),
@@ -1404,7 +1411,10 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
     let return_flows = crate::return_path::ReturnFlowTable::default();
     let mut context = test_receive_context(metrics.clone(), &supervisor);
     context.egress = EgressPolicy {
-        names: Arc::new(HashMap::from([(source_public.clone(), "source".into())])),
+        names: Arc::new(HashMap::from([(
+            source_key.verifying_key(),
+            "source".into(),
+        )])),
         allowed_routes: Arc::new(vec![crate::config::AllowedRoute {
             allow: vec!["127.0.0.0/8".parse().unwrap()],
             deny: Vec::new(),
@@ -2241,7 +2251,10 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     return_flows_b.install_circuit(server_link.instance(), circuit_id, data_key);
     let mut context_b = test_receive_context(metrics_b.clone(), &supervisor_b);
     context_b.egress = EgressPolicy {
-        names: Arc::new(HashMap::from([(source_public.clone(), "source".into())])),
+        names: Arc::new(HashMap::from([(
+            source_key.verifying_key(),
+            "source".into(),
+        )])),
         allowed_routes: Arc::new(vec![crate::config::AllowedRoute {
             allow: vec!["127.0.0.0/8".parse().unwrap()],
             deny: Vec::new(),

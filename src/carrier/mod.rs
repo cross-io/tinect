@@ -14,14 +14,14 @@ pub use error::CarrierError;
 use self::underlay::{MixedUdpSocket, ReceiveIdRoutes};
 use crate::{
     config::{CarrierProtocol, LinkHealthConfig},
-    identity::{decode_public, encode_public, node_id},
+    identity::{NodeId, decode_public, encode_public},
     mtu::user_ip_capacity_from_physical_with_fec,
     physical::{PhysicalPayload, PhysicalSession},
     priority::{self, PriorityClass},
     topology::LinkStateAdvertisement,
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use ed25519_dalek::{Signer, Verifier};
+use ed25519_dalek::{Signer, Verifier, VerifyingKey};
 use parking_lot::Mutex;
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, crypto::rustls::QuicClientConfig};
 use rcgen::generate_simple_self_signed;
@@ -483,7 +483,7 @@ struct TopologyDeltaOutbox {
     /// The newest Delta for every origin that changed after the active
     /// Snapshot was fixed. Keeping this per-Link makes an old epoch unable to
     /// leak pending work into a replacement Link.
-    pending: BTreeMap<String, LinkStateAdvertisement>,
+    pending: BTreeMap<NodeId, LinkStateAdvertisement>,
 }
 
 impl TopologyDeltaOutbox {
@@ -491,7 +491,7 @@ impl TopologyDeltaOutbox {
         let additional = advertisements
             .iter()
             .filter(|advertisement| !self.pending.contains_key(&advertisement.origin))
-            .map(|advertisement| advertisement.origin.as_str())
+            .map(|advertisement| advertisement.origin)
             .collect::<HashSet<_>>()
             .len();
         if self.pending.len().saturating_add(additional) > MAX_PENDING_TOPOLOGY_DELTAS {
@@ -503,8 +503,7 @@ impl TopologyDeltaOutbox {
                 .get(&advertisement.origin)
                 .is_none_or(|current| current.sequence <= advertisement.sequence);
             if replace {
-                self.pending
-                    .insert(advertisement.origin.clone(), advertisement);
+                self.pending.insert(advertisement.origin, advertisement);
             }
         }
         true
@@ -689,7 +688,7 @@ impl ReceiveIdAllocator {
 static RECEIVE_ID_ALLOCATOR: OnceLock<Mutex<ReceiveIdAllocator>> = OnceLock::new();
 #[derive(Debug)]
 struct Hello {
-    identity: String,
+    identity: NodeId,
     public_key: String,
     nonce: String,
     sender_receive_id: u32,
@@ -699,31 +698,17 @@ struct Hello {
 }
 #[derive(Debug)]
 struct Ack {
-    identity: String,
+    identity: NodeId,
     public_key: String,
     sender_receive_id: u32,
     capabilities: u32,
     repair_rate: Option<u16>,
     signature: String,
 }
-fn id_bytes(value: &str) -> Result<[u8; 16], CarrierError> {
-    if value.len() != 32 {
-        return Err(CarrierError::Identity("node id length".into()));
-    }
-    let mut out = [0; 16];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|e| CarrierError::Identity(e.to_string()))?;
-    }
-    Ok(out)
-}
-fn id_string(bytes: [u8; 16]) -> String {
-    bytes.iter().map(|value| format!("{value:02x}")).collect()
-}
 impl Hello {
     fn encode(&self) -> Result<Vec<u8>, CarrierError> {
         let mut out = crate::wire::Writer::new();
-        out.raw(&id_bytes(&self.identity)?);
+        out.raw(self.identity.as_bytes());
         out.raw(
             &STANDARD_NO_PAD
                 .decode(&self.public_key)
@@ -762,7 +747,7 @@ impl Hello {
             return Err(CarrierError::Protocol("expected hello".into()));
         }
         let mut input = crate::wire::Reader::new(body);
-        let identity = id_string(
+        let identity = NodeId::from_bytes(
             input
                 .raw()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
@@ -823,7 +808,7 @@ impl Hello {
 impl Ack {
     fn encode(&self) -> Result<Vec<u8>, CarrierError> {
         let mut out = crate::wire::Writer::new();
-        out.raw(&id_bytes(&self.identity)?);
+        out.raw(self.identity.as_bytes());
         out.raw(
             &STANDARD_NO_PAD
                 .decode(&self.public_key)
@@ -859,7 +844,7 @@ impl Ack {
             ));
         }
         let mut input = crate::wire::Reader::new(body);
-        let identity = id_string(
+        let identity = NodeId::from_bytes(
             input
                 .raw()
                 .map_err(|e| CarrierError::Protocol(e.to_string()))?,
@@ -920,7 +905,9 @@ pub struct Link {
     pub peer: String,
     /// Hash of the peer Ed25519 public key. This is the only peer identifier
     /// carried in protocol messages after the authenticated handshake.
-    pub peer_identity: String,
+    pub peer_identity: NodeId,
+    /// The peer key proven by the handshake signature.
+    pub peer_key: VerifyingKey,
     instance: u64,
     lifecycle_token: crate::link::LinkToken,
     carrier_healthy: AtomicBool,
@@ -1043,9 +1030,9 @@ fn enqueue_bounded_fec_frames(
 mod topology_outbox_tests {
     use super::*;
 
-    fn advertisement(origin: &str, sequence: u64) -> LinkStateAdvertisement {
+    fn advertisement(origin: u128, sequence: u64) -> LinkStateAdvertisement {
         LinkStateAdvertisement {
-            origin: origin.into(),
+            origin: NodeId::from_bytes(origin.to_be_bytes()),
             sequence,
             expires_at: 1,
             neighbors: Vec::new(),
@@ -1057,8 +1044,8 @@ mod topology_outbox_tests {
     #[test]
     fn topology_delta_outbox_coalesces_per_origin() {
         let mut outbox = TopologyDeltaOutbox::default();
-        assert!(outbox.enqueue(vec![advertisement("01", 1), advertisement("02", 4)]));
-        assert!(outbox.enqueue(vec![advertisement("01", 3), advertisement("02", 2)]));
+        assert!(outbox.enqueue(vec![advertisement(1, 1), advertisement(2, 4)]));
+        assert!(outbox.enqueue(vec![advertisement(1, 3), advertisement(2, 2)]));
         let pending = outbox.take();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].sequence, 3);
@@ -1070,17 +1057,17 @@ mod topology_outbox_tests {
     fn topology_delta_outbox_rejects_at_capacity_and_keeps_newest_per_origin() {
         let mut outbox = TopologyDeltaOutbox::default();
         for index in 0..MAX_PENDING_TOPOLOGY_DELTAS {
-            assert!(outbox.enqueue(vec![advertisement(&format!("{index:032x}"), 1)]));
+            assert!(outbox.enqueue(vec![advertisement(index as u128, 1)]));
         }
         // At capacity a brand-new origin must be rejected so the caller can
         // enter SnapshotRequired instead of silently losing the change.
-        assert!(!outbox.enqueue(vec![advertisement("ffffffffffffffffffffffffffffffff", 1)]));
+        assert!(!outbox.enqueue(vec![advertisement(u128::MAX, 1)]));
         // A known origin is still coalesced to its newest sequence.
-        assert!(outbox.enqueue(vec![advertisement("00000000000000000000000000000000", 2)]));
+        assert!(outbox.enqueue(vec![advertisement(0, 2)]));
         let pending = outbox.take();
         assert_eq!(pending.len(), MAX_PENDING_TOPOLOGY_DELTAS);
         assert!(pending.iter().any(|advertisement| advertisement.origin
-            == "00000000000000000000000000000000"
+            == NodeId::from_bytes([0; 16])
             && advertisement.sequence == 2));
         assert!(outbox.take().is_empty());
     }
@@ -3225,8 +3212,8 @@ impl crate::link::LinkHandle for Link {
         &self.peer
     }
 
-    fn peer_identity(&self) -> &str {
-        &self.peer_identity
+    fn peer_identity(&self) -> NodeId {
+        self.peer_identity
     }
 
     fn instance(&self) -> u64 {
@@ -3656,9 +3643,9 @@ pub async fn connect_with_link_health_and_bare_and_fec(
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).expect("OS random source unavailable");
     let sender_receive_id = next_receive_id();
-    let local_identity = node_id(&local_key.verifying_key());
+    let local_identity = NodeId::of(&local_key.verifying_key());
     let hello = Hello {
-        identity: local_identity.clone(),
+        identity: local_identity,
         public_key: encode_public(&local_key.verifying_key()),
         nonce: STANDARD_NO_PAD.encode(nonce),
         sender_receive_id,
@@ -3711,7 +3698,8 @@ pub async fn connect_with_link_health_and_bare_and_fec(
     let (capacity_events, _) = broadcast::channel(128);
     Ok(Link {
         peer: expected_peer.into(),
-        peer_identity: node_id(&peer_key),
+        peer_identity: NodeId::of(&peer_key),
+        peer_key,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -3925,7 +3913,7 @@ pub async fn accept_with_bare_and_fec(
         .decode(&hello.nonce)
         .map_err(|e| CarrierError::Protocol(e.to_string()))?;
     let pk = decode_public(&hello.public_key).map_err(|e| CarrierError::Identity(e.to_string()))?;
-    if hello.identity != node_id(&pk) {
+    if hello.identity != NodeId::of(&pk) {
         return Err(CarrierError::Identity(
             "peer identity does not match public key".into(),
         ));
@@ -3945,10 +3933,10 @@ pub async fn accept_with_bare_and_fec(
             "peer does not support reliable topology stream".into(),
         ));
     }
-    let local_identity = node_id(&local_key.verifying_key());
+    let local_identity = NodeId::of(&local_key.verifying_key());
     let sender_receive_id = next_receive_id();
     let ack = Ack {
-        identity: local_identity.clone(),
+        identity: local_identity,
         public_key: encode_public(&local_key.verifying_key()),
         sender_receive_id,
         capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
@@ -3998,6 +3986,7 @@ pub async fn accept_with_bare_and_fec(
     Ok(Link {
         peer: peer_name.clone(),
         peer_identity: hello.identity,
+        peer_key: pk,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -4111,9 +4100,9 @@ pub async fn accept_with_bare_and_fec(
     })
 }
 
-fn signed(id: &str, public_key: &str, nonce: &[u8]) -> Vec<u8> {
+fn signed(id: &NodeId, public_key: &str, nonce: &[u8]) -> Vec<u8> {
     [
-        id_bytes(id).expect("identity").as_slice(),
+        id.as_bytes().as_slice(),
         STANDARD_NO_PAD
             .decode(public_key)
             .expect("public key")
@@ -4123,7 +4112,7 @@ fn signed(id: &str, public_key: &str, nonce: &[u8]) -> Vec<u8> {
     .concat()
 }
 fn signed_with_receive_id_and_rate(
-    id: &str,
+    id: &NodeId,
     public_key: &str,
     nonce: &[u8],
     receive_id: u32,
@@ -4143,7 +4132,7 @@ fn signed_with_receive_id_and_rate(
 }
 fn sign_hello_with_rate(
     k: &ed25519_dalek::SigningKey,
-    id: &str,
+    id: &NodeId,
     public_key: &str,
     nonce: &[u8],
     receive_id: u32,
@@ -4164,7 +4153,7 @@ fn sign_hello_with_rate(
 }
 fn sign_ack_with_rate(
     k: &ed25519_dalek::SigningKey,
-    id: &str,
+    id: &NodeId,
     public_key: &str,
     hello_nonce: &[u8],
     receive_id: u32,
@@ -4184,7 +4173,7 @@ fn sign_ack_with_rate(
 #[cfg(test)]
 fn sign_hello(
     k: &ed25519_dalek::SigningKey,
-    id: &str,
+    id: &NodeId,
     public_key: &str,
     nonce: &[u8],
     receive_id: u32,
@@ -4195,7 +4184,7 @@ fn sign_hello(
 #[cfg(test)]
 fn sign_ack(
     k: &ed25519_dalek::SigningKey,
-    id: &str,
+    id: &NodeId,
     public_key: &str,
     hello_nonce: &[u8],
     receive_id: u32,
@@ -4218,7 +4207,7 @@ fn verify_ack_with_rate(
     nonce: &[u8],
 ) -> Result<(), CarrierError> {
     let pk = decode_public(key).map_err(|e| CarrierError::Identity(e.to_string()))?;
-    if ack.identity != node_id(&pk) || ack.public_key != key {
+    if ack.identity != NodeId::of(&pk) || ack.public_key != key {
         return Err(CarrierError::Identity("unexpected peer identity".into()));
     }
     let raw = STANDARD_NO_PAD
@@ -4255,7 +4244,7 @@ fn release_receive_id(id: u32) {
 #[cfg(test)]
 fn verify_signed_receive_id(
     k: &ed25519_dalek::VerifyingKey,
-    id: &str,
+    id: &NodeId,
     public_key: &str,
     nonce: &[u8],
     receive_id: u32,
@@ -4276,7 +4265,7 @@ fn verify_signed_receive_id(
 #[allow(clippy::too_many_arguments)]
 fn verify_signed_receive_id_with_rate(
     k: &ed25519_dalek::VerifyingKey,
-    id: &str,
+    id: &NodeId,
     public_key: &str,
     nonce: &[u8],
     receive_id: u32,
@@ -4506,7 +4495,7 @@ mod tests {
         assert!(!link.topology_ready());
         assert!(!link.mark_topology_snapshot_received());
         let advertisement = LinkStateAdvertisement {
-            origin: "01".repeat(16),
+            origin: NodeId::from_bytes([1; 16]),
             sequence: 1,
             expires_at: 1,
             neighbors: Vec::new(),
@@ -4890,13 +4879,13 @@ mod tests {
     async fn three_node_signed_circuit_forwards_opaque_payload() {
         let source_key = generate();
         let destination_key = generate();
-        let source_id = node_id(&source_key.verifying_key());
-        let destination_id = node_id(&destination_key.verifying_key());
-        let relay_id = "11".repeat(16);
+        let source_id = NodeId::of(&source_key.verifying_key());
+        let destination_id = NodeId::of(&destination_key.verifying_key());
+        let relay_id = NodeId::from_bytes([0x11; 16]);
         let request = OpenRequest::new(
-            source_id.clone(),
+            source_id,
             &source_key,
-            destination_id.clone(),
+            destination_id,
             vec![source_id, relay_id, destination_id],
             CircuitId([4; 16]),
             [5; 32],
@@ -6297,10 +6286,10 @@ mod tests {
         let server_task =
             tokio::spawn(async move { accept(&server, &peers, true, "server", &server_key).await });
         let public = encode_public(&client_key.verifying_key());
-        let wrong_identity = node_id(&generate().verifying_key());
+        let wrong_identity = NodeId::of(&generate().verifying_key());
         let nonce = [5; 32];
         let hello = Hello {
-            identity: wrong_identity.clone(),
+            identity: wrong_identity,
             public_key: public.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 7,
@@ -6333,11 +6322,11 @@ mod tests {
         let peers = accepting_peers("client", &client_key);
         let server_task =
             tokio::spawn(async move { accept(&server, &peers, true, "server", &server_key).await });
-        let identity = node_id(&client_key.verifying_key());
+        let identity = NodeId::of(&client_key.verifying_key());
         let public = encode_public(&client_key.verifying_key());
         let nonce = [6; 32];
         let hello = Hello {
-            identity: identity.clone(),
+            identity,
             public_key: public.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 7,
@@ -6371,11 +6360,11 @@ mod tests {
         let peers = accepting_peers("client", &client_key);
         let server_task =
             tokio::spawn(async move { accept(&server, &peers, true, "server", &server_key).await });
-        let identity = node_id(&client_key.verifying_key());
+        let identity = NodeId::of(&client_key.verifying_key());
         let public = encode_public(&client_key.verifying_key());
         let nonce = [7; 32];
         let hello = Hello {
-            identity: identity.clone(),
+            identity,
             public_key: public.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 7,
@@ -6408,10 +6397,10 @@ mod tests {
                 let hello_bytes = read_bytes(&mut recv, usize::from(u16::MAX)).await.unwrap();
                 let hello = Hello::decode(&hello_bytes).unwrap();
                 let nonce = STANDARD_NO_PAD.decode(&hello.nonce).unwrap();
-                let identity = node_id(&server_key.verifying_key());
+                let identity = NodeId::of(&server_key.verifying_key());
                 let public = encode_public(&server_key.verifying_key());
                 let ack = Ack {
-                    identity: identity.clone(),
+                    identity,
                     public_key: public.clone(),
                     sender_receive_id: 9,
                     capabilities: 0,
@@ -6546,7 +6535,7 @@ mod rfc14_tests {
     #[test]
     fn receive_id_is_bound_by_hello_signature() {
         let key = crate::identity::generate();
-        let id = crate::identity::node_id(&key.verifying_key());
+        let id = crate::identity::NodeId::of(&key.verifying_key());
         let public = crate::identity::encode_public(&key.verifying_key());
         let nonce = [3; 32];
         let signature = sign_hello(&key, &id, &public, &nonce, 7, CAP_RELIABLE_TOPOLOGY_STREAM);
@@ -6579,11 +6568,11 @@ mod rfc14_tests {
     #[test]
     fn hello_and_ack_use_fixed_width_rfc14_bodies() {
         let key = crate::identity::generate();
-        let identity = crate::identity::node_id(&key.verifying_key());
+        let identity = crate::identity::NodeId::of(&key.verifying_key());
         let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [9; 32];
         let hello = Hello {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 11,
@@ -6603,7 +6592,7 @@ mod rfc14_tests {
         assert_eq!(body.len(), 16 + 32 + 32 + 4 + 4 + 64);
 
         let ack = Ack {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             sender_receive_id: 12,
             capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
@@ -6622,7 +6611,7 @@ mod rfc14_tests {
         assert_eq!(body.len(), 16 + 32 + 4 + 4 + 64);
 
         let enabled = Hello {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 13,
@@ -6677,11 +6666,11 @@ mod rfc14_tests {
     #[test]
     fn hello_and_ack_codecs_reject_invalid_identity_extensions_and_trailing_data() {
         let key = crate::identity::generate();
-        let identity = crate::identity::node_id(&key.verifying_key());
+        let identity = crate::identity::NodeId::of(&key.verifying_key());
         let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [9; 32];
         let hello = Hello {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 11,
@@ -6714,7 +6703,7 @@ mod rfc14_tests {
         assert!(Hello::decode(&bad_extension).is_err());
 
         let invalid_rate = Hello {
-            identity: hello.identity.clone(),
+            identity: hello.identity,
             public_key: hello.public_key.clone(),
             nonce: hello.nonce.clone(),
             sender_receive_id: hello.sender_receive_id,
@@ -6756,20 +6745,16 @@ mod rfc14_tests {
             ..ack
         };
         assert!(invalid_ack.encode().is_err());
-
-        assert!(id_bytes("short").is_err());
-        assert!(id_bytes(&"gg".repeat(16)).is_err());
-        assert_eq!(id_string([0xab; 16]), "ab".repeat(16));
     }
 
     #[test]
     fn hello_ack_verifiers_and_pmtu_helpers_cover_rejection_boundaries() {
         let key = crate::identity::generate();
-        let identity = crate::identity::node_id(&key.verifying_key());
+        let identity = crate::identity::NodeId::of(&key.verifying_key());
         let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [7; 32];
         let hello = Hello {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 11,
@@ -6794,7 +6779,7 @@ mod rfc14_tests {
         }
 
         let ack = Ack {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             sender_receive_id: 12,
             capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
@@ -6818,7 +6803,7 @@ mod rfc14_tests {
         }
         assert!(verify_ack_with_rate(&ack, "ignored", &public_key, &nonce).is_ok());
         let mut invalid_ack = ack;
-        invalid_ack.identity = "00".repeat(16);
+        invalid_ack.identity = NodeId::from_bytes([0; 16]);
         assert!(verify_ack_with_rate(&invalid_ack, "ignored", &public_key, &nonce).is_err());
         assert!(
             verify_signed_receive_id_with_rate(
@@ -7017,7 +7002,7 @@ mod rfc14_tests {
     #[test]
     fn hello_and_ack_encode_reject_zero_receive_ids_and_invalid_base64() {
         let key = crate::identity::generate();
-        let identity = crate::identity::node_id(&key.verifying_key());
+        let identity = crate::identity::NodeId::of(&key.verifying_key());
         let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [4; 32];
         let signature = |receive_id: u32| {
@@ -7031,7 +7016,7 @@ mod rfc14_tests {
             )
         };
         let hello = |receive_id: u32, public_key: String, nonce: String, signature: String| Hello {
-            identity: identity.clone(),
+            identity,
             public_key,
             nonce,
             sender_receive_id: receive_id,
@@ -7058,7 +7043,7 @@ mod rfc14_tests {
         ));
 
         let ack = |receive_id: u32, public_key: String, signature: String| Ack {
-            identity: identity.clone(),
+            identity,
             public_key,
             sender_receive_id: receive_id,
             capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
@@ -7082,11 +7067,11 @@ mod rfc14_tests {
     #[test]
     fn hello_and_ack_decode_reject_unknown_extension_lengths() {
         let key = crate::identity::generate();
-        let identity = crate::identity::node_id(&key.verifying_key());
+        let identity = crate::identity::NodeId::of(&key.verifying_key());
         let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [6; 32];
         let hello = Hello {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             nonce: STANDARD_NO_PAD.encode(nonce),
             sender_receive_id: 11,
@@ -7126,7 +7111,7 @@ mod rfc14_tests {
         ));
 
         let ack = Ack {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             sender_receive_id: 12,
             capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,
@@ -7156,11 +7141,11 @@ mod rfc14_tests {
     fn ack_and_receive_id_verification_reject_malformed_inputs() {
         let key = crate::identity::generate();
         let other = crate::identity::generate();
-        let identity = crate::identity::node_id(&key.verifying_key());
+        let identity = crate::identity::NodeId::of(&key.verifying_key());
         let public_key = crate::identity::encode_public(&key.verifying_key());
         let nonce = [8; 32];
         let ack = |signature: String| Ack {
-            identity: identity.clone(),
+            identity,
             public_key: public_key.clone(),
             sender_receive_id: 12,
             capabilities: CAP_RELIABLE_TOPOLOGY_STREAM,

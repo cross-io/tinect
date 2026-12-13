@@ -178,7 +178,7 @@ pub(crate) async fn open_configured_circuit(
                 &ephemeral_public_key,
             );
             let request = crate::circuit::OpenRequest::new(
-                identity::node_id(&key.verifying_key()),
+                NodeId::of(&key.verifying_key()),
                 &key,
                 wire_identity(c, destination).expect("configured destination"),
                 path.clone(),
@@ -386,14 +386,14 @@ pub(crate) async fn open_configured_circuit(
                         .iter_mut()
                         .find(|circuit| circuit.destination == destination)
                     {
-                        circuit.active_path = path.clone();
+                        circuit.active_path = path.iter().map(NodeId::to_string).collect();
                         circuit.active_path_names = path
                             .iter()
                             .map(|identity| observable_name(c, identity))
                             .collect();
                         circuit.healthy = true;
                         circuit.migration_state = MigrationState::Stable;
-                        circuit.preferred_path = path.clone();
+                        circuit.preferred_path = path.iter().map(NodeId::to_string).collect();
                         circuit.preferred_path_names = path
                             .iter()
                             .map(|identity| observable_name(c, identity))

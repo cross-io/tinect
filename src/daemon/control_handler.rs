@@ -1095,7 +1095,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                 } => {
                     let signer_is_first_hop = identity::decode_public(public_key)
                         .ok()
-                        .is_some_and(|key| identity::node_id(&key) == link.peer_identity);
+                        .is_some_and(|key| key == link.peer_key);
                     if !message.verify_broken() || !signer_is_first_hop {
                         tracing::debug!(peer_name = %link.peer, ?circuit_id, "ignored invalid circuit-broken notification");
                     } else if !matches!(

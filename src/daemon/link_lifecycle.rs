@@ -8,7 +8,11 @@ use super::link_helpers::{
 };
 use super::support::{mark_current_link, mark_unbound_link, resolve_quic_endpoint, wire_paths};
 use crate::{
-    carrier, circuit::Router, config::Config, daemon::runtime::Runtime, identity,
+    carrier,
+    circuit::Router,
+    config::Config,
+    daemon::runtime::Runtime,
+    identity::{self, NodeId},
     task::DaemonSupervisor,
 };
 use anyhow::Result;
@@ -57,7 +61,7 @@ pub(crate) async fn start_links(
             })
             .collect(),
     );
-    let local_identity = identity::node_id(&key.verifying_key());
+    let local_identity = NodeId::of(&key.verifying_key());
     let mut router = Router::with_paths(local_identity, transit, links.clone(), wire_paths(c));
     router.set_secure_dataplane(secure_dataplane_required(c));
     let router = Arc::new(router);
@@ -79,7 +83,7 @@ pub(crate) async fn start_links(
             c.peers
                 .values()
                 .filter_map(|peer| identity::decode_public(&peer.public_key).ok())
-                .map(|key| identity::node_id(&key))
+                .map(|key| NodeId::of(&key))
                 .collect(),
         )
         .await;
@@ -1002,7 +1006,7 @@ mod tests {
                 (
                     vec![
                         config.local_identity().unwrap(),
-                        identity::node_id(&source_key.verifying_key()),
+                        identity::NodeId::of(&source_key.verifying_key()),
                     ],
                     1200,
                 ),

@@ -86,9 +86,16 @@ mod tests {
     #[tokio::test]
     async fn relay_forwards_bound_frames_and_propagates_send_errors() {
         let circuit_id = CircuitId([4; 16]);
-        let outgoing = Arc::new(TestLink::new("relay-test", "relay-test-identity", 1));
+        let outgoing = Arc::new(TestLink::new(
+            "relay-test",
+            crate::test_support::node("relay-test-identity"),
+            1,
+        ));
         assert_eq!(outgoing.peer_name(), "relay-test");
-        assert_eq!(outgoing.peer_identity(), "relay-test-identity");
+        assert_eq!(
+            outgoing.peer_identity(),
+            crate::test_support::node("relay-test-identity")
+        );
         assert_eq!(outgoing.instance(), 1);
         assert!(outgoing.is_healthy());
         outgoing.send_control(&ControlMessage::Ping).await.unwrap();
@@ -106,8 +113,12 @@ mod tests {
         assert_eq!(outgoing.forwarded(), [frame]);
 
         let failing = Arc::new(
-            TestLink::new("relay-test", "relay-test-identity", 1)
-                .with_forward_outcomes([Err(LinkError::AdmissionRejected)]),
+            TestLink::new(
+                "relay-test",
+                crate::test_support::node("relay-test-identity"),
+                1,
+            )
+            .with_forward_outcomes([Err(LinkError::AdmissionRejected)]),
         );
         let mut labels = LabelTable::default();
         labels.install(circuit_id, failing).unwrap();

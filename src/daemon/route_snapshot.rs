@@ -10,7 +10,8 @@ use super::{
 use crate::{
     config::Config,
     daemon::runtime::{LinkRegistry, SharedTopology},
-    dataplane, identity,
+    dataplane,
+    identity::{self, NodeId},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -54,7 +55,7 @@ pub(crate) async fn build_route_snapshot(
         .collect::<Vec<_>>();
     let mut result = Vec::new();
     let mut domain_result = Vec::new();
-    let mut evidence_cache = HashMap::<(Vec<String>, u64), PathEvidence>::new();
+    let mut evidence_cache = HashMap::<(Vec<NodeId>, u64), PathEvidence>::new();
     // Only domain routing constructs this map. Ordinary IP-only nodes never
     // clone or allocate FakeIP upstream state.
     let mut domain_upstreams = HashMap::<String, Arc<[crate::config::DnsServer]>>::new();
@@ -224,7 +225,7 @@ mod tests {
                 crate::circuit::CircuitId([9; 16]),
                 chacha20poly1305::Key::from([9; 32]),
                 pair.server_link.instance(),
-                (vec![local, exit.clone()], 1200),
+                (vec![local, exit], 1200),
             )
             .await;
 
@@ -277,7 +278,7 @@ mod tests {
                 crate::circuit::CircuitId([1; 16]),
                 chacha20poly1305::Key::from([1; 32]),
                 pair.server_link.instance(),
-                (vec![local.clone()], 1200),
+                (vec![local], 1200),
             )
             .await;
         let snapshot = build_route_snapshot(&config, &links, &topology, &opens).await;
@@ -307,7 +308,7 @@ mod tests {
         }
         .connect()
         .await;
-        let relay = identity::node_id(&relay_key.verifying_key());
+        let relay = identity::NodeId::of(&relay_key.verifying_key());
         let exit_key = identity::generate();
         let mut config = config_with_exit_route(&exit_key, vec![ip_route("198.51.100.0/24")]);
         config.peers.insert(

@@ -5,7 +5,7 @@
 //! circuit bindings do not retain transport-specific state in their public
 //! shape.
 
-use crate::control::ControlMessage;
+use crate::{control::ControlMessage, identity::NodeId};
 use std::{
     future::Future,
     pin::Pin,
@@ -62,7 +62,7 @@ pub enum LinkError {
 
 pub trait LinkHandle: Send + Sync {
     fn peer_name(&self) -> &str;
-    fn peer_identity(&self) -> &str;
+    fn peer_identity(&self) -> NodeId;
     fn instance(&self) -> u64;
     fn is_healthy(&self) -> bool;
     /// Report a forward-path send outcome back to transport health. The
@@ -80,7 +80,7 @@ pub trait LinkHandle: Send + Sync {
 }
 
 pub trait LinkDirectory: Send + Sync {
-    fn by_peer(&self, peer_identity: &str) -> Option<LinkRef>;
+    fn by_peer(&self, peer_identity: NodeId) -> Option<LinkRef>;
     fn by_instance(&self, instance: u64) -> Option<LinkRef>;
 }
 
@@ -92,12 +92,15 @@ mod tests {
 
     #[tokio::test]
     async fn fake_handle_exposes_only_small_link_capabilities() {
-        let link = TestLink::new("relay", "relay-identity", 7)
+        let link = TestLink::new("relay", crate::test_support::node("relay-identity"), 7)
             .with_forward_outcomes([Ok(()), Err(LinkError::AdmissionRejected)])
             .with_control_outcomes([Ok(()), Err(LinkError::ControlStreamTimeout)]);
         let ping = ControlMessage::Ping;
         assert_eq!(link.peer_name(), "relay");
-        assert_eq!(link.peer_identity(), "relay-identity");
+        assert_eq!(
+            link.peer_identity(),
+            crate::test_support::node("relay-identity")
+        );
         assert_eq!(link.instance(), 7);
         assert!(link.is_healthy());
         assert!(link.send_forward(&[1, 2, 3]).is_ok());

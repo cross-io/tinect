@@ -1,5 +1,5 @@
 use crate::{
-    identity,
+    identity::{self, NodeId},
     policy::Protocol,
     route_sets::{RouteSetLoader, RouteSetRegistry, SetId},
 };
@@ -2035,7 +2035,7 @@ impl Config {
     pub fn route_overrides_for_wire(
         &self,
         destination: &str,
-        wire_path: &[String],
+        wire_path: &[NodeId],
     ) -> Vec<RouteOverride> {
         let Some(peer) = self.peers.get(destination) else {
             return Vec::new();
@@ -2048,9 +2048,7 @@ impl Config {
                         .path
                         .iter()
                         .zip(wire_path)
-                        .all(|(name, identity)| {
-                            self.wire_identity(name).as_deref() == Some(identity)
-                        })
+                        .all(|(name, identity)| self.wire_identity(name) == Some(*identity))
             })
             .map(|configured| configured.override_routes.clone())
             .unwrap_or_default()
@@ -2058,7 +2056,7 @@ impl Config {
 
     /// Resolves the DNS upstream precedence for one Circuit lease:
     /// path override, destination peer override, then the global FakeIP list.
-    pub fn upstream_dns_for_wire(&self, destination: &str, wire_path: &[String]) -> Vec<DnsServer> {
+    pub fn upstream_dns_for_wire(&self, destination: &str, wire_path: &[NodeId]) -> Vec<DnsServer> {
         let Some(peer) = self.peers.get(destination) else {
             return Vec::new();
         };
@@ -2070,9 +2068,7 @@ impl Config {
                         .path
                         .iter()
                         .zip(wire_path)
-                        .all(|(name, identity)| {
-                            self.wire_identity(name).as_deref() == Some(identity)
-                        })
+                        .all(|(name, identity)| self.wire_identity(name) == Some(*identity))
             })
             .and_then(|configured| configured.override_upstream_dns.clone())
             .or_else(|| peer.upstream_dns.clone())
@@ -2080,7 +2076,7 @@ impl Config {
             .unwrap_or_default()
     }
 
-    fn wire_identity(&self, name: &str) -> Option<String> {
+    fn wire_identity(&self, name: &str) -> Option<NodeId> {
         if name == self.id {
             self.local_identity().ok()
         } else {
@@ -2184,33 +2180,33 @@ impl Config {
     /// Resolves a local operator-facing node name to its wire identity.
     /// Node names never cross the network boundary; wire protocols use the
     /// stable hash of the configured Ed25519 public key instead.
-    pub fn peer_identity(&self, name: &str) -> Option<String> {
+    pub fn peer_identity(&self, name: &str) -> Option<NodeId> {
         self.peers.get(name).and_then(|peer| {
             identity::decode_public(&peer.public_key)
                 .ok()
-                .map(|key| identity::node_id(&key))
+                .map(|key| NodeId::of(&key))
         })
     }
 
     /// Looks up a configured peer by its wire identity. Paths use identities
     /// rather than local configuration names.
-    pub fn peer_by_identity(&self, identity: &str) -> Option<&Peer> {
-        self.peers.iter().find_map(|(name, peer)| {
-            (self.peer_identity(name).as_deref() == Some(identity)).then_some(peer)
-        })
+    pub fn peer_by_identity(&self, identity: &NodeId) -> Option<&Peer> {
+        self.peers
+            .iter()
+            .find_map(|(name, peer)| (self.peer_identity(name) == Some(*identity)).then_some(peer))
     }
 
     /// Returns the local operator-facing name for a configured wire identity.
     /// This is intentionally only a presentation lookup: authorization and
     /// all wire protocols continue to use the public-key fingerprint.
-    pub fn peer_name_by_identity(&self, identity: &str) -> Option<&str> {
+    pub fn peer_name_by_identity(&self, identity: &NodeId) -> Option<&str> {
         self.peers.iter().find_map(|(name, _)| {
-            (self.peer_identity(name).as_deref() == Some(identity)).then_some(name.as_str())
+            (self.peer_identity(name) == Some(*identity)).then_some(name.as_str())
         })
     }
 
-    pub fn local_identity(&self) -> Result<String, identity::IdentityError> {
-        Ok(identity::node_id(&self.load_identity()?.verifying_key()))
+    pub fn local_identity(&self) -> Result<NodeId, identity::IdentityError> {
+        Ok(NodeId::of(&self.load_identity()?.verifying_key()))
     }
 }
 fn validate_path(
@@ -2338,6 +2334,7 @@ fn prefixes_overlap(left: IpNet, right: IpNet) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::node;
 
     fn config() -> Config {
         let key = identity::encode_public(&identity::generate().verifying_key());
@@ -2973,8 +2970,8 @@ paths:
         let identity = configured.peer_identity("b").unwrap();
         assert!(configured.peer_by_identity(&identity).is_some());
         assert_eq!(configured.peer_name_by_identity(&identity), Some("b"));
-        assert!(configured.peer_by_identity("not-a-peer").is_none());
-        assert_eq!(configured.peer_name_by_identity("not-a-peer"), None);
+        assert!(configured.peer_by_identity(&node("not-a-peer")).is_none());
+        assert_eq!(configured.peer_name_by_identity(&node("not-a-peer")), None);
     }
 
     #[test]
@@ -4699,12 +4696,12 @@ tun: {enabled: false}
         );
         assert!(
             configured
-                .route_overrides_for_wire("b", &["deadbeef".into(), peer.clone()])
+                .route_overrides_for_wire("b", &[node("deadbeef"), peer])
                 .is_empty()
         );
         assert_eq!(
             configured
-                .route_overrides_for_wire("b", &[local, peer.clone()])
+                .route_overrides_for_wire("b", &[local, peer])
                 .len(),
             1
         );
@@ -4746,8 +4743,8 @@ tun: {enabled: false}
         let mut configured = config();
         configured.peers.get_mut("b").unwrap().public_key = "not-base64".into();
         assert_eq!(configured.peer_identity("b"), None);
-        assert!(configured.peer_by_identity("anything").is_none());
-        assert_eq!(configured.peer_name_by_identity("anything"), None);
+        assert!(configured.peer_by_identity(&node("anything")).is_none());
+        assert_eq!(configured.peer_name_by_identity(&node("anything")), None);
     }
 
     #[test]

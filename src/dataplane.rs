@@ -69,6 +69,7 @@ pub use relay::relay_once_with_feedback;
 #[cfg(test)]
 mod rfc8_tests {
     use super::*;
+    use crate::test_support::node;
 
     #[tokio::test]
     async fn withdrawing_active_snapshot_wakes_worker_and_prevents_stale_route_use() {
@@ -80,7 +81,7 @@ mod rfc8_tests {
                 id,
                 chacha20poly1305::Key::from([1; 32]),
                 9,
-                (vec!["source".into(), "relay".into(), "exit".into()], 1200),
+                (vec![node("source"), node("relay"), node("exit")], 1200),
             )
             .await;
         assert!(opens.is_active("exit", id).await);
@@ -108,7 +109,7 @@ mod rfc8_tests {
                 id,
                 chacha20poly1305::Key::from([2; 32]),
                 17,
-                (vec!["source".into(), "relay".into(), "exit".into()], 1200),
+                (vec![node("source"), node("relay"), node("exit")], 1200),
             )
             .await;
 
@@ -128,7 +129,7 @@ mod rfc8_tests {
                 id,
                 chacha20poly1305::Key::from([3; 32]),
                 23,
-                (vec!["source".into(), "relay".into(), "exit".into()], 1200),
+                (vec![node("source"), node("relay"), node("exit")], 1200),
             )
             .await;
         assert!(!opens.invalidate_circuit(24, id).await);
@@ -184,7 +185,7 @@ mod rfc8_tests {
                 CircuitId([9; 16]),
                 chacha20poly1305::Key::from([4; 32]),
                 12,
-                (vec!["source".into(), "relay".into(), "exit".into()], 1196),
+                (vec![node("source"), node("relay"), node("exit")], 1196),
             )
             .await;
         assert_eq!(opens.active_path_inner_mtu("exit", 12).await, Some(1196));
@@ -195,7 +196,7 @@ mod rfc8_tests {
                 CircuitId([10; 16]),
                 chacha20poly1305::Key::from([5; 32]),
                 12,
-                (vec!["source".into(), "exit".into()], 1460),
+                (vec![node("source"), node("exit")], 1460),
             )
             .await;
         assert_eq!(
@@ -209,7 +210,7 @@ mod rfc8_tests {
         let opens = CircuitOpenManager::default();
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "relay".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("relay"), node("exit")],
             first_hop_link_instance: 7,
         };
         opens
@@ -241,7 +242,7 @@ mod rfc8_tests {
                 "exit",
                 Some(crate::reconcile::CircuitIdentity {
                     destination: "exit".into(),
-                    ordered_path: vec!["source".into(), "exit".into()],
+                    ordered_path: vec![node("source"), node("exit")],
                     first_hop_link_instance: 7,
                 }),
                 0,
@@ -267,7 +268,7 @@ mod rfc8_tests {
                     CircuitId([20; 16]),
                     crate::reconcile::CircuitIdentity {
                         destination: "exit".into(),
-                        ordered_path: vec!["source".into(), "exit".into()],
+                        ordered_path: vec![node("source"), node("exit")],
                         first_hop_link_instance: 7,
                     },
                     0,
@@ -285,21 +286,21 @@ mod rfc8_tests {
         let opens = CircuitOpenManager::default();
         let current = crate::reconcile::ResolvedPath {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "relay".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("relay"), node("exit")],
             first_hop_link_instance: 31,
             candidate_rank: 0,
             verified_inner_mtu: 1300,
             capacity_vector: CapacityVector {
                 edges: vec![
                     CapacityEdge {
-                        from: "source".into(),
-                        to: "relay".into(),
+                        from: node("source"),
+                        to: node("relay"),
                         capacity: 1300,
                         generation: 8,
                     },
                     CapacityEdge {
-                        from: "relay".into(),
-                        to: "exit".into(),
+                        from: node("relay"),
+                        to: node("exit"),
                         capacity: 1300,
                         generation: 8,
                     },
@@ -323,7 +324,7 @@ mod rfc8_tests {
             generation: 7,
             config_generation: 0,
             path: Some(crate::reconcile::ResolvedPath {
-                ordered_path: vec!["source".into(), "old-relay".into(), "exit".into()],
+                ordered_path: vec![node("source"), node("old-relay"), node("exit")],
                 ..current.clone()
             }),
             availability: crate::reconcile::Availability::Ready,
@@ -376,7 +377,7 @@ mod rfc8_tests {
                 CircuitId([20; 16]),
                 chacha20poly1305::Key::from([9; 32]),
                 7,
-                (vec!["source".into(), "exit".into()], 1400),
+                (vec![node("source"), node("exit")], 1400),
             )
             .await;
         let (epoch, gate, budget) = opens
@@ -395,8 +396,8 @@ mod rfc8_tests {
                     1100,
                     CapacityVector {
                         edges: vec![CapacityEdge {
-                            from: "source".into(),
-                            to: "exit".into(),
+                            from: node("source"),
+                            to: node("exit"),
                             capacity: 1100,
                             generation: 1,
                         }],
@@ -417,8 +418,8 @@ mod rfc8_tests {
                     1500,
                     CapacityVector {
                         edges: vec![CapacityEdge {
-                            from: "source".into(),
-                            to: "exit".into(),
+                            from: node("source"),
+                            to: node("exit"),
                             capacity: 1500,
                             generation: 2,
                         }],
@@ -436,7 +437,7 @@ mod rfc8_tests {
         let opens = CircuitOpenManager::default();
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 21,
         };
         opens
@@ -469,7 +470,7 @@ mod rfc8_tests {
                 CircuitId([22; 16]),
                 chacha20poly1305::Key::from([2; 32]),
                 22,
-                (vec!["source".into(), "exit".into()], 1400),
+                (vec![node("source"), node("exit")], 1400),
             )
             .await;
         let before_capacity_event = opens.active_generation();
@@ -521,7 +522,7 @@ mod rfc8_tests {
     #[tokio::test]
     async fn preferred_migration_readiness_is_stable_and_single_flight() {
         let opens = CircuitOpenManager::default();
-        let path = vec!["source".into(), "relay".into(), "exit".into()];
+        let path = vec![node("source"), node("relay"), node("exit")];
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
             ordered_path: path.clone(),
@@ -604,7 +605,7 @@ mod rfc8_tests {
                 id,
                 chacha20poly1305::Key::from([2; 32]),
                 10,
-                (vec!["source".into(), "relay".into()], 1200),
+                (vec![node("source"), node("relay")], 1200),
             )
             .await;
         let generation = opens.active_generation();
@@ -691,7 +692,7 @@ mod rfc8_tests {
         let opens = CircuitOpenManager::default();
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 41,
         };
         opens
@@ -778,7 +779,7 @@ mod rfc8_tests {
                 circuit_id,
                 chacha20poly1305::Key::from([41; 32]),
                 41,
-                (vec!["source".into(), "exit".into()], 1300),
+                (vec![node("source"), node("exit")], 1300),
             )
             .await;
         let active = opens.active_for_destination("ready").await.unwrap();
@@ -792,7 +793,7 @@ mod rfc8_tests {
         assert!(
             !opens
                 .update_active_budget_for_lease(
-                    ("ready", circuit_id, &["source".into(), "other".into()], 41),
+                    ("ready", circuit_id, &[node("source"), node("other")], 41),
                     1400,
                     1400,
                     CapacityVector::default(),
@@ -813,7 +814,7 @@ mod rfc8_tests {
         let opens = CircuitOpenManager::default();
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 51,
         };
         opens
@@ -837,7 +838,7 @@ mod rfc8_tests {
 
         let identity = crate::reconcile::CircuitIdentity {
             destination: "other".into(),
-            ordered_path: vec!["source".into(), "other".into()],
+            ordered_path: vec![node("source"), node("other")],
             first_hop_link_instance: 52,
         };
         opens
@@ -1087,10 +1088,10 @@ pub fn spawn_tun_link(
                 tracing::info!("single-link physical receiver stopped");
                 return;
             };
-            if !source_policy.authorize(&link.peer_identity, frame.as_ref()) {
+            if !source_policy.authorize(&link.peer_key, frame.as_ref()) {
                 continue;
             }
-            if !egress.authorize(&link.peer_identity, frame.as_ref()).await {
+            if !egress.authorize(&link.peer_key, frame.as_ref()).await {
                 continue;
             }
             if let Err(error) = device.send(frame.as_ref()).await {
@@ -2204,7 +2205,7 @@ async fn receive_secure_link<F: FakeIpMode>(
                 context.metrics.reject("fake_ip:return_translation_failed");
                 continue;
             }
-            if !context.source_policy.authorize(&source_id, &packet) {
+            if !context.source_policy.authorize(&source, &packet) {
                 continue;
             }
             context.metrics.capture(&packet);
@@ -2227,7 +2228,7 @@ async fn receive_secure_link<F: FakeIpMode>(
             continue;
         }
         if direction == crypto::DataDirection::Forward
-            && !context.source_policy.authorize(&source_id, &packet)
+            && !context.source_policy.authorize(&source, &packet)
         {
             continue;
         }
@@ -2237,7 +2238,7 @@ async fn receive_secure_link<F: FakeIpMode>(
         let source_name = context
             .egress
             .names
-            .get(&source_id)
+            .get(&source)
             .cloned()
             .unwrap_or_else(|| link.peer.clone());
         context.metrics.circuit_rx(&source_name, packet.len());
@@ -2252,7 +2253,7 @@ async fn receive_secure_link<F: FakeIpMode>(
             };
             if !context
                 .egress
-                .authorize_dns_upstream(&source_id, upstream.ip())
+                .authorize_dns_upstream(&source, upstream.ip())
             {
                 continue;
             }
@@ -2317,7 +2318,7 @@ async fn receive_secure_link<F: FakeIpMode>(
             continue;
         }
         context.metrics.capture(&packet);
-        if !context.egress.authorize(&source_id, &packet).await {
+        if !context.egress.authorize(&source, &packet).await {
             continue;
         }
         if fake_forward
@@ -2398,6 +2399,7 @@ mod mss_tests {
 mod acl_tests {
     use super::*;
     use crate::config::{AllowedLocalPort, AllowedRoute, RouteSourceSelector};
+    use crate::test_support::verifying_key;
 
     fn ipv4_tcp(destination: [u8; 4], destination_port: u16) -> Vec<u8> {
         ipv4_tcp_from([192, 0, 2, 1], destination, destination_port)
@@ -2428,16 +2430,19 @@ mod acl_tests {
     #[test]
     fn source_binding_only_restricts_bound_addresses() {
         let policy = SourceAddressPolicy::from_bindings(
-            vec![("10.0.0.1/32".parse().unwrap(), "owner".into())],
+            vec![("10.0.0.1/32".parse().unwrap(), verifying_key("owner"))],
             Arc::new(Observability::new(0)),
         );
-        assert!(policy.authorize("other", &ipv4_tcp_from([1, 1, 1, 1], [203, 0, 113, 1], 443)));
         assert!(policy.authorize(
-            "owner",
+            &verifying_key("other"),
+            &ipv4_tcp_from([1, 1, 1, 1], [203, 0, 113, 1], 443)
+        ));
+        assert!(policy.authorize(
+            &verifying_key("owner"),
             &ipv4_tcp_from([10, 0, 0, 1], [203, 0, 113, 1], 443)
         ));
         assert!(!policy.authorize(
-            "other",
+            &verifying_key("other"),
             &ipv4_tcp_from([10, 0, 0, 1], [203, 0, 113, 1], 443)
         ));
     }
@@ -2446,48 +2451,48 @@ mod acl_tests {
     fn source_binding_allows_multiple_owners_and_overlapping_cidrs() {
         let policy = SourceAddressPolicy::from_bindings(
             vec![
-                ("10.0.0.0/8".parse().unwrap(), "b".into()),
-                ("10.0.0.0/8".parse().unwrap(), "c".into()),
-                ("10.0.0.0/24".parse().unwrap(), "d".into()),
+                ("10.0.0.0/8".parse().unwrap(), verifying_key("b")),
+                ("10.0.0.0/8".parse().unwrap(), verifying_key("c")),
+                ("10.0.0.0/24".parse().unwrap(), verifying_key("d")),
             ],
             Arc::new(Observability::new(0)),
         );
         let packet = ipv4_tcp_from([10, 0, 0, 1], [203, 0, 113, 1], 443);
-        assert!(policy.authorize("b", &packet));
-        assert!(policy.authorize("c", &packet));
-        assert!(policy.authorize("d", &packet));
-        assert!(!policy.authorize("e", &packet));
+        assert!(policy.authorize(&verifying_key("b"), &packet));
+        assert!(policy.authorize(&verifying_key("c"), &packet));
+        assert!(policy.authorize(&verifying_key("d"), &packet));
+        assert!(!policy.authorize(&verifying_key("e"), &packet));
     }
 
     #[test]
     fn source_binding_covers_ipv6_unknown_protocol_and_fragments() {
         let policy = SourceAddressPolicy::from_bindings(
             vec![
-                ("10.0.0.0/8".parse().unwrap(), "owner".into()),
-                ("2001:db8::/32".parse().unwrap(), "owner".into()),
+                ("10.0.0.0/8".parse().unwrap(), verifying_key("owner")),
+                ("2001:db8::/32".parse().unwrap(), verifying_key("owner")),
             ],
             Arc::new(Observability::new(0)),
         );
         let mut unknown = ipv4_tcp_from([10, 0, 0, 1], [203, 0, 113, 1], 443);
         unknown[9] = 99;
-        assert!(!policy.authorize("other", &unknown));
+        assert!(!policy.authorize(&verifying_key("other"), &unknown));
         unknown[6..8].copy_from_slice(&0x2000_u16.to_be_bytes());
-        assert!(!policy.authorize("other", &unknown));
+        assert!(!policy.authorize(&verifying_key("other"), &unknown));
         let ipv6 = ipv6_packet_from("2001:db8::1", "2001:db8:1::1");
-        assert!(policy.authorize("owner", &ipv6));
-        assert!(!policy.authorize("other", &ipv6));
+        assert!(policy.authorize(&verifying_key("owner"), &ipv6));
+        assert!(!policy.authorize(&verifying_key("other"), &ipv6));
     }
 
     #[test]
     fn source_binding_rejects_malformed_ip_packets() {
         let policy = SourceAddressPolicy::default();
-        assert!(!policy.authorize("anyone", &[0x45, 0, 0]));
-        assert!(!policy.authorize("anyone", &[0x60; 23]));
-        assert!(!policy.authorize("anyone", &[0x50; 40]));
+        assert!(!policy.authorize(&verifying_key("anyone"), &[0x45, 0, 0]));
+        assert!(!policy.authorize(&verifying_key("anyone"), &[0x60; 23]));
+        assert!(!policy.authorize(&verifying_key("anyone"), &[0x50; 40]));
     }
 
     #[test]
-    fn source_binding_accepts_configured_public_key_and_link_identity() {
+    fn source_binding_accepts_configured_public_key() {
         let owner_key = crate::identity::generate();
         let public_key = crate::identity::encode_public(&owner_key.verifying_key());
         let config: crate::config::Config = serde_yaml::from_str(&format!(
@@ -2496,16 +2501,16 @@ mod acl_tests {
         .unwrap();
         let policy = SourceAddressPolicy::from_config(&config, Arc::new(Observability::new(0)));
         let packet = ipv4_tcp_from([10, 0, 0, 1], [203, 0, 113, 1], 443);
-        assert!(policy.authorize(&public_key, &packet));
-        assert!(policy.authorize(
-            &crate::identity::node_id(&owner_key.verifying_key()),
-            &packet
-        ));
+        assert!(policy.authorize(&owner_key.verifying_key(), &packet));
+        assert!(!policy.authorize(&crate::identity::generate().verifying_key(), &packet));
     }
 
     fn local_port_policy() -> EgressPolicy {
         EgressPolicy {
-            names: Arc::new(HashMap::from([("source-key".into(), "source".into())])),
+            names: Arc::new(HashMap::from([(
+                verifying_key("source-key"),
+                "source".into(),
+            )])),
             allowed_routes: Arc::new(Vec::new()),
             allowed_local_ports: Arc::new(vec![AllowedLocalPort {
                 allow: vec!["tcp(443)".parse().unwrap()],
@@ -2525,17 +2530,26 @@ mod acl_tests {
         let policy = local_port_policy();
         assert!(
             policy
-                .authorize("source-key", &ipv4_tcp([100, 64, 10, 1], 443))
+                .authorize(
+                    &verifying_key("source-key"),
+                    &ipv4_tcp([100, 64, 10, 1], 443)
+                )
                 .await
         );
         assert!(
             !policy
-                .authorize("source-key", &ipv4_tcp([100, 64, 10, 1], 22))
+                .authorize(
+                    &verifying_key("source-key"),
+                    &ipv4_tcp([100, 64, 10, 1], 22)
+                )
                 .await
         );
         assert!(
             !policy
-                .authorize("source-key", &ipv4_tcp([203, 0, 113, 1], 443))
+                .authorize(
+                    &verifying_key("source-key"),
+                    &ipv4_tcp([203, 0, 113, 1], 443)
+                )
                 .await
         );
     }
@@ -2548,13 +2562,21 @@ mod acl_tests {
         // header, but must not receive a standalone port authorization.
         fragment[6..8].copy_from_slice(&0x2000_u16.to_be_bytes());
         assert!(inspect_packet(&fragment).is_none());
-        assert!(!policy.authorize("source-key", &fragment).await);
+        assert!(
+            !policy
+                .authorize(&verifying_key("source-key"), &fragment)
+                .await
+        );
 
         // Offset one models a non-first fragment whose payload starts with a
         // forged allowed destination port.
         fragment[6..8].copy_from_slice(&1_u16.to_be_bytes());
         assert!(inspect_packet(&fragment).is_none());
-        assert!(!policy.authorize("source-key", &fragment).await);
+        assert!(
+            !policy
+                .authorize(&verifying_key("source-key"), &fragment)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -2569,7 +2591,11 @@ mod acl_tests {
         fragment[48..50].copy_from_slice(&40_000_u16.to_be_bytes());
         fragment[50..52].copy_from_slice(&443_u16.to_be_bytes());
         assert!(inspect_packet(&fragment).is_none());
-        assert!(!policy.authorize("source-key", &fragment).await);
+        assert!(
+            !policy
+                .authorize(&verifying_key("source-key"), &fragment)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -2577,7 +2603,7 @@ mod acl_tests {
         let policy = local_port_policy();
         assert!(
             !policy
-                .authorize("unknown", &ipv4_tcp([100, 64, 10, 1], 443))
+                .authorize(&verifying_key("unknown"), &ipv4_tcp([100, 64, 10, 1], 443))
                 .await
         );
     }
@@ -2586,7 +2612,10 @@ mod acl_tests {
     async fn empty_acl_allows_only_known_sources_to_exact_tun_addresses() {
         let metrics = Arc::new(Observability::new(0));
         let policy = EgressPolicy {
-            names: Arc::new(HashMap::from([("source-key".into(), "source".into())])),
+            names: Arc::new(HashMap::from([(
+                verifying_key("source-key"),
+                "source".into(),
+            )])),
             allowed_routes: Arc::new(Vec::new()),
             allowed_local_ports: Arc::new(Vec::new()),
             local_addresses: Arc::new(vec![
@@ -2597,23 +2626,29 @@ mod acl_tests {
         };
         assert!(
             policy
-                .authorize("source-key", &ipv4_tcp([100, 64, 10, 3], 443))
+                .authorize(
+                    &verifying_key("source-key"),
+                    &ipv4_tcp([100, 64, 10, 3], 443)
+                )
                 .await
         );
         assert!(
             !policy
-                .authorize("unknown", &ipv4_tcp([100, 64, 10, 3], 443))
+                .authorize(&verifying_key("unknown"), &ipv4_tcp([100, 64, 10, 3], 443))
                 .await
         );
         assert!(
             !policy
-                .authorize("source-key", &ipv4_tcp([100, 64, 10, 4], 443))
+                .authorize(
+                    &verifying_key("source-key"),
+                    &ipv4_tcp([100, 64, 10, 4], 443)
+                )
                 .await
         );
         assert!(
             policy
                 .authorize(
-                    "source-key",
+                    &verifying_key("source-key"),
                     &ipv6_packet_from("2001:db8:1::1", "2001:db8::3"),
                 )
                 .await
@@ -2621,7 +2656,7 @@ mod acl_tests {
         assert!(
             !policy
                 .authorize(
-                    "source-key",
+                    &verifying_key("source-key"),
                     &ipv6_packet_from("2001:db8:1::1", "2001:db8::4"),
                 )
                 .await
@@ -2641,7 +2676,7 @@ mod acl_tests {
         let policy = EgressPolicy::allow_all_for_test(Arc::new(Observability::new(0)));
         assert!(
             policy
-                .authorize("unknown", &ipv4_tcp([203, 0, 113, 1], 53))
+                .authorize(&verifying_key("unknown"), &ipv4_tcp([203, 0, 113, 1], 53))
                 .await
         );
     }
@@ -2661,14 +2696,23 @@ mod acl_tests {
     #[test]
     fn remote_dns_uses_route_acl_but_not_local_port_acl() {
         let mut policy = local_port_policy();
-        assert!(!policy.authorize_dns_upstream("source-key", "203.0.113.53".parse().unwrap()));
+        assert!(!policy.authorize_dns_upstream(
+            &verifying_key("source-key"),
+            "203.0.113.53".parse().unwrap()
+        ));
         policy.allowed_routes = Arc::new(vec![AllowedRoute {
             allow: vec!["203.0.113.53/32".parse().unwrap()],
             deny: Vec::new(),
             r#for: RouteSourceSelector::Nodes(vec!["source".into()]),
         }]);
-        assert!(policy.authorize_dns_upstream("source-key", "203.0.113.53".parse().unwrap()));
-        assert!(!policy.authorize_dns_upstream("source-key", "203.0.113.54".parse().unwrap()));
+        assert!(policy.authorize_dns_upstream(
+            &verifying_key("source-key"),
+            "203.0.113.53".parse().unwrap()
+        ));
+        assert!(!policy.authorize_dns_upstream(
+            &verifying_key("source-key"),
+            "203.0.113.54".parse().unwrap()
+        ));
     }
 }
 
@@ -3046,6 +3090,7 @@ mod route_selection_tests {
 mod tests {
     use super::*;
     use crate::config::AllowedRoute;
+    use crate::test_support::{node, verifying_key};
 
     #[tokio::test]
     async fn circuit_ids_share_a_random_prefix_and_monotonic_counter() {
@@ -3269,7 +3314,7 @@ mod tests {
             r#for: crate::config::RouteSourceSelector::Keyword("any_inc_unknown".into()),
         };
         let policy = EgressPolicy {
-            names: Arc::new(HashMap::from([("known-b".into(), "b".into())])),
+            names: Arc::new(HashMap::from([(verifying_key("known-b"), "b".into())])),
             allowed_routes: Arc::new(vec![route]),
             allowed_local_ports: Arc::new(vec![ports]),
             local_addresses: Arc::new(vec![]),
@@ -3279,7 +3324,7 @@ mod tests {
         packet[0] = 0x45;
         packet[9] = 1;
         packet[16..20].copy_from_slice(&[10, 10, 0, 2]);
-        assert!(policy.authorize("unknown-x", &packet).await);
+        assert!(policy.authorize(&verifying_key("unknown-x"), &packet).await);
     }
 
     #[tokio::test]
@@ -3300,13 +3345,13 @@ mod tests {
         packet[0] = 0x45;
         packet[9] = 1;
         packet[16..20].copy_from_slice(&[10, 10, 0, 2]);
-        assert!(!policy.authorize("unknown-x", &packet).await);
+        assert!(!policy.authorize(&verifying_key("unknown-x"), &packet).await);
     }
 
     #[tokio::test]
     async fn local_tun_address_uses_port_policy_without_route_export() {
         let policy = EgressPolicy {
-            names: Arc::new(HashMap::from([("a-key".into(), "A".into())])),
+            names: Arc::new(HashMap::from([(verifying_key("a-key"), "A".into())])),
             allowed_routes: Arc::new(vec![]),
             allowed_local_ports: Arc::new(vec![crate::config::AllowedLocalPort {
                 allow: vec!["icmp".parse().unwrap()],
@@ -3320,7 +3365,7 @@ mod tests {
         packet[0] = 0x45;
         packet[9] = 1;
         packet[16..20].copy_from_slice(&[100, 64, 10, 3]);
-        assert!(policy.authorize("a-key", &packet).await);
+        assert!(policy.authorize(&verifying_key("a-key"), &packet).await);
     }
 
     #[tokio::test]
@@ -3593,7 +3638,7 @@ mod tests {
         let circuit_id = CircuitId([42; 16]);
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 7,
         };
         opens
@@ -3648,12 +3693,12 @@ mod tests {
             .commit_if_current(
                 &attempt,
                 chacha20poly1305::Key::from([7; 32]),
-                vec!["source".into(), "exit".into()],
+                vec![node("source"), node("exit")],
                 1200,
             )
             .await
             .expect("current fallback candidate must commit");
-        assert_eq!(lease.path, vec!["source", "exit"]);
+        assert_eq!(lease.path, vec![node("source"), node("exit")]);
         assert_eq!(lease.link_instance, 7);
     }
 
@@ -3673,7 +3718,7 @@ mod tests {
 
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 31,
         };
         assert_eq!(opens.migration_snapshot("exit").await, None);
@@ -3763,7 +3808,7 @@ mod tests {
 
         let missing_identity = crate::reconcile::CircuitIdentity {
             destination: "missing".into(),
-            ordered_path: vec!["source".into(), "missing".into()],
+            ordered_path: vec![node("source"), node("missing")],
             first_hop_link_instance: 33,
         };
         let missing = opens
@@ -3837,7 +3882,7 @@ mod tests {
                 active_id,
                 chacha20poly1305::Key::from([65; 32]),
                 65,
-                (vec!["source".into(), "exit".into()], 1500),
+                (vec![node("source"), node("exit")], 1500),
             )
             .await;
         assert!(opens.active_for_destination("budget").await.is_some());
@@ -3851,7 +3896,7 @@ mod tests {
                     (
                         "budget",
                         CircuitId([66; 16]),
-                        &["source".into(), "exit".into()],
+                        &[node("source"), node("exit")],
                         65
                     ),
                     1400,
@@ -3863,13 +3908,13 @@ mod tests {
         assert!(
             opens
                 .update_active_budget_for_lease(
-                    ("budget", active_id, &["source".into(), "exit".into()], 65),
+                    ("budget", active_id, &[node("source"), node("exit")], 65),
                     1400,
                     1400,
                     CapacityVector {
                         edges: vec![CapacityEdge {
-                            from: "source".into(),
-                            to: "exit".into(),
+                            from: node("source"),
+                            to: node("exit"),
                             capacity: 1300,
                             generation: 1,
                         }],
@@ -3887,8 +3932,8 @@ mod tests {
                     1400,
                     CapacityVector {
                         edges: vec![CapacityEdge {
-                            from: "source".into(),
-                            to: "other".into(),
+                            from: node("source"),
+                            to: node("other"),
                             capacity: 1200,
                             generation: 2,
                         }],
@@ -3910,7 +3955,7 @@ mod tests {
     async fn circuit_open_commit_rejects_stale_and_merges_capacity_vectors() {
         let identity = crate::reconcile::CircuitIdentity {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 70,
         };
         let path = identity.ordered_path.clone();
@@ -3933,8 +3978,8 @@ mod tests {
         };
         let edge = |capacity, generation| CapacityVector {
             edges: vec![CapacityEdge {
-                from: "source".into(),
-                to: "exit".into(),
+                from: node("source"),
+                to: node("exit"),
                 capacity,
                 generation,
             }],
@@ -3991,8 +4036,8 @@ mod tests {
                 link_instance: 70,
                 capacity_vector: CapacityVector {
                     edges: vec![CapacityEdge {
-                        from: "wrong".into(),
-                        to: "exit".into(),
+                        from: node("wrong"),
+                        to: node("exit"),
                         capacity: 1200,
                         generation: 1,
                     }],
@@ -4194,7 +4239,7 @@ mod tests {
                 old_id,
                 chacha20poly1305::Key::from([78; 32]),
                 70,
-                (vec!["source".into(), "exit".into()], 1200),
+                (vec![node("source"), node("exit")], 1200),
             )
             .await;
         let attempt = replacement
@@ -4225,7 +4270,7 @@ mod tests {
             .commit_if_current(
                 &attempt,
                 chacha20poly1305::Key::from([79; 32]),
-                vec!["source".into(), "exit".into()],
+                vec![node("source"), node("exit")],
                 1200,
             )
             .await
@@ -4239,7 +4284,7 @@ mod tests {
                 CircuitId([80; 16]),
                 chacha20poly1305::Key::from([80; 32]),
                 80,
-                (vec!["source".into()], 1200),
+                (vec![node("source")], 1200),
             )
             .await;
         assert_eq!(single.update_active_link_capacity(80, 1000, 1).await, 0);
@@ -4273,6 +4318,8 @@ mod path_mtu_tests {
     use crate::link::LinkError;
     #[cfg(target_os = "linux")]
     use crate::platform;
+    #[cfg(target_os = "linux")]
+    use crate::test_support::{node, verifying_key};
     use crate::{config, crypto, identity};
     use std::sync::{
         Arc,
@@ -4806,31 +4853,26 @@ mod path_mtu_tests {
     async fn topology_application_fans_out_refreshed_lsas_without_changing_generation() {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let key = identity::generate();
-        let origin = identity::node_id(&key.verifying_key());
+        let origin = identity::NodeId::of(&key.verifying_key());
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs()
             + 60;
         let neighbors = vec![crate::topology::LinkMetric {
-            node: identity::node_id(&identity::generate().verifying_key()),
+            node: identity::NodeId::of(&identity::generate().verifying_key()),
             cost: 5,
             inner_mtu: 1200,
         }];
         let first = crate::topology::LinkStateAdvertisement::new(
-            origin.clone(),
+            origin,
             &key,
             1,
             expires_at,
             neighbors.clone(),
         );
-        let refreshed = crate::topology::LinkStateAdvertisement::new(
-            origin.clone(),
-            &key,
-            2,
-            expires_at,
-            neighbors,
-        );
+        let refreshed =
+            crate::topology::LinkStateAdvertisement::new(origin, &key, 2, expires_at, neighbors);
         let topology = Arc::new(tokio::sync::RwLock::new(
             crate::topology::Topology::default(),
         ));
@@ -5055,7 +5097,7 @@ mod path_mtu_tests {
                 circuit_id,
                 circuit_key,
                 server_link.instance(),
-                (vec!["source".into(), "exit".into()], 1200),
+                (vec![node("source"), node("exit")], 1200),
             )
             .await;
         let authorization_waiter = circuit_opens
@@ -5100,7 +5142,7 @@ mod path_mtu_tests {
             relay_labels: Default::default(),
             sessions: sessions.clone(),
             circuit_router: Arc::new(crate::circuit::Router::new(
-                "receiver",
+                crate::test_support::node("receiver"),
                 crate::policy::TransitPolicy::new(false, std::collections::HashMap::new()),
                 Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             )),
@@ -5289,19 +5331,14 @@ mod path_mtu_tests {
     async fn topology_application_fans_out_only_new_valid_advertisements() {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let key = identity::generate();
-        let origin = identity::node_id(&key.verifying_key());
+        let origin = identity::NodeId::of(&key.verifying_key());
         let expires_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs()
             + 60;
-        let valid = crate::topology::LinkStateAdvertisement::new(
-            origin.clone(),
-            &key,
-            1,
-            expires_at,
-            Vec::new(),
-        );
+        let valid =
+            crate::topology::LinkStateAdvertisement::new(origin, &key, 1, expires_at, Vec::new());
         let topology = Arc::new(tokio::sync::RwLock::new(
             crate::topology::Topology::default(),
         ));
@@ -5313,19 +5350,13 @@ mod path_mtu_tests {
         assert!(replay.fanout.is_empty());
         assert!(!replay.generation_changed);
 
-        let expired =
-            crate::topology::LinkStateAdvertisement::new(origin.clone(), &key, 2, 0, Vec::new());
+        let expired = crate::topology::LinkStateAdvertisement::new(origin, &key, 2, 0, Vec::new());
         let expired_result = apply_topology(&link, vec![expired], &topology).await;
         assert!(expired_result.fanout.is_empty());
         assert!(!expired_result.generation_changed);
 
-        let refreshed = crate::topology::LinkStateAdvertisement::new(
-            origin.clone(),
-            &key,
-            2,
-            expires_at,
-            Vec::new(),
-        );
+        let refreshed =
+            crate::topology::LinkStateAdvertisement::new(origin, &key, 2, expires_at, Vec::new());
         let refreshed = apply_topology_snapshot(&link, vec![refreshed], &topology)
             .await
             .unwrap();
@@ -5333,7 +5364,7 @@ mod path_mtu_tests {
         assert!(!refreshed.generation_changed);
         assert_eq!(topology.read().await.generation(), generation);
         let identity_mismatch = crate::topology::LinkStateAdvertisement::new(
-            "00".repeat(16),
+            crate::identity::NodeId::from_bytes([0; 16]),
             &key,
             3,
             expires_at,
@@ -5498,7 +5529,7 @@ mod path_mtu_tests {
         });
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let source_policy = SourceAddressPolicy::from_bindings(
-            vec![("10.64.0.2/32".parse().unwrap(), "other".into())],
+            vec![("10.64.0.2/32".parse().unwrap(), verifying_key("other"))],
             metrics.clone(),
         );
         spawn_tun_link(

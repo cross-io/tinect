@@ -3,6 +3,7 @@
 use super::LinkRegistry;
 use crate::{
     dataplane::{CircuitOpenManager, SessionManager},
+    identity::NodeId,
     link::{LinkDirectory, LinkRef},
     return_path::ReturnFlowTable,
 };
@@ -18,7 +19,7 @@ pub struct CircuitRuntime {
 }
 
 impl LinkDirectory for LinkRegistry {
-    fn by_peer(&self, peer_identity: &str) -> Option<LinkRef> {
+    fn by_peer(&self, peer_identity: NodeId) -> Option<LinkRef> {
         self.lock()
             .values()
             .find(|link| link.peer_identity == peer_identity)

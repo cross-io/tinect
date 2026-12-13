@@ -249,11 +249,14 @@ mod tests {
         let supervisor = DaemonSupervisor::default();
         let recording = Arc::new(crate::test_support::TestLink::new(
             "recording",
-            "recording-identity",
+            crate::test_support::node("recording-identity"),
             1,
         ));
         assert_eq!(recording.peer_name(), "recording");
-        assert_eq!(recording.peer_identity(), "recording-identity");
+        assert_eq!(
+            recording.peer_identity(),
+            crate::test_support::node("recording-identity")
+        );
         assert_eq!(recording.instance(), 1);
         assert!(recording.is_healthy());
         recording

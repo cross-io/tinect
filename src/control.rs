@@ -838,7 +838,7 @@ mod tests {
     #[test]
     fn reliable_topology_messages_round_trip_and_enforce_chunk_bounds() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[6; 32]);
-        let origin = crate::identity::node_id(&key.verifying_key());
+        let origin = crate::identity::NodeId::of(&key.verifying_key());
         let advertisement = LinkStateAdvertisement::new(origin, &key, 7, 100, vec![]);
         let message = ControlMessage::TopologySync {
             mode: TopologySyncMode::Snapshot,
@@ -898,7 +898,7 @@ mod tests {
     #[test]
     fn control_codecs_reject_invalid_kinds_bounds_and_signatures() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
-        let origin = crate::identity::node_id(&key.verifying_key());
+        let origin = crate::identity::NodeId::of(&key.verifying_key());
         let advertisement = LinkStateAdvertisement::new(origin, &key, 1, 100, vec![]);
         let topology = ControlMessage::TopologySync {
             mode: TopologySyncMode::Snapshot,

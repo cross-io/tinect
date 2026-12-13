@@ -1,12 +1,13 @@
 use super::*;
 use crate::observability::Observability;
 use crate::status;
+use crate::test_support::node;
 use crate::topology::Topology;
 
 fn identity(destination: &str, hop: u64) -> crate::reconcile::CircuitIdentity {
     crate::reconcile::CircuitIdentity {
         destination: destination.into(),
-        ordered_path: vec!["source".into(), destination.into()],
+        ordered_path: vec![node("source"), node(destination)],
         first_hop_link_instance: hop,
     }
 }
@@ -103,7 +104,7 @@ async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
             crate::circuit::CircuitId([21; 16]),
             chacha20poly1305::Key::from([21; 32]),
             7,
-            (vec!["source".into(), "exit".into()], 1200),
+            (vec![node("source"), node("exit")], 1200),
         )
         .await;
     let first = opens
@@ -118,7 +119,7 @@ async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
             crate::circuit::CircuitId([22; 16]),
             chacha20poly1305::Key::from([22; 32]),
             7,
-            (vec!["source".into(), "exit".into()], 1200),
+            (vec![node("source"), node("exit")], 1200),
         )
         .await;
     let replacement = opens
@@ -167,7 +168,7 @@ async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
             circuit_id,
             chacha20poly1305::Key::from([25; 32]),
             25,
-            (vec!["source".into(), "exit".into()], 1200),
+            (vec![node("source"), node("exit")], 1200),
         )
         .await;
     let active = runtime
@@ -232,7 +233,7 @@ async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
             circuit_id,
             chacha20poly1305::Key::from([27; 32]),
             999,
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     assert!(
@@ -287,7 +288,7 @@ async fn expired_renewal_grace_performs_complete_local_revoke() {
             circuit_id,
             circuit_key,
             23,
-            (vec!["source".into(), "exit".into()], 1200),
+            (vec![node("source"), node("exit")], 1200),
         )
         .await;
     runtime
@@ -374,7 +375,7 @@ fn nonretryable_rejection_wait_clears_on_path_change_or_expiry() {
 fn desired_resolution_reports_ready_or_cooling_down_candidates() {
     let path = crate::reconcile::ResolvedPath {
         destination: "exit".into(),
-        ordered_path: vec!["source".into(), "exit".into()],
+        ordered_path: vec![node("source"), node("exit")],
         first_hop_link_instance: 4,
         candidate_rank: 0,
         verified_inner_mtu: 1200,
@@ -483,7 +484,7 @@ async fn renewal_rejects_missing_active_state_peer_and_link() {
             crate::circuit::CircuitId([9; 16]),
             chacha20poly1305::Key::from([9; 32]),
             99,
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     assert!(!renew_active_circuit_once(&config, "exit", &links, &opens, &key).await);
@@ -584,7 +585,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
             circuit_id,
             chacha20poly1305::Key::from([32; 32]),
             source_link.instance(),
-            (vec!["source".into(), "destination".into()], 1200),
+            (vec![node("source"), node("destination")], 1200),
         )
         .await;
 
@@ -930,7 +931,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
             crate::circuit::CircuitId([10; 16]),
             chacha20poly1305::Key::from([10; 32]),
             10,
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     runtime.circuits.opens.bump_config_generation();
@@ -963,7 +964,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
             crate::circuit::CircuitId([11; 16]),
             chacha20poly1305::Key::from([11; 32]),
             11,
-            (vec!["a".into(), "removed".into()], 1200),
+            (vec![node("a"), node("removed")], 1200),
         )
         .await;
     open_configured_circuits(&removed_context).await.unwrap();
@@ -1043,7 +1044,7 @@ async fn desired_resolution_marks_a_candidate_ready_or_reports_cooldown() {
     let pair = crate::test_support::link_pair().await;
     let path = crate::reconcile::ResolvedPath {
         destination: "exit".into(),
-        ordered_path: vec!["source".into(), "exit".into()],
+        ordered_path: vec![node("source"), node("exit")],
         first_hop_link_instance: pair.server_link.instance(),
         candidate_rank: 0,
         verified_inner_mtu: 1200,
@@ -1112,7 +1113,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
         &runtime.state,
         &config,
         "missing",
-        &["a".into(), "missing".into()],
+        &[node("a"), node("missing")],
         MigrationState::MigrationOverdue,
         Some(9),
         Some("ignored".into()),
@@ -1134,7 +1135,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
         &runtime.state,
         &config,
         "exit",
-        &["a".into(), "exit".into()],
+        &[node("a"), node("exit")],
         MigrationState::MigrationPending,
         Some(7),
         Some("boom".into()),
@@ -1150,7 +1151,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
     assert_eq!(circuit.migration_state, MigrationState::MigrationPending);
     assert_eq!(
         circuit.preferred_path,
-        vec!["a".to_string(), "exit".to_string()]
+        vec![node("a").to_string(), node("exit").to_string()]
     );
     assert_eq!(circuit.migration_started_at, Some(7));
     assert_eq!(circuit.migration_last_error.as_deref(), Some("boom"));
@@ -1198,7 +1199,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
             circuit_id,
             circuit_key,
             pair.server_link.instance(),
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     runtime
@@ -1292,7 +1293,7 @@ async fn renewal_without_a_configured_peer_keeps_the_lease() {
             crate::circuit::CircuitId([8; 16]),
             chacha20poly1305::Key::from([8; 32]),
             8,
-            (vec!["a".into(), "ghost".into()], 1200),
+            (vec![node("a"), node("ghost")], 1200),
         )
         .await;
     // A vanished peer entry fails the renewal but must not withdraw the
@@ -1322,7 +1323,7 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
             circuit_id,
             chacha20poly1305::Key::from([42; 32]),
             pair.server_link.instance(),
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     pair.server_link.close("renewal send failure test");
@@ -1491,7 +1492,7 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
             crate::circuit::CircuitId([43; 16]),
             chacha20poly1305::Key::from([43; 32]),
             999,
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     let active = runtime
@@ -1547,7 +1548,7 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
             crate::circuit::CircuitId([45; 16]),
             chacha20poly1305::Key::from([45; 32]),
             pair.server_link.instance(),
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
 
@@ -1647,7 +1648,7 @@ async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
             crate::circuit::CircuitId([12; 16]),
             chacha20poly1305::Key::from([12; 32]),
             999,
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     open_configured_circuits(&context).await.unwrap();
@@ -1836,7 +1837,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         vec![vec!["a", "exit"]],
     );
     let relay_name = "relay";
-    let relay_identity = identity::node_id(&candidate_pair.client_key.verifying_key());
+    let relay_identity = identity::NodeId::of(&candidate_pair.client_key.verifying_key());
     let exit_identity = config.peer_identity("exit").unwrap();
     config.peers.insert(
         relay_name.into(),
@@ -1873,12 +1874,12 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .await
         .apply(
             crate::topology::LinkStateAdvertisement::new(
-                relay_identity.clone(),
+                relay_identity,
                 &candidate_pair.client_key,
                 1,
                 crate::daemon::support::unix_now().saturating_add(60),
                 vec![crate::topology::LinkMetric {
-                    node: exit_identity.clone(),
+                    node: exit_identity,
                     cost: 1,
                     inner_mtu: 1200,
                 }],
@@ -1895,7 +1896,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
             crate::circuit::CircuitId([15; 16]),
             chacha20poly1305::Key::from([15; 32]),
             active_pair.server_link.instance(),
-            (vec![local_identity.clone(), exit_identity.clone()], 1200),
+            (vec![local_identity, exit_identity], 1200),
         )
         .await;
     let active = runtime
@@ -2365,9 +2366,9 @@ struct MigrationHarness {
     active_pair: crate::test_support::LinkPair,
     candidate_pair: crate::test_support::LinkPair,
     runtime: Runtime,
-    local_identity: String,
-    relay_identity: String,
-    exit_identity: String,
+    local_identity: NodeId,
+    relay_identity: NodeId,
+    exit_identity: NodeId,
     exit_public: String,
 }
 
@@ -2400,7 +2401,7 @@ async fn migration_harness(
     candidate_pair
         .server_link
         .mark_topology_snapshot_acknowledged();
-    let relay_identity = identity::node_id(&candidate_pair.client_key.verifying_key());
+    let relay_identity = identity::NodeId::of(&candidate_pair.client_key.verifying_key());
     let exit_identity = config.peer_identity("exit").unwrap();
     let exit_public = config.peers["exit"].public_key.clone();
     let local_identity = config.local_identity().unwrap();
@@ -2429,12 +2430,12 @@ async fn advertise_relay(harness: &MigrationHarness, sequence: u64) {
         .await
         .apply(
             crate::topology::LinkStateAdvertisement::new(
-                harness.relay_identity.clone(),
+                harness.relay_identity,
                 &harness.candidate_pair.client_key,
                 sequence,
                 unix_now().saturating_add(60),
                 vec![crate::topology::LinkMetric {
-                    node: harness.exit_identity.clone(),
+                    node: harness.exit_identity,
                     cost: 1,
                     inner_mtu: 1200,
                 }],
@@ -2457,13 +2458,7 @@ async fn activate_direct_circuit(
             crate::circuit::CircuitId([marker; 16]),
             chacha20poly1305::Key::from([marker; 32]),
             harness.active_pair.server_link.instance(),
-            (
-                vec![
-                    harness.local_identity.clone(),
-                    harness.exit_identity.clone(),
-                ],
-                1200,
-            ),
+            (vec![harness.local_identity, harness.exit_identity], 1200),
         )
         .await;
     harness
@@ -2547,7 +2542,7 @@ async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
             circuit_id,
             chacha20poly1305::Key::from([51; 32]),
             pair.server_link.instance(),
-            (vec!["a".into(), "exit".into()], 1200),
+            (vec![node("a"), node("exit")], 1200),
         )
         .await;
     let active = runtime
@@ -3211,9 +3206,9 @@ async fn worker_migrates_to_a_preferred_path_once_topology_marks_it_ready() {
     assert_eq!(
         migrated.path,
         vec![
-            harness.local_identity.clone(),
-            harness.relay_identity.clone(),
-            harness.exit_identity.clone()
+            harness.local_identity,
+            harness.relay_identity,
+            harness.exit_identity
         ]
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -3307,13 +3302,7 @@ async fn migration_open_ack_timeout_marks_overdue_and_retains_old_lease() {
             crate::circuit::CircuitId([59; 16]),
             chacha20poly1305::Key::from([59; 32]),
             harness.active_pair.server_link.instance(),
-            (
-                vec![
-                    harness.local_identity.clone(),
-                    harness.exit_identity.clone(),
-                ],
-                1200,
-            ),
+            (vec![harness.local_identity, harness.exit_identity], 1200),
         )
         .await;
     for _ in 0..10 {
@@ -3445,9 +3434,9 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
     let resolve_opens = opens.clone();
     let resolve_public = harness.exit_public.clone();
     let resolve_topology = harness.runtime.topology.clone();
-    let relay_identity = harness.relay_identity.clone();
+    let relay_identity = harness.relay_identity;
     let relay_key = harness.candidate_pair.client_key.clone();
-    let exit_identity = harness.exit_identity.clone();
+    let exit_identity = harness.exit_identity;
     let resolve_driver = tokio::spawn(async move {
         let mut sequence = 1_u64;
         loop {
@@ -3464,12 +3453,12 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
                         .await
                         .apply(
                             crate::topology::LinkStateAdvertisement::new(
-                                relay_identity.clone(),
+                                relay_identity,
                                 &relay_key,
                                 sequence,
                                 unix_now().saturating_add(60),
                                 vec![crate::topology::LinkMetric {
-                                    node: exit_identity.clone(),
+                                    node: exit_identity,
                                     cost: 1,
                                     inner_mtu: 1200,
                                 }],
@@ -3816,7 +3805,7 @@ fn circuit_open_retry_is_bounded_and_destination_jittered() {
 fn candidate_failure_quarantine_is_bounded_and_expires() {
     let identity = crate::reconcile::CircuitIdentity {
         destination: "exit".into(),
-        ordered_path: vec!["source".into(), "relay".into(), "exit".into()],
+        ordered_path: vec![node("source"), node("relay"), node("exit")],
         first_hop_link_instance: 9,
     };
     let mut failures = HashMap::new();
@@ -3836,7 +3825,7 @@ fn nonretryable_rejection_waits_only_for_the_same_circuit_identity() {
     let now = Instant::now();
     let identity = crate::reconcile::CircuitIdentity {
         destination: "exit".into(),
-        ordered_path: vec!["source".into(), "exit".into()],
+        ordered_path: vec![node("source"), node("exit")],
         first_hop_link_instance: 7,
     };
     let mut rejection = Some((identity.clone(), now + std::time::Duration::from_secs(3)));
@@ -3928,7 +3917,7 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
             circuit_id,
             circuit_key,
             61,
-            (vec!["source".into(), "exit".into()], 1200),
+            (vec![node("source"), node("exit")], 1200),
         )
         .await;
     runtime
@@ -4031,7 +4020,7 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
         &state,
         &config,
         "exit",
-        &["unknown".into()],
+        &[node("unknown")],
         MigrationState::MigrationOverdue,
         Some(123),
         Some("failed".into()),
@@ -4041,7 +4030,7 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
         let daemon = state.read().await;
         let circuit = &daemon.status.circuits[0];
         assert_eq!(circuit.migration_state, MigrationState::MigrationOverdue);
-        assert_eq!(circuit.preferred_path, vec!["unknown"]);
+        assert_eq!(circuit.preferred_path, vec![node("unknown").to_string()]);
         assert_eq!(circuit.preferred_path_names, vec![None]);
         assert_eq!(circuit.migration_started_at, Some(123));
         assert_eq!(circuit.migration_last_error.as_deref(), Some("failed"));
@@ -4050,7 +4039,7 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
     let opens = dataplane::CircuitOpenManager::default();
     let identity = crate::reconcile::CircuitIdentity {
         destination: "exit".into(),
-        ordered_path: vec!["source".into(), "exit".into()],
+        ordered_path: vec![node("source"), node("exit")],
         first_hop_link_instance: 62,
     };
     assert!(matches!(

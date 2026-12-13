@@ -6,7 +6,7 @@
 //! being able to replace it or pair it with another tag.
 use crate::{
     crypto::{self, ReplayWindow},
-    identity::node_id_bytes,
+    identity::NodeId,
 };
 use chacha20poly1305::{
     ChaCha20Poly1305, Key, KeyInit, Nonce,
@@ -124,8 +124,8 @@ pub enum PhysicalError {
 pub struct PhysicalSession {
     send_cipher: ChaCha20Poly1305,
     receive_cipher: ChaCha20Poly1305,
-    local_id: [u8; 16],
-    peer_id: [u8; 16],
+    local_id: NodeId,
+    peer_id: NodeId,
     link_nonce: [u8; 32],
     direction: u8,
     receive_direction: u8,
@@ -143,8 +143,8 @@ impl PhysicalSession {
             .try_into()
             .map_err(|_| PhysicalError::Encoding("link nonce must be 32 bytes".into()))?;
         let local_public = local.verifying_key();
-        let local_id = node_id_bytes(&local_public);
-        let peer_id = node_id_bytes(peer);
+        let local_id = NodeId::of(&local_public);
+        let peer_id = NodeId::of(peer);
         let shared = crypto::private_x25519(local).diffie_hellman(
             &crypto::public_x25519(peer).map_err(|e| PhysicalError::Encoding(e.to_string()))?,
         );
@@ -436,11 +436,11 @@ impl PhysicalSession {
         aad.extend_from_slice(extra);
         aad.extend_from_slice(ciphertext);
         if direction == self.direction {
-            aad.extend_from_slice(&self.local_id);
-            aad.extend_from_slice(&self.peer_id);
+            aad.extend_from_slice(self.local_id.as_bytes());
+            aad.extend_from_slice(self.peer_id.as_bytes());
         } else {
-            aad.extend_from_slice(&self.peer_id);
-            aad.extend_from_slice(&self.local_id);
+            aad.extend_from_slice(self.peer_id.as_bytes());
+            aad.extend_from_slice(self.local_id.as_bytes());
         }
         aad.extend_from_slice(&self.link_nonce);
         aad.push(direction);

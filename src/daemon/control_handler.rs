@@ -899,21 +899,16 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             if let Err(error) =
                                 send_control_with_admission_retry(next.as_ref(), message).await
                             {
-                                if let Some((upstream, previous)) =
-                                    router.upstream(link.instance(), circuit_id)
-                                {
-                                    router.abort_relay(upstream, link.instance());
-                                    let broken = ControlMessage::circuit_broken(
-                                        identity.as_ref(),
-                                        circuit_id,
-                                        CircuitBrokenReason::RelayFailure.into(),
-                                    );
-                                    let _ = send_control_with_admission_retry(
-                                        previous.as_ref(),
-                                        &broken,
-                                    )
-                                    .await;
-                                }
+                                // RENEW arrived from the previous hop, so the
+                                // failure feedback goes straight back on `link`.
+                                router.abort_relay(key, next.instance());
+                                let broken = ControlMessage::circuit_broken(
+                                    identity.as_ref(),
+                                    circuit_id,
+                                    CircuitBrokenReason::RelayFailure.into(),
+                                );
+                                let _ =
+                                    send_control_with_admission_retry(link.as_ref(), &broken).await;
                                 tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit RENEW relay failed");
                             }
                         }

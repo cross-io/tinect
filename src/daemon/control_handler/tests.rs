@@ -2222,6 +2222,20 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .send_control(&ControlMessage::circuit_renew(&client_key, x3, 1))
         .await
         .unwrap();
+    assert!(matches!(
+        recv_control_with_timeout(&client_link).await,
+        ControlMessage::CircuitBroken {
+            circuit_id,
+            reason_code,
+            ..
+        } if circuit_id == x3
+            && reason_code == u16::from(CircuitBrokenReason::RelayFailure)
+    ));
+    assert!(
+        router
+            .upstream(server_downstream_link.instance(), x3)
+            .is_none()
+    );
 
     // A fresh OPEN whose next hop is dead is rejected as retryable.
     let x4 = crate::circuit::CircuitId([147; 16]);
@@ -3805,7 +3819,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
 }
 
 #[tokio::test]
-async fn control_handler_drops_renewal_when_relay_forward_fails() {
+async fn control_handler_breaks_circuit_when_renewal_relay_forward_fails() {
     init_tracing();
     let harness = ThreeNodeHarness::new().await;
     harness.spawn_handler(&harness.server_client_link);
@@ -3852,18 +3866,18 @@ async fn control_handler_drops_renewal_when_relay_forward_fails() {
         ))
         .await
         .unwrap();
-    // The failed forward must not fabricate a RENEW acknowledgement
-    // toward the source: its waiter only accepts the exact counter it
-    // asked for, so nothing arrives at all.
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            harness.client_link.recv_control(),
-        )
-        .await
-        .is_err(),
-        "failed RENEW relay must not acknowledge the source"
-    );
+    // The failed forward never fabricates a RENEW acknowledgement: the
+    // relay tears its binding down and reports the break to the source.
+    assert!(matches!(
+        recv_control_with_timeout(&harness.client_link).await,
+        ControlMessage::CircuitBroken {
+            circuit_id: broken,
+            reason_code,
+            ..
+        } if broken == circuit_id
+            && reason_code == u16::from(CircuitBrokenReason::RelayFailure)
+    ));
+    harness.wait_relay_binding_aborted(circuit_id).await;
     harness.shutdown().await;
 }
 

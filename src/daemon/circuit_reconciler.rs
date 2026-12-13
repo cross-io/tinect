@@ -82,6 +82,36 @@ pub(crate) async fn start(
         })
         .await;
 }
+/// Serve the data plane's ensure requests until the daemon stops. Each
+/// destination claims its worker slot and runs its own OPEN worker.
+pub(crate) async fn serve_ensure_requests(context: CircuitReconcileContext) {
+    let opens = context.circuits.opens.clone();
+    let cancellation = context.supervisor.token();
+    loop {
+        let destinations = tokio::select! {
+            _ = cancellation.cancelled() => return,
+            destinations = opens.wait_for_ensure_requests() => destinations,
+        };
+        for destination in destinations {
+            let Some(worker_claim) = opens.claim_worker(&destination) else {
+                continue;
+            };
+            // Run each destination's ensure independently.
+            // open_configured_circuit is a long-lived worker (it only returns
+            // once the circuit is live or the destination is withdrawn), so a
+            // serial loop would let one unreachable destination starve every
+            // later recovery request.
+            let worker_context = context.clone();
+            context.supervisor.spawn_background(async move {
+                if let Err(error) = open_configured_circuit(&worker_context, &destination).await {
+                    tracing::warn!(%destination, %error, "Circuit ensure request failed");
+                }
+                drop(worker_claim);
+            });
+        }
+    }
+}
+
 pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) -> Result<()> {
     let runtime_config = &context.config;
     let links = &context.links;

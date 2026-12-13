@@ -12,6 +12,7 @@ pub(crate) mod link_lifecycle;
 pub(crate) mod network_lifecycle;
 pub(crate) mod path_resolution;
 pub(crate) mod physical_dispatch;
+mod route_refresh;
 pub(crate) mod route_snapshot;
 pub(crate) mod runtime;
 mod status_refresh;

@@ -11,6 +11,7 @@ use crate::{
     link::{LinkDirectory, LinkRef},
     return_path::ReturnFlowTable,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Groups Circuit dependencies for composition without merging their locks or
 /// hot paths into one manager or state machine.
@@ -44,6 +45,31 @@ impl CircuitRuntime {
         self.sessions.remove_circuit(link_instance, circuit_id);
         self.return_flows.remove_circuit(link_instance, circuit_id);
         self.circuit_dns.remove_circuit(link_instance, circuit_id);
+    }
+
+    /// Reclaim each binding when its lease expires until `cancellation`.
+    /// The worker sleeps only until the nearest binding deadline (or a new
+    /// earlier deadline notification); it never periodically scans every
+    /// circuit.
+    pub async fn expire_leases(&self, router: &Router, cancellation: CancellationToken) {
+        loop {
+            let Some(deadline) = router.next_lease_deadline() else {
+                tokio::select! {
+                    _ = cancellation.cancelled() => return,
+                    _ = router.wait_for_lease_change() => continue,
+                }
+            };
+            tokio::select! {
+                _ = cancellation.cancelled() => return,
+                _ = router.wait_for_lease_change() => continue,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    for key in router.expire_due_bindings(std::time::Instant::now()) {
+                        self.release_circuit(key.incoming, key.circuit);
+                        tracing::info!(circuit_id = ?key.circuit, link_instance = key.incoming, "circuit lease expired and state was reclaimed");
+                    }
+                }
+            }
+        }
     }
 }
 

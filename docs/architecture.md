@@ -94,9 +94,9 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   commits, preserving kernel route flags and never replaying completed rollback debt. Failed cleanup
   retains its owner and TUN and retries with bounded backoff until recovery succeeds, rather than
   dropping the ledger on daemon exit. The status listener binds before network setup, uses a
-  nonblocking liveness probe, and uses a device/inode ownership guard. The application still holds Router,
-  FakeIP runtime, and network resources separately after startup, so runtime ownership is not yet
-  fully unified.
+  nonblocking liveness probe, and uses a device/inode ownership guard. `application::RunningDaemon`
+  owns the supervisor, the runtime and the `NetworkResources` ledger; startup records each
+  resource there as it is acquired, so a startup failure and a normal stop share one teardown.
 - `status`, `observability`: Provide bounded PCAP capture, status snapshots, the Unix management
   socket, loopback metrics, and counters. They do not make routing or admission decisions.
 - `crates/tinect-fake-tcp`: Implements Fake-TCP packet encapsulation without I/O. It provides a
@@ -165,9 +165,10 @@ to cover the situation. Instantaneous Renew failure will not interrupt the activ
    configuration authorization change, `CircuitBroken` or lease expiry must revoke local sending
    qualifications, and renewal/lease will take care of the situation when feedback is lost.
 5. The stopping sequence is to close the registered Link, cancel and wait for the daemon
-   top-level task, and then clean up the network resources and status socket according to the
-   actual ownership of `NetworkResources`; the remote CLOSE is a best-effort transmission and
-   cannot be a precondition for local recycling.
+   top-level task, run `pre_down` if `post_up` was attempted, and then clean up the network
+   resources according to the actual ownership of `NetworkResources`; the remote CLOSE is a
+   best-effort transmission and cannot be a precondition for local recycling. A startup failure
+   releases whatever it acquired through the same sequence.
 
 ## Safety and Invariants
 

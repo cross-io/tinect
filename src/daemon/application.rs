@@ -380,7 +380,6 @@ impl RunningDaemon {
             device,
             route_snapshot,
             runtime.links.snapshot(),
-            services.identity.clone(),
             egress,
             runtime.observability.clone(),
             dataplane::InboundDispatch {

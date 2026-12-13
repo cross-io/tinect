@@ -479,7 +479,6 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         device.clone(),
         snapshot,
         vec![client_link.clone()],
-        identity.clone(),
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
@@ -585,14 +584,12 @@ struct SenderWorkerFixture {
     worker: tokio::task::JoinHandle<()>,
 }
 
-fn spawn_sender_worker(source: &Arc<SigningKey>, healthy: bool) -> SenderWorkerFixture {
+fn spawn_sender_worker(healthy: bool) -> SenderWorkerFixture {
     let (tx, rx) = mpsc::channel(64);
     let metrics = Arc::new(Observability::new(0));
     let supervisor = DaemonSupervisor::default();
     let worker = tokio::spawn(run_secure_sender_worker(
         rx,
-        source.clone(),
-        SessionManager::default(),
         CircuitOpenManager::default(),
         CancellationToken::new(),
         metrics.clone(),
@@ -682,7 +679,7 @@ async fn secure_sender_drops_frames_on_admission_rejection_without_failing_route
     let source = Arc::new(identity::generate());
     let circuit_id = CircuitId([231; 16]);
     let data_key = chacha20poly1305::Key::from([232; 32]);
-    let fixture = spawn_sender_worker(&source, false);
+    let fixture = spawn_sender_worker(false);
     let link = Arc::new(
         TestLink::new(
             "test-exit",
@@ -757,7 +754,7 @@ async fn secure_sender_rechecks_send_gate_before_every_carrier_attempt() {
     let source = Arc::new(identity::generate());
     let circuit_id = CircuitId([233; 16]);
     let data_key = chacha20poly1305::Key::from([234; 32]);
-    let fixture = spawn_sender_worker(&source, false);
+    let fixture = spawn_sender_worker(false);
     let (mut payloads, reader) =
         spawn_decrypted_payload_reader(server_link, circuit_id, &source, data_key);
 
@@ -851,10 +848,9 @@ async fn secure_sender_rechecks_send_gate_before_every_carrier_attempt() {
 async fn secure_sender_health_reset_timer_does_not_revive_a_closed_link() {
     crate::circuit::backdate_monotonic_epoch();
     let (client_link, _server_link, client_endpoint, server_endpoint) = connected_links().await;
-    let source = Arc::new(identity::generate());
     let circuit_id = CircuitId([235; 16]);
     let data_key = chacha20poly1305::Key::from([236; 32]);
-    let fixture = spawn_sender_worker(&source, true);
+    let fixture = spawn_sender_worker(true);
 
     client_link.close("health reset timer test");
     tokio::time::timeout(Duration::from_secs(2), client_link.wait_closed())
@@ -1661,7 +1657,6 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
         device.clone(),
         snapshot,
         vec![client_link.clone()],
-        identity.clone(),
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
@@ -2049,7 +2044,6 @@ async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
         // The snapshot carries no bindings, so the old initial-link set was
         // empty as well.
         Vec::new(),
-        identity.clone(),
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
@@ -2341,7 +2335,6 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         device_a.clone(),
         snapshot,
         vec![client_link.clone()],
-        identity_a,
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics_a.clone()),
             source_policy: SourceAddressPolicy::default(),

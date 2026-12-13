@@ -64,7 +64,11 @@ pub use packet::{
     set_packet_dscp,
 };
 pub use relay::{RelayError, relay_once};
-use transmit::DirectFlows;
+#[cfg(test)]
+use transmit::{
+    QueuedSecurePacket, is_transient_datagram_backpressure, run_secure_sender_worker,
+    set_binding_health,
+};
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
@@ -1030,187 +1034,6 @@ pub fn spawn_tun_link(
     });
 }
 
-/// Bidirectional TUN bridge for multiple imported routes and exits.
-///
-/// The outbound side performs longest-prefix selection and per-packet health
-/// selection;
-/// inbound workers are one-per-link and decrypt packets at the final node.
-/// Relays continue to see only the opaque frame and local circuit label.
-/// Outbound queue item. Fields are the minimum the sender worker needs so the
-/// TUN reader does not clone a full `SecureRoute` on every packet.
-struct QueuedSecurePacket {
-    packet: Vec<u8>,
-    exit: String,
-    circuit_id: CircuitId,
-    data_key: chacha20poly1305::Key,
-    link: LinkRef,
-    healthy: Arc<std::sync::atomic::AtomicBool>,
-    lease_epoch: u64,
-    send_gate: Arc<std::sync::atomic::AtomicBool>,
-    send_budget: Arc<AtomicUsize>,
-}
-
-fn set_binding_health(
-    healthy: &AtomicBool,
-    next: bool,
-    circuit_opens: &CircuitOpenManager,
-) -> bool {
-    let changed = healthy.swap(next, Ordering::Relaxed) != next;
-    if changed {
-        circuit_opens.request_reconcile();
-    }
-    changed
-}
-
-async fn run_secure_sender_worker(
-    mut receiver: mpsc::Receiver<QueuedSecurePacket>,
-    _identity: Arc<SigningKey>,
-    _sessions: SessionManager,
-    circuit_opens: CircuitOpenManager,
-    cancellation: CancellationToken,
-    metrics: Arc<Observability>,
-    supervisor: DaemonSupervisor,
-) {
-    tracing::info!("secure sender worker started");
-    let mut sender_sessions =
-        HashMap::<(String, u64, CircuitId), (u64, crypto::SenderSession)>::new();
-    while let Some(queued) = tokio::select! {
-        _ = cancellation.cancelled() => return,
-        packet = receiver.recv() => packet,
-    } {
-        let QueuedSecurePacket {
-            packet,
-            exit,
-            circuit_id,
-            data_key,
-            link,
-            healthy,
-            lease_epoch,
-            send_gate,
-            send_budget,
-        } = queued;
-        if let Some(reason) = secure_sender_rejection(
-            send_gate.load(Ordering::Acquire),
-            packet.len(),
-            send_budget.load(Ordering::Acquire),
-        ) {
-            metrics.reject(reason.metric());
-            continue;
-        }
-        // A successful rebuild changes both the lease epoch and circuit id.
-        // Stale queued packets are rejected by the send gate above, so old
-        // sessions can be discarded once the new binding reaches this worker.
-        // This keeps repeated circuit reconstruction from growing the cache
-        // without bound.
-        sender_sessions.retain(|(session_exit, session_epoch, session_circuit), _| {
-            session_exit != &exit
-                || (*session_epoch == lease_epoch && *session_circuit == circuit_id)
-        });
-        let link_instance = link.instance();
-        let session = sender_sessions
-            .entry((exit.clone(), lease_epoch, circuit_id))
-            .or_insert_with(|| {
-                (
-                    link_instance,
-                    crypto::SenderSession::from_key(circuit_id, data_key),
-                )
-            });
-        if session.0 != link_instance {
-            *session = (
-                link_instance,
-                crypto::SenderSession::from_key(circuit_id, data_key),
-            );
-        }
-        let frame = match session.1.encrypt(&packet) {
-            Ok(frame) => Some(frame),
-            Err(error) => {
-                metrics.reject("session:sequence_exhausted");
-                tracing::warn!(%exit, error = %error, "circuit data sequence exhausted");
-                circuit_opens.request_rebuild(&exit);
-                None
-            }
-        };
-        let Some(frame) = frame else {
-            continue;
-        };
-        let mut backpressure_retries = 0;
-        loop {
-            // The packet may have waited in the queue or during a previous
-            // retry while the active path budget was reduced.  Re-read both
-            // gates immediately before every carrier attempt, including the
-            // first attempt after encryption.
-            if let Some(reason) = secure_sender_rejection(
-                send_gate.load(Ordering::Acquire),
-                packet.len(),
-                send_budget.load(Ordering::Acquire),
-            ) {
-                metrics.reject(reason.metric());
-                break;
-            }
-            match link.send_forward(frame) {
-                Ok(()) => {
-                    link.set_healthy(true);
-                    set_binding_health(healthy.as_ref(), link.is_healthy(), &circuit_opens);
-                    break;
-                }
-                Err(LinkError::DatagramTooLarge { .. }) => {
-                    metrics.reject("packet:exceeds_datagram_limit");
-                    break;
-                }
-                Err(LinkError::AdmissionRejected) => {
-                    // Priority/queue admission is local backpressure, not a
-                    // Link failure. Drop this frame and let the next queued
-                    // frame try again without triggering circuit recovery.
-                    metrics.reject("queue:admission_rejected");
-                    break;
-                }
-                Err(error)
-                    if is_transient_datagram_backpressure(&error) && backpressure_retries < 64 =>
-                {
-                    backpressure_retries += 1;
-                    // A full kernel/QUIC transmit queue is normal under load.
-                    // Wait for the sender to make progress instead of marking
-                    // the route unhealthy and forcing circuit reconstruction.
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-                Err(error) => {
-                    link.set_healthy(false);
-                    // Only schedule one cool-down when flipping healthy → unhealthy.
-                    // Sustained send failures must not accumulate timer tasks.
-                    if set_binding_health(healthy.as_ref(), false, &circuit_opens) {
-                        let healthy_reset = healthy.clone();
-                        let reset_opens = circuit_opens.clone();
-                        let reset_link = link.clone();
-                        supervisor.spawn_background(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            // Route snapshots are rebuilt on every health edge.
-                            // Restoring only the old snapshot's binding would
-                            // leave newly built bindings unhealthy forever.
-                            // A disconnected Link must remain unhealthy: this
-                            // timer belongs to the old instance and must not
-                            // revive a path while reconnect is in progress.
-                            if !reset_link.is_closed() {
-                                reset_link.set_healthy(true);
-                                set_binding_health(
-                                    healthy_reset.as_ref(),
-                                    reset_link.is_healthy(),
-                                    &reset_opens,
-                                );
-                            }
-                        });
-                    }
-                    tracing::warn!(%exit, error = %error, "QUIC DATAGRAM send failed; route marked unhealthy");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn is_transient_datagram_backpressure(error: &LinkError) -> bool {
-    matches!(error, LinkError::WouldBlock)
-}
-
 async fn resolve_overlay_dns(
     request: crate::fake_ip::OverlayDnsRequest,
     snapshot: Arc<RouteSnapshot>,
@@ -1410,12 +1233,16 @@ impl FakeIpMode for FakeIpEnabled {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Bidirectional TUN bridge for multiple imported routes and exits.
+///
+/// The outbound side performs longest-prefix selection and per-packet health
+/// selection; inbound workers are one-per-link and decrypt packets at the
+/// final node. Relays continue to see only the opaque frame and local circuit
+/// label.
 pub fn spawn_tun_router_secure(
     device: TunDevice,
     snapshot: RouteSnapshot,
     receive_links: Vec<Arc<Link>>,
-    identity: Arc<SigningKey>,
     mut egress: RouterEgress,
     metrics: Arc<Observability>,
     inbound: InboundDispatch,
@@ -1426,7 +1253,6 @@ pub fn spawn_tun_router_secure(
             device,
             snapshot,
             receive_links,
-            identity,
             egress,
             metrics,
             inbound,
@@ -1437,7 +1263,6 @@ pub fn spawn_tun_router_secure(
             device,
             snapshot,
             receive_links,
-            identity,
             egress,
             metrics,
             inbound,
@@ -1452,7 +1277,6 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     device: TunDevice,
     snapshot: RouteSnapshot,
     receive_links: Vec<Arc<Link>>,
-    identity: Arc<SigningKey>,
     egress: RouterEgress,
     metrics: Arc<Observability>,
     inbound: InboundDispatch,
@@ -1486,381 +1310,24 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     }
     let (receiver_tx, mut receiver_rx) = mpsc::unbounded_channel::<Arc<Link>>();
 
-    let tx_device = device.clone();
-    let tx_routes = routes.clone();
-    let tx_metrics = metrics.clone();
-    let tx_direct = egress.direct;
-    let tx_fake_ip = fake_ip.clone();
-    let tx_return_flows = egress.return_flows.clone();
-    let tx_clamp_mss = egress.clamp_mss;
-    let tx_cancellation = cancellation.clone();
-    let worker_identity = identity.clone();
-    let worker_sessions = inbound.sessions.clone();
-    let worker_metrics = metrics.clone();
-    let worker_circuit_opens = inbound.circuit_opens.clone();
-    let tx_circuit_opens = inbound.circuit_opens.clone();
-    let sender_supervisor = supervisor.clone();
-    supervisor.spawn_background(async move {
-        let mut workers = HashMap::<String, mpsc::Sender<QueuedSecurePacket>>::new();
-        let mut direct_flows = DirectFlows::default();
-        let mut packet = vec![0u8; 65535];
-        // Rate-limits ICMP Packet-Too-Big messages generated for oversized
-        // TUN packets (see the `packet:exceeds_path_mtu` branch below). Without
-        // a limit a local sender emitting a burst of oversized packets (or an
-        // attacker spoofing source addresses via raw sockets) could turn the
-        // TUN into a PTB amplifier. One PTB per 200ms is ample for PMTUD
-        // (which needs one per RTT) while bounding amplification to 5/sec.
-        let mut last_ptb = Instant::now()
-            .checked_sub(std::time::Duration::from_secs(10))
-            .unwrap_or_else(Instant::now);
-        loop {
-            let size = match tokio::select! {
-                _ = tx_cancellation.cancelled() => return,
-                result = tx_device.recv(&mut packet) => result,
-            } {
-                Ok(size) => size,
-                Err(error) => {
-                    tracing::error!(error = %error, "TUN receive stopped");
-                    return;
-                }
-            };
-            tx_metrics.tun_rx(size);
-            if let Some(translation) = tx_return_flows.translate_return(&mut packet[..size]) {
-                let return_payload = if let Some(fake_destination) = translation.fake_destination {
-                    crate::fake_ip::encode_fake_ip_envelope(&packet[..size], fake_destination)
-                } else {
-                    packet[..size].to_vec()
-                };
-                let Some(frame) = tx_return_flows.encrypt_return(
-                    &translation.target,
-                    &return_payload,
-                ) else {
-                    tx_metrics.reject("return_path:no_session");
-                    continue;
-                };
-                if let Err(error) = translation.target.link.send_forward(&frame) {
-                    tx_metrics.reject("return_path:send_failed");
-                    if translation.target.link.should_log_dataplane_warning() {
-                        tracing::warn!(peer_name = %translation.target.link.peer_name(), peer_identity = %translation.target.link.peer_identity(), error = %error, "return-path DATAGRAM send failed");
-                    }
-                }
-                continue;
-            }
-            // A direct-fallback FakeIP reply reaches the source TUN without
-            // an encrypted return frame. Restore it before ordinary domain
-            // routing can mistake the FakeIP destination for a new request.
-            if tx_fake_ip.restore_direct_return(&mut packet[..size]) {
-                tx_metrics.capture(&packet[..size]);
-                if let Err(error) = tx_device.send(&packet[..size]).await {
-                    tracing::error!(%error, "direct-fallback FakeIP return TUN send stopped");
-                    return;
-                }
-                tx_metrics.tun_tx(size);
-                continue;
-            }
-            let Some(destination) = IpView::parse(&packet[..size]).map(|view| view.destination)
-            else {
-                tx_metrics.reject("packet:unsupported_or_malformed");
-                continue;
-            };
-            let route_hint = tx_fake_ip.route_hint(destination);
-            if tx_fake_ip.contains_fake_address(destination) && route_hint.is_none() {
-                tx_metrics.reject("fake_ip:unknown_or_expired");
-                continue;
-            }
-            let snapshot = tx_routes.load();
-            let route_started = Instant::now();
-            let selection = snapshot.select_route(destination, route_hint.as_ref());
-            tx_metrics.route_lookup(route_started.elapsed());
-            if selection.is_none() {
-                tx_metrics.reject("route:no_healthy_candidate");
-                for candidate in snapshot.ensure_candidates(destination, route_hint.as_ref()) {
-                    tx_circuit_opens.request_ensure(candidate);
-                }
-            }
-            let direct_selected = matches!(selection, Some(RouteSelection::Direct));
-            if direct_selected || selection.is_none() {
-                let Some(direct) = tx_direct.as_ref().filter(|direct| {
-                    direct_selected || direct.fallback
-                }) else {
-                    if route_hint.is_some() {
-                        tx_metrics.reject("fake_ip:no_healthy_candidate");
-                    }
-                    continue;
-                };
-                if !direct.is_ready() {
-                    tx_metrics.reject("route:direct_not_ready");
-                    continue;
-                }
-                let dscp = direct.dscp;
-                // A packet that already carries the marker DSCP is a
-                // reinjected fallback packet coming back through a local
-                // policy route rather than new traffic: dropping it here is
-                // what bounds the no-fwmark fallback loop. Healthy overlay
-                // traffic is matched before this branch, so a user packet
-                // that legitimately uses the marker DSCP is still forwarded
-                // over a healthy candidate.
-                if packet_dscp(&packet[..size]) == Some(dscp) {
-                    tx_metrics.reject("route:direct_loop");
-                    continue;
-                }
-                // Kernel-generated control traffic such as IPv6 neighbor
-                // discovery is not eligible for direct fallback. Filter it
-                // before querying conntrack; some kernels reject a tuple for
-                // these messages with EINVAL instead of reporting no entry.
-                if route_hint.is_none() && !direct_eligible(destination) {
-                    continue;
-                }
-                if let Err(error) = direct
-                    .conntrack
-                    .delete_default(&packet[..size])
-                    .await
-                {
-                    tx_metrics.reject("route:direct_conntrack_failed");
-                    tracing::warn!(%error, "failed to delete first-pass conntrack flow; direct fallback packet dropped");
-                    continue;
-                }
-                if route_hint.is_some()
-                    && !tx_fake_ip.translate_outbound_direct(&mut packet[..size])
-                {
-                    tx_metrics.reject("fake_ip:translation_failed");
-                    continue;
-                }
-                let Some(fallback_destination) =
-                    IpView::parse(&packet[..size]).map(|view| view.destination)
-                else {
-                    tx_metrics.reject("packet:unsupported_or_malformed");
-                    continue;
-                };
-                // The kernel generates link-local multicast control traffic
-                // (IPv6 MLD/NS, IPv4 IGMP/ARP-less probes) for the TUN
-                // interface itself. Those destinations are never fake-IP
-                // traffic, so reinjecting them would only re-mark and re-route
-                // local control packets; leave them to the ordinary drop path.
-                if !direct_eligible(fallback_destination) {
-                    continue;
-                }
-                let Some(flow_key) = ConntrackFlowKey::parse(&packet[..size]) else {
-                    tx_metrics.reject("route:direct_conntrack_failed");
-                    continue;
-                };
-                if let Some(oldest) = direct_flows.eviction_candidate(&flow_key).cloned() {
-                    if let Err(error) = direct.conntrack.delete_fallback(oldest.clone()).await {
-                        tx_metrics.reject("route:direct_capacity_cleanup_failed");
-                        tracing::warn!(%error, "failed to evict direct fallback conntrack flow; new flow dropped");
-                        continue;
-                    }
-                    direct_flows.remove(&oldest);
-                }
-                if !set_packet_dscp(&mut packet[..size], dscp) {
-                    tx_metrics.reject("packet:unsupported_or_malformed");
-                    continue;
-                }
-                direct_flows.insert(flow_key.clone());
-                tx_metrics.capture(&packet[..size]);
-                if let Err(error) = tx_device.send(&packet[..size]).await {
-                    direct_flows.remove(&flow_key);
-                    if let Err(cleanup_error) =
-                        direct.conntrack.delete_fallback(flow_key).await
-                    {
-                        tracing::warn!(error = %cleanup_error, "failed to clean direct fallback flow after TUN send failure");
-                    }
-                    tx_metrics.reject("route:direct_send_failed");
-                    tracing::error!(error = %error, "direct fallback TUN reinjection stopped");
-                    return;
-                }
-                tx_metrics.tun_tx(size);
-                continue;
-            }
-            let Some(RouteSelection::Secure(binding)) = selection else {
-                unreachable!("direct and empty route selections were handled above")
-            };
-            if let Some(fallback) = tx_direct.as_ref()
-                && let Some(flow_key) = ConntrackFlowKey::parse(&packet[..size])
-                && direct_flows.contains(&flow_key)
-            {
-                if let Err(error) = fallback.conntrack.delete_fallback(flow_key.clone()).await {
-                    tx_metrics.reject("route:direct_cleanup_failed");
-                    tracing::warn!(%error, "failed to remove direct fallback flow before overlay recovery");
-                    continue;
-                }
-                direct_flows.remove(&flow_key);
-            }
-            if route_hint.is_none() && inspect_packet(&packet[..size]).is_none() {
-                tx_metrics.reject("packet:unsupported_or_malformed");
-                continue;
-            }
-            // Save the pre-translation header for PTB: `translate_outbound`
-            // rewrites the FakeIP destination to the real upstream address, but
-            // the local socket only knows the fake address. A PTB carrying the
-            // real address would not match any socket and be ignored.
-            let pre_translate_ptb_source: Option<Vec<u8>> = if route_hint.is_some() {
-                Some(packet[..size].to_vec())
-            } else {
-                None
-            };
-            if route_hint.is_some() && !tx_fake_ip.translate_outbound(&mut packet[..size])
-            {
-                tx_metrics.reject("fake_ip:translation_failed");
-                continue;
-            }
-            let fake_forward = route_hint.is_some();
-            let envelope_overhead = route_hint
-                .as_ref()
-                .map(|_| crate::fake_ip::fake_ip_envelope_len(destination))
-                .unwrap_or(0);
-            // Use the live send budget for MSS clamping, not the snapshot-time
-            // `binding.mtu` copy. The budget can be tightened by the first-hop
-            // fast path (`update_active_link_capacity`) before the next route
-            // snapshot rebuilds `binding.mtu`; clamping to the stale copy
-            // would advertise an MSS that no longer fits the path, and the
-            // subsequent send check (which uses the live budget) would drop
-            // the very segments the peer was just told to send. Loading once
-            // keeps clamp and drop consistent for this packet.
-            let current_budget = binding.send_budget.load(std::sync::atomic::Ordering::Acquire);
-            let effective_mtu = u16::try_from(
-                current_budget.saturating_sub(envelope_overhead),
-            )
-            .unwrap_or(u16::MAX);
-            clamp_mss_if_enabled(&mut packet[..size], effective_mtu, tx_clamp_mss);
-            if let Some(reason) = source_send_rejection(
-                binding.send_gate.load(std::sync::atomic::Ordering::Acquire),
-                size + envelope_overhead,
-                current_budget,
-            ) {
-                if reason == SendRejection::ExceedsPathMtu {
-                    // A TCP super-packet (for example a GSO coalesced write
-                    // such as a multi-KB hybrid-KEX reply) can exceed the live
-                    // budget while each MSS-sized piece would fit. Split it
-                    // here so bulk transfer does not stall while small
-                    // transfers succeed. Non-TCP oversized still falls through
-                    // to the PTB path below. Segmentation success is not
-                    // counted as a drop.
-                    if let Some(segments) =
-                        segment_tcp_gso(&packet[..size], effective_mtu)
-                    {
-                        tracing::debug!(exit = %binding.exit, packet_bytes = size, segments = segments.len(), user_ip_capacity = current_budget, "segmented TCP super-packet to the live budget");
-                        let sender = if let Some(sender) = workers.get(&binding.exit) {
-                            sender.clone()
-                        } else {
-                            let (sender, receiver) = mpsc::channel(256);
-                            workers.insert(binding.exit.clone(), sender.clone());
-                            sender_supervisor.spawn_background(run_secure_sender_worker(
-                                receiver,
-                                worker_identity.clone(),
-                                worker_sessions.clone(),
-                                worker_circuit_opens.clone(),
-                                tx_cancellation.clone(),
-                                worker_metrics.clone(),
-                                sender_supervisor.clone(),
-                            ));
-                            sender
-                        };
-                        for segment in segments {
-                            tx_metrics.circuit_tx(&binding.exit, segment.len());
-                            tx_metrics.capture(&segment);
-                            let queued_packet = if fake_forward {
-                                crate::fake_ip::encode_fake_ip_envelope(&segment, destination)
-                            } else {
-                                segment
-                            };
-                            if sender
-                                .try_send(QueuedSecurePacket {
-                                    packet: queued_packet,
-                                    exit: binding.exit.clone(),
-                                    circuit_id: binding.circuit_id,
-                                    data_key: binding.data_key,
-                                    link: binding.link.clone(),
-                                    healthy: binding.healthy.clone(),
-                                    lease_epoch: binding.lease_epoch,
-                                    send_gate: binding.send_gate.clone(),
-                                    send_budget: binding.send_budget.clone(),
-                                })
-                                .is_err()
-                            {
-                                tx_metrics.reject("queue:send_drop");
-                                tracing::debug!(exit = %binding.exit, "bounded secure sender queue is full");
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    tx_metrics.reject(reason.metric());
-                    tracing::warn!(exit = %binding.exit, packet_bytes = size, user_ip_capacity = current_budget, "packet exceeds current send budget");
-                    // Tell the local stack to shrink its segments instead of
-                    // silently dropping every full-size retransmit. This is what
-                    // unstalls an established TCP connection after the path MTU
-                    // drops below its negotiated MSS (for example a hybrid-KEX
-                    // reply that needs full-MSS segments while a smaller
-                    // classical-KEX reply still fits): without the PTB the
-                    // sender retries the same oversized size forever when
-                    // `tcp_mtu_probing` is disabled. The PTB advertises the
-                    // live effective budget for this route (inner bytes), not
-                    // the stale snapshot copy, and is rate-limited above. For
-                    // FakeIP routes the PTB must carry the pre-translation
-                    // (fake) addresses the local socket knows.
-                    if last_ptb.elapsed() >= std::time::Duration::from_millis(200) {
-                        let ptb_source: &[u8] = pre_translate_ptb_source
-                            .as_deref()
-                            .unwrap_or(&packet[..size]);
-                        if let Some(ptb) = build_ptb_for_oversize(ptb_source, effective_mtu) {
-                            last_ptb = Instant::now();
-                            tx_metrics.capture(&ptb);
-                            if let Err(error) = tx_device.send(&ptb).await {
-                                tracing::warn!(%error, "PTB TUN send failed");
-                            } else {
-                                tx_metrics.tun_tx(ptb.len());
-                            }
-                        }
-                    }
-                } else {
-                    tx_metrics.reject(reason.metric());
-                    tracing::debug!(exit = %binding.exit, packet_bytes = size, user_ip_capacity = current_budget, "packet deferred until circuit lease is ready");
-                }
-                continue;
-            }
-            tx_metrics.circuit_tx(&binding.exit, size);
-            tx_metrics.capture(&packet[..size]);
-            let sender = if let Some(sender) = workers.get(&binding.exit) {
-                sender.clone()
-            } else {
-                let (sender, receiver) = mpsc::channel(256);
-                workers.insert(binding.exit.clone(), sender.clone());
-                sender_supervisor.spawn_background(run_secure_sender_worker(
-                    receiver,
-                    worker_identity.clone(),
-                    worker_sessions.clone(),
-                    worker_circuit_opens.clone(),
-                    tx_cancellation.clone(),
-                    worker_metrics.clone(),
-                    sender_supervisor.clone(),
-                ));
-                sender
-            };
-            let queued_packet = if fake_forward {
-                crate::fake_ip::encode_fake_ip_envelope(&packet[..size], destination)
-            } else {
-                packet[..size].to_vec()
-            };
-            if sender
-                .try_send(QueuedSecurePacket {
-                    packet: queued_packet,
-                    exit: binding.exit.clone(),
-                    circuit_id: binding.circuit_id,
-                    data_key: binding.data_key,
-                    link: binding.link.clone(),
-                    healthy: binding.healthy.clone(),
-                    lease_epoch: binding.lease_epoch,
-                    send_gate: binding.send_gate.clone(),
-                    send_budget: binding.send_budget.clone(),
-                })
-                .is_err()
-            {
-                tx_metrics.reject("queue:send_drop");
-                tracing::debug!(exit = %binding.exit, "bounded secure sender queue is full");
-            }
-        }
-    });
+    let transmitter = transmit::Transmitter {
+        device: device.clone(),
+        routes: routes.clone(),
+        fake_ip: fake_ip.clone(),
+        return_flows: egress.return_flows.clone(),
+        direct: egress.direct.map(transmit::DirectPath::new),
+        clamp_mss: egress.clamp_mss,
+        senders: transmit::SecureSenders::new(
+            inbound.circuit_opens.clone(),
+            cancellation.clone(),
+            metrics.clone(),
+            supervisor.clone(),
+        ),
+        ptb: Default::default(),
+        circuit_opens: inbound.circuit_opens.clone(),
+        metrics: metrics.clone(),
+    };
+    supervisor.spawn_background(transmitter.run(cancellation.clone()));
 
     let rx_device = device;
     let receiver_identity = inbound.identity;
@@ -4314,8 +3781,6 @@ mod path_mtu_tests {
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
-            source.clone(),
-            crate::dataplane::SessionManager::default(),
             crate::dataplane::CircuitOpenManager::default(),
             cancellation.clone(),
             metrics.clone(),
@@ -4394,8 +3859,6 @@ mod path_mtu_tests {
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
-            Arc::new(identity::generate()),
-            crate::dataplane::SessionManager::default(),
             crate::dataplane::CircuitOpenManager::default(),
             cancellation,
             metrics.clone(),
@@ -4495,8 +3958,6 @@ mod path_mtu_tests {
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
-            source.clone(),
-            crate::dataplane::SessionManager::default(),
             crate::dataplane::CircuitOpenManager::default(),
             cancellation.clone(),
             metrics.clone(),

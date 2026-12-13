@@ -21,6 +21,12 @@ pub(super) const IPPROTO_ICMPV6: u8 = 58;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConntrackFlowKey(ConntrackTuple);
 
+impl ConntrackFlowKey {
+    pub fn parse(packet: &[u8]) -> Option<Self> {
+        ConntrackTuple::parse(packet).map(Self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ConntrackTuple {
     pub(super) source: IpAddr,
@@ -97,12 +103,8 @@ impl DirectConntrack {
         })
     }
 
-    pub fn flow_key(&self, packet: &[u8]) -> Option<ConntrackFlowKey> {
-        ConntrackTuple::parse(packet).map(ConntrackFlowKey)
-    }
-
     pub async fn delete_default(&self, packet: &[u8]) -> Result<ConntrackFlowKey, PlatformError> {
-        let key = self.flow_key(packet).ok_or_else(|| {
+        let key = ConntrackFlowKey::parse(packet).ok_or_else(|| {
             PlatformError::Command("packet has no deletable conntrack tuple".into())
         })?;
         self.delete(key.clone(), 0).await?;

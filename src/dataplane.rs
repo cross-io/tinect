@@ -33,6 +33,7 @@ mod egress;
 mod packet;
 mod relay;
 mod route;
+mod transmit;
 
 use crate::circuit::lease::{CircuitOpenManager, SessionManager};
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub use packet::{
     set_packet_dscp,
 };
 pub use relay::{RelayError, relay_once};
+use transmit::DirectFlows;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
@@ -796,8 +798,6 @@ impl DirectEgress {
     }
 }
 
-const MAX_DIRECT_FALLBACK_FLOWS: usize = 65_536;
-
 /// Owns a mutable set of source-side route bindings. Replacing bindings is
 /// used after a QUIC reconnect so new flows never keep a closed Link.
 pub struct TunRouter {
@@ -1502,12 +1502,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     let sender_supervisor = supervisor.clone();
     supervisor.spawn_background(async move {
         let mut workers = HashMap::<String, mpsc::Sender<QueuedSecurePacket>>::new();
-        // Insertion-ordered fallback flows so a full table evicts the oldest
-        // flow in O(log N), not via an O(N) scan or a hash-random victim an
-        // attacker could churn.
-        let mut direct_flows = HashMap::<ConntrackFlowKey, u64>::new();
-        let mut direct_flow_order = BTreeMap::<u64, ConntrackFlowKey>::new();
-        let mut direct_flow_seq: u64 = 0;
+        let mut direct_flows = DirectFlows::default();
         let mut packet = vec![0u8; 65535];
         // Rate-limits ICMP Packet-Too-Big messages generated for oversized
         // TUN packets (see the `packet:exceeds_path_mtu` branch below). Without
@@ -1645,44 +1640,26 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                 if !direct_eligible(fallback_destination) {
                     continue;
                 }
-                let Some(flow_key) = direct.conntrack.flow_key(&packet[..size]) else {
+                let Some(flow_key) = ConntrackFlowKey::parse(&packet[..size]) else {
                     tx_metrics.reject("route:direct_conntrack_failed");
                     continue;
                 };
-                if !direct_flows.contains_key(&flow_key)
-                    && direct_flows.len() >= MAX_DIRECT_FALLBACK_FLOWS
-                {
-                    let (&oldest_seq, oldest) = direct_flow_order
-                        .iter()
-                        .next()
-                        .expect("non-empty fallback flow set at capacity");
-                    let oldest = oldest.clone();
+                if let Some(oldest) = direct_flows.eviction_candidate(&flow_key).cloned() {
                     if let Err(error) = direct.conntrack.delete_fallback(oldest.clone()).await {
                         tx_metrics.reject("route:direct_capacity_cleanup_failed");
                         tracing::warn!(%error, "failed to evict direct fallback conntrack flow; new flow dropped");
                         continue;
                     }
                     direct_flows.remove(&oldest);
-                    direct_flow_order.remove(&oldest_seq);
                 }
                 if !set_packet_dscp(&mut packet[..size], dscp) {
                     tx_metrics.reject("packet:unsupported_or_malformed");
                     continue;
                 }
-                // FIFO: only mint a sequence for newly tracked flows. Repeat
-                // packets must not mint fresh seqs, or the seq/order 1:1
-                // invariant breaks (orphaned order entries leak and eviction
-                // can delete a live flow's conntrack from under it).
-                if !direct_flows.contains_key(&flow_key) {
-                    direct_flow_seq = direct_flow_seq.wrapping_add(1).max(1);
-                    direct_flows.insert(flow_key.clone(), direct_flow_seq);
-                    direct_flow_order.insert(direct_flow_seq, flow_key.clone());
-                }
+                direct_flows.insert(flow_key.clone());
                 tx_metrics.capture(&packet[..size]);
                 if let Err(error) = tx_device.send(&packet[..size]).await {
-                    if let Some(seq) = direct_flows.remove(&flow_key) {
-                        direct_flow_order.remove(&seq);
-                    }
+                    direct_flows.remove(&flow_key);
                     if let Err(cleanup_error) =
                         direct.conntrack.delete_fallback(flow_key).await
                     {
@@ -1699,17 +1676,15 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                 unreachable!("direct and empty route selections were handled above")
             };
             if let Some(fallback) = tx_direct.as_ref()
-                && let Some(flow_key) = fallback.conntrack.flow_key(&packet[..size])
-                && direct_flows.contains_key(&flow_key)
+                && let Some(flow_key) = ConntrackFlowKey::parse(&packet[..size])
+                && direct_flows.contains(&flow_key)
             {
                 if let Err(error) = fallback.conntrack.delete_fallback(flow_key.clone()).await {
                     tx_metrics.reject("route:direct_cleanup_failed");
                     tracing::warn!(%error, "failed to remove direct fallback flow before overlay recovery");
                     continue;
                 }
-                if let Some(seq) = direct_flows.remove(&flow_key) {
-                    direct_flow_order.remove(&seq);
-                }
+                direct_flows.remove(&flow_key);
             }
             if route_hint.is_none() && inspect_packet(&packet[..size]).is_none() {
                 tx_metrics.reject("packet:unsupported_or_malformed");
@@ -4283,9 +4258,7 @@ mod path_mtu_tests {
         packet[16..20].copy_from_slice(&[198, 51, 100, 7]);
         packet[20..22].copy_from_slice(&40000_u16.to_be_bytes());
         packet[22..24].copy_from_slice(&443_u16.to_be_bytes());
-        let key = egress
-            .conntrack
-            .flow_key(&packet)
+        let key = crate::platform::ConntrackFlowKey::parse(&packet)
             .expect("valid packet has a conntrack tuple");
         assert!(egress.conntrack.delete_default(&packet).await.is_ok());
         assert!(egress.conntrack.delete_fallback(key).await.is_ok());

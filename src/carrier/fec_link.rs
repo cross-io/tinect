@@ -446,6 +446,54 @@ pub(super) fn enqueue_bounded_fec_frames(
 mod tests {
     use super::*;
 
+    type Sent = (Vec<crate::fec::SourceSymbol>, Vec<crate::fec::RepairSymbol>);
+
+    fn send_source(link: &FecLink, frame: &[u8]) -> Sent {
+        let (mut sources, mut repairs) = (Vec::new(), Vec::new());
+        link.send_source_batch(
+            frame,
+            |source| {
+                sources.push(source);
+                Ok(())
+            },
+            |repair| {
+                repairs.push(repair);
+                Ok(())
+            },
+        )
+        .unwrap();
+        (sources, repairs)
+    }
+
+    #[test]
+    fn a_failed_source_send_leaves_the_encoder_untouched() {
+        let frame = |index: usize| vec![index as u8; crate::crypto::FRAME_OVERHEAD + 32 + index];
+        let failed = FecLink::new(1_500);
+        let reference = FecLink::new(1_500);
+        // Overfill the window so the failed push would also evict its oldest
+        // source symbol.
+        for index in 0..crate::fec::WINDOW_CAPACITY + 6 {
+            assert_eq!(
+                send_source(&failed, &frame(index)),
+                send_source(&reference, &frame(index))
+            );
+        }
+        assert!(matches!(
+            failed.send_source_batch(
+                &frame(255),
+                |_| Err(CarrierError::AdmissionRejected),
+                |_| unreachable!("repairs follow only a sent source"),
+            ),
+            Err(CarrierError::AdmissionRejected)
+        ));
+        for index in 0..crate::fec::WINDOW_CAPACITY + 6 {
+            assert_eq!(
+                send_source(&failed, &frame(index)),
+                send_source(&reference, &frame(index))
+            );
+        }
+    }
+
     #[test]
     fn fec_ready_queue_drops_at_a_fixed_bound() {
         let mut queue = VecDeque::new();

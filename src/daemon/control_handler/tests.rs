@@ -21,19 +21,14 @@ struct LiveControlHarness {
 
 impl LiveControlHarness {
     async fn new(repair_rate: u16) -> Self {
-        Self::new_inner(
-            repair_rate,
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
-            true,
-        )
-        .await
+        Self::new_inner(repair_rate, false, true).await
     }
 
-    /// Harness whose Router permits the client as a transit source, so a
+    /// Harness whose Router lets the client open transit circuits, so a
     /// three-hop OPEN (or a self-relay back to the source) reaches the
-    /// relay binding path instead of being denied by transit policy.
-    async fn new_with_transit(repair_rate: u16, transit: crate::policy::TransitPolicy) -> Self {
-        Self::new_inner(repair_rate, transit, true).await
+    /// relay binding path instead of being denied by admission policy.
+    async fn new_relay(repair_rate: u16) -> Self {
+        Self::new_inner(repair_rate, true, true).await
     }
 
     /// Harness without a control handler for the server link, so a test
@@ -41,19 +36,10 @@ impl LiveControlHarness {
     /// send failure) or call helpers directly without handler cleanup
     /// racing the registry.
     async fn new_without_handler(repair_rate: u16) -> Self {
-        Self::new_inner(
-            repair_rate,
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
-            false,
-        )
-        .await
+        Self::new_inner(repair_rate, false, false).await
     }
 
-    async fn new_inner(
-        repair_rate: u16,
-        transit: crate::policy::TransitPolicy,
-        spawn_handler: bool,
-    ) -> Self {
+    async fn new_inner(repair_rate: u16, relay: bool, spawn_handler: bool) -> Self {
         let LinkPair {
             client_link,
             server_link,
@@ -84,7 +70,18 @@ impl LiveControlHarness {
             .links
             .lock()
             .insert("client".into(), server_link.clone());
-        let router = Arc::new(Router::new(server_identity, transit, runtime.links.clone()));
+        let policy = if relay {
+            crate::circuit::RouterPolicy {
+                relay_permissions: HashMap::from([(client_identity, true)]),
+                ..Default::default()
+            }
+        } else {
+            crate::circuit::RouterPolicy {
+                transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+                ..Default::default()
+            }
+        };
+        let router = Arc::new(Router::new(server_identity, policy, runtime.links.clone()));
         let supervisor = crate::task::DaemonSupervisor::default();
         if spawn_handler {
             spawn_control_handler(
@@ -495,7 +492,10 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         .insert("client".into(), server_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
-        crate::policy::TransitPolicy::new(false, HashMap::new()),
+        crate::circuit::RouterPolicy {
+            transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
     let supervisor = crate::task::DaemonSupervisor::default();
@@ -1745,16 +1745,8 @@ async fn control_handler_ignores_forged_signed_messages() {
 
 #[tokio::test]
 async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
-    let harness = LiveControlHarness::new_with_transit(
-        0,
-        crate::policy::TransitPolicy::new(true, HashMap::new()),
-    )
-    .await;
+    let harness = LiveControlHarness::new_relay(0).await;
     harness.acknowledge_initial_snapshot().await;
-    harness
-        .router
-        .set_relay_permissions(HashMap::from([(harness.client_identity, true)]))
-        .await;
     // Fill the incoming Link's relay label table to capacity so the
     // post-OPEN forward label install fails.
     let labels = harness
@@ -1798,16 +1790,8 @@ async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
 
 #[tokio::test]
 async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
-    let harness = LiveControlHarness::new_with_transit(
-        0,
-        crate::policy::TransitPolicy::new(true, HashMap::new()),
-    )
-    .await;
+    let harness = LiveControlHarness::new_relay(0).await;
     harness.acknowledge_initial_snapshot().await;
-    harness
-        .router
-        .set_relay_permissions(HashMap::from([(harness.client_identity, true)]))
-        .await;
 
     // A three-hop OPEN whose next hop is the source itself exercises the
     // relay binding and forwarding path on the loopback pair.
@@ -1947,16 +1931,8 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
 
 #[tokio::test]
 async fn control_handler_rejects_relay_open_with_missing_next_hop() {
-    let harness = LiveControlHarness::new_with_transit(
-        0,
-        crate::policy::TransitPolicy::new(true, HashMap::new()),
-    )
-    .await;
+    let harness = LiveControlHarness::new_relay(0).await;
     harness.acknowledge_initial_snapshot().await;
-    harness
-        .router
-        .set_relay_permissions(HashMap::from([(harness.client_identity, true)]))
-        .await;
     let ghost = NodeId::from_bytes([0xab; 16]);
     let circuit_id = crate::circuit::CircuitId([81; 16]);
     let open = crate::circuit::OpenRequest::new(
@@ -2133,12 +2109,16 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     }
     let router = Arc::new(Router::new(
         server_identity,
-        crate::policy::TransitPolicy::new(false, HashMap::from([(client_identity, Some(true))])),
+        crate::circuit::RouterPolicy {
+            relay_permissions: HashMap::from([(client_identity, true)]),
+            transit: crate::policy::TransitPolicy::new(
+                false,
+                HashMap::from([(client_identity, Some(true))]),
+            ),
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
-    router
-        .set_relay_permissions(HashMap::from([(client_identity, true)]))
-        .await;
     let supervisor = crate::task::DaemonSupervisor::default();
     spawn_control_handler(
         server_client_link.clone(),
@@ -2821,12 +2801,16 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     }
     let router = Arc::new(Router::new(
         server_identity,
-        crate::policy::TransitPolicy::new(false, HashMap::from([(client_identity, Some(true))])),
+        crate::circuit::RouterPolicy {
+            relay_permissions: HashMap::from([(client_identity, true)]),
+            transit: crate::policy::TransitPolicy::new(
+                false,
+                HashMap::from([(client_identity, Some(true))]),
+            ),
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
-    router
-        .set_relay_permissions(HashMap::from([(client_identity, true)]))
-        .await;
     let supervisor = crate::task::DaemonSupervisor::default();
     for link in [&server_client_link, &server_downstream_link] {
         spawn_control_handler(
@@ -3530,15 +3514,16 @@ impl ThreeNodeHarness {
         }
         let router = Arc::new(Router::new(
             server_identity,
-            crate::policy::TransitPolicy::new(
-                false,
-                HashMap::from([(client_identity, Some(true))]),
-            ),
+            crate::circuit::RouterPolicy {
+                relay_permissions: HashMap::from([(client_identity, true)]),
+                transit: crate::policy::TransitPolicy::new(
+                    false,
+                    HashMap::from([(client_identity, Some(true))]),
+                ),
+                ..Default::default()
+            },
             runtime.links.clone(),
         ));
-        router
-            .set_relay_permissions(HashMap::from([(client_identity, true)]))
-            .await;
         let supervisor = crate::task::DaemonSupervisor::default();
 
         Self {
@@ -3972,14 +3957,13 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
     let router = Arc::new(Router::new(
         identity::NodeId::of(&server_key.verifying_key()),
-        transit,
+        crate::circuit::RouterPolicy {
+            known_sources: HashSet::from([identity::NodeId::of(&client_key.verifying_key())]),
+            transit,
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
-    router
-        .set_known_sources(HashSet::from([identity::NodeId::of(
-            &client_key.verifying_key(),
-        )]))
-        .await;
     let supervisor = DaemonSupervisor::default();
     spawn_control_handler(
         server_link.clone(),
@@ -4574,7 +4558,10 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     );
     let source_router = Arc::new(Router::new(
         client_id,
-        crate::policy::TransitPolicy::new(false, HashMap::new()),
+        crate::circuit::RouterPolicy {
+            transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+            ..Default::default()
+        },
         source_runtime.links.clone(),
     ));
     spawn_control_handler(

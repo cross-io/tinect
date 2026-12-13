@@ -222,7 +222,10 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         sessions: sessions.clone(),
         circuit_router: Arc::new(crate::circuit::Router::new(
             crate::test_support::node("receiver"),
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
+            crate::circuit::RouterPolicy {
+                transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+                ..Default::default()
+            },
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_opens: opens,
@@ -468,7 +471,10 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         circuit_opens: CircuitOpenManager::default(),
         circuit_router: Arc::new(crate::circuit::Router::new(
             crate::test_support::node("receiver"),
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
+            crate::circuit::RouterPolicy {
+                transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+                ..Default::default()
+            },
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_dns: CircuitDnsClient::default(),
@@ -1017,7 +1023,10 @@ fn test_receive_context(
         sessions: SessionManager::default(),
         circuit_router: Arc::new(crate::circuit::Router::new(
             crate::test_support::node("receiver"),
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
+            crate::circuit::RouterPolicy {
+                transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+                ..Default::default()
+            },
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_opens: CircuitOpenManager::default(),
@@ -1038,7 +1047,10 @@ fn test_inbound_dispatch(identity: Arc<SigningKey>) -> InboundDispatch {
         circuit_opens: CircuitOpenManager::default(),
         circuit_router: Arc::new(crate::circuit::Router::new(
             crate::test_support::node("receiver"),
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
+            crate::circuit::RouterPolicy {
+                transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+                ..Default::default()
+            },
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_dns: CircuitDnsClient::default(),

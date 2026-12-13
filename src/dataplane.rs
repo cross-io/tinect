@@ -4921,7 +4921,13 @@ mod path_mtu_tests {
             sessions: sessions.clone(),
             circuit_router: Arc::new(crate::circuit::Router::new(
                 crate::test_support::node("receiver"),
-                crate::policy::TransitPolicy::new(false, std::collections::HashMap::new()),
+                crate::circuit::RouterPolicy {
+                    transit: crate::policy::TransitPolicy::new(
+                        false,
+                        std::collections::HashMap::new(),
+                    ),
+                    ..Default::default()
+                },
                 Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             )),
             circuit_opens,

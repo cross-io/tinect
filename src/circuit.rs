@@ -465,13 +465,22 @@ impl CircuitBinding {
     }
 }
 
-#[derive(Clone)]
+/// OPEN admission policy. It is derived from configuration once and never
+/// changes for the lifetime of a Router.
+#[derive(Default)]
+pub struct RouterPolicy {
+    pub transit: TransitPolicy,
+    /// Peers allowed to hand this node transit circuits from unknown sources.
+    pub relay_permissions: HashMap<NodeId, bool>,
+    /// Sources whose transit circuits are relayed from any previous hop.
+    pub known_sources: HashSet<NodeId>,
+    /// Manual path overrides by destination; see `validate_manual_path`.
+    pub paths: BTreeMap<NodeId, Vec<Vec<NodeId>>>,
+}
+
 pub struct Router {
     pub local: NodeId,
-    transit: TransitPolicy,
-    relay_permissions: Arc<RwLock<HashMap<NodeId, bool>>>,
-    known_sources: Arc<RwLock<HashSet<NodeId>>>,
-    paths: Arc<RwLock<BTreeMap<NodeId, Vec<Vec<NodeId>>>>>,
+    policy: RouterPolicy,
     links: LinkDirectoryRef,
     authorizations: CircuitAuthorizations,
     relay_labels: RelayLabelTables,
@@ -540,29 +549,13 @@ pub enum RouterError {
     MissingNextHop(NodeId),
 }
 impl Router {
-    #[cfg(test)]
-    pub fn new<L>(local: NodeId, transit: TransitPolicy, links: L) -> Self
-    where
-        L: LinkDirectory + 'static,
-    {
-        Self::with_paths(local, transit, links, BTreeMap::new())
-    }
-
-    pub fn with_paths<L>(
-        local: NodeId,
-        transit: TransitPolicy,
-        links: L,
-        paths: BTreeMap<NodeId, Vec<Vec<NodeId>>>,
-    ) -> Self
+    pub fn new<L>(local: NodeId, policy: RouterPolicy, links: L) -> Self
     where
         L: LinkDirectory + 'static,
     {
         Self {
             local,
-            transit,
-            relay_permissions: Arc::new(RwLock::new(HashMap::new())),
-            known_sources: Arc::new(RwLock::new(HashSet::new())),
-            paths: Arc::new(RwLock::new(paths)),
+            policy,
             links: Arc::new(links),
             authorizations: CircuitAuthorizations::default(),
             relay_labels: Arc::new(parking_lot::RwLock::new(HashMap::new())),
@@ -572,12 +565,6 @@ impl Router {
             closed: Arc::new(parking_lot::RwLock::new(HashSet::new())),
             lease_notify: Arc::new(tokio::sync::Notify::new()),
         }
-    }
-    pub async fn set_relay_permissions(&self, permissions: HashMap<NodeId, bool>) {
-        *self.relay_permissions.write().await = permissions;
-    }
-    pub async fn set_known_sources(&self, sources: HashSet<NodeId>) {
-        *self.known_sources.write().await = sources;
     }
     pub fn authorizations(&self) -> CircuitAuthorizations {
         self.authorizations.clone()
@@ -1197,25 +1184,23 @@ impl Router {
         request: &OpenRequest,
     ) -> Result<Option<RelayBinding>, RouterError> {
         request.verify()?;
-        validate_open(&request.as_open(), &self.local, &self.transit)?;
+        validate_open(&request.as_open(), &self.local, &self.policy.transit)?;
         let position = request
             .path
             .iter()
             .position(|node| node == &self.local)
             .ok_or(CircuitError::InvalidPath)?;
-        if position > 0 && position + 1 < request.path.len() {
-            let known_source = self.known_sources.read().await.contains(&request.source);
-            if !known_source
-                && !self
-                    .relay_permissions
-                    .read()
-                    .await
-                    .get(&incoming.peer_identity())
-                    .copied()
-                    .unwrap_or(false)
-            {
-                return Err(RouterError::Circuit(CircuitError::Denied));
-            }
+        let transit = position > 0 && position + 1 < request.path.len();
+        if transit
+            && !self.policy.known_sources.contains(&request.source)
+            && !self
+                .policy
+                .relay_permissions
+                .get(&incoming.peer_identity())
+                .copied()
+                .unwrap_or(false)
+        {
+            return Err(RouterError::Circuit(CircuitError::Denied));
         }
         if position == 0 || request.path[position - 1] != incoming.peer_identity() {
             return Err(RouterError::Circuit(CircuitError::UnexpectedPreviousHop));
@@ -1242,10 +1227,7 @@ impl Router {
         {
             return Err(RouterError::Circuit(CircuitError::Rebinding));
         }
-        {
-            let paths = self.paths.read().await;
-            validate_manual_path(&request.as_open(), &self.local, &paths)?;
-        }
+        validate_manual_path(&request.as_open(), &self.local, &self.policy.paths)?;
         if request.destination == self.local {
             self.authorizations
                 .install(incoming.instance(), request.circuit_id, request.public_key)
@@ -1483,7 +1465,7 @@ mod tests {
     async fn close_reclaims_binding_and_authorization_and_rejects_replay() {
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([9; 16]);
@@ -1527,7 +1509,7 @@ mod tests {
         backdate_monotonic_epoch();
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([11; 16]);
@@ -1543,7 +1525,7 @@ mod tests {
         backdate_monotonic_epoch();
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([12; 16]);
@@ -1578,7 +1560,7 @@ mod tests {
     fn removing_an_incoming_link_reclaims_bindings_and_deadlines_atomically() {
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let removed_id = CircuitId([13; 16]);
@@ -1614,7 +1596,7 @@ mod tests {
         backdate_monotonic_epoch();
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([10; 16]);
@@ -1644,7 +1626,7 @@ mod tests {
     async fn stale_deadline_generation_cannot_expire_a_renewed_binding() {
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([16; 16]);
@@ -1895,12 +1877,14 @@ mod tests {
         let outgoing = test_link("exit", exit, 2);
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy {
+                known_sources: HashSet::from([source]),
+                ..Default::default()
+            },
             TestDirectory {
                 links: vec![incoming.clone(), outgoing.clone()],
             },
         );
-        router.set_known_sources(HashSet::from([source])).await;
 
         let request = OpenRequest::new(
             source,
@@ -2052,7 +2036,7 @@ mod tests {
         backdate_monotonic_epoch();
         let router = Router::new(
             node("relay"),
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy::default(),
             TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([31; 16]);
@@ -2067,15 +2051,19 @@ mod tests {
         let exit = NodeId::from_bytes([0xbb; 16]);
         let outgoing = test_link("exit", exit, 2);
         let incoming = test_link("source", node("source"), 1);
+        let source_key = crate::identity::generate();
+        let source = crate::identity::NodeId::of(&source_key.verifying_key());
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::from([(node("source"), Some(true))])),
+            RouterPolicy {
+                known_sources: HashSet::from([source]),
+                transit: TransitPolicy::new(true, HashMap::from([(node("source"), Some(true))])),
+                ..Default::default()
+            },
             TestDirectory {
                 links: vec![incoming.clone(), outgoing.clone()],
             },
         );
-        let source_key = crate::identity::generate();
-        let source = crate::identity::NodeId::of(&source_key.verifying_key());
         let request = OpenRequest::new(
             source,
             &source_key,
@@ -2084,9 +2072,6 @@ mod tests {
             id,
             [32; 32],
         );
-        router
-            .set_known_sources(HashSet::from([request.source]))
-            .await;
         let _ = router.handle_open(incoming.as_ref(), &request).await;
         router
             .relay_labels_for(incoming.instance())
@@ -2124,7 +2109,7 @@ mod tests {
         let incoming = test_link("source", source, 41);
         let router = Router::new(
             exit,
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             TestDirectory {
                 links: vec![incoming.clone()],
             },
@@ -2178,12 +2163,14 @@ mod tests {
         let outgoing = test_link("exit-peer", exit, 2);
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy {
+                known_sources: HashSet::from([source]),
+                ..Default::default()
+            },
             TestDirectory {
                 links: vec![incoming.clone(), outgoing.clone()],
             },
         );
-        router.set_known_sources(HashSet::from([source])).await;
         let id = CircuitId([77; 16]);
         let request = OpenRequest::new(
             source,
@@ -2390,7 +2377,7 @@ mod tests {
     async fn wait_for_lease_change_wakes_on_binding_refresh() {
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         backdate_monotonic_epoch();
@@ -2421,7 +2408,7 @@ mod tests {
         backdate_monotonic_epoch();
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([17; 16]);
@@ -2450,7 +2437,7 @@ mod tests {
         backdate_monotonic_epoch();
         let router = Router::new(
             node("exit"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             Arc::new(Mutex::new(HashMap::new())),
         );
         let id = CircuitId([18; 16]);
@@ -2480,7 +2467,7 @@ mod tests {
         let outgoing = test_link("exit", exit, 22);
         let router = Router::new(
             node("relay"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             TestDirectory {
                 links: vec![incoming.clone(), outgoing.clone()],
             },
@@ -2517,7 +2504,7 @@ mod tests {
         let outgoing = test_link("exit", exit, 24);
         let router = Router::new(
             node("relay"),
-            TransitPolicy::default(),
+            RouterPolicy::default(),
             TestDirectory {
                 links: vec![incoming.clone(), outgoing.clone()],
             },
@@ -2549,7 +2536,10 @@ mod tests {
         let outgoing = test_link("exit", exit, 3);
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy {
+                known_sources: HashSet::from([identity_a, identity_b, identity_c]),
+                ..Default::default()
+            },
             TestDirectory {
                 links: vec![
                     first.clone(),
@@ -2559,9 +2549,6 @@ mod tests {
                 ],
             },
         );
-        router
-            .set_known_sources(HashSet::from([identity_a, identity_b, identity_c]))
-            .await;
         let id = CircuitId([123; 16]);
         let first_open = OpenRequest::new(
             identity_a,
@@ -2694,14 +2681,14 @@ mod tests {
         let outgoing = test_link("exit", exit, 43);
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy {
+                known_sources: HashSet::from([identity_a, identity_b]),
+                ..Default::default()
+            },
             TestDirectory {
                 links: vec![first.clone(), pending.clone(), outgoing.clone()],
             },
         );
-        router
-            .set_known_sources(HashSet::from([identity_a, identity_b]))
-            .await;
         let id = CircuitId([124; 16]);
         let first_open = OpenRequest::new(
             identity_a,
@@ -2775,12 +2762,14 @@ mod tests {
         let outgoing = test_link("exit", exit, 29);
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy {
+                known_sources: HashSet::from([source]),
+                ..Default::default()
+            },
             TestDirectory {
                 links: vec![incoming.clone(), outgoing.clone()],
             },
         );
-        router.set_known_sources(HashSet::from([source])).await;
         let request = OpenRequest::new(
             source,
             &source_key,
@@ -2838,12 +2827,14 @@ mod tests {
         let outgoing = test_link("exit", exit, 27);
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy {
+                known_sources: HashSet::from([source]),
+                ..Default::default()
+            },
             TestDirectory {
                 links: vec![incoming.clone(), outgoing.clone()],
             },
         );
-        router.set_known_sources(HashSet::from([source])).await;
         let request = OpenRequest::new(
             source,
             &source_key,
@@ -2896,7 +2887,7 @@ mod tests {
         let incoming = test_link("source", source, 25);
         let router = Router::new(
             relay,
-            TransitPolicy::new(true, HashMap::new()),
+            RouterPolicy::default(),
             TestDirectory {
                 links: vec![incoming.clone()],
             },

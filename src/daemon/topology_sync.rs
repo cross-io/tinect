@@ -1,5 +1,6 @@
 //! Reliable topology snapshot and delta transfer helpers.
 
+use super::control_handler::{ControlRetry, send_control_retrying};
 use super::support::{
     MAX_TOPOLOGY_ACK_SEND_ATTEMPTS, MAX_TOPOLOGY_SNAPSHOT_CHUNKS, MAX_TOPOLOGY_SYNC_MESSAGE,
     TOPOLOGY_ACK_SEND_TIMEOUT, min_topology_snapshot_request_interval, unix_now,
@@ -126,35 +127,26 @@ pub(crate) fn topology_ack_retry_delay(attempt: u8) -> std::time::Duration {
     std::time::Duration::from_millis(50_u64.saturating_mul(1_u64 << attempt.min(1)))
 }
 
+/// Every failure is retried: a lost ACK forces a full Snapshot recovery.
+const TOPOLOGY_ACK_RETRY: ControlRetry = ControlRetry {
+    attempts: MAX_TOPOLOGY_ACK_SEND_ATTEMPTS,
+    attempt_timeout: Some(TOPOLOGY_ACK_SEND_TIMEOUT),
+    backoff: topology_ack_retry_delay,
+    retryable: |_| true,
+};
+
 pub(crate) async fn send_topology_snapshot_ack(link: &carrier::Link, sync_id: u64) -> bool {
-    let mut last_failure = None;
-    for attempt in 0..MAX_TOPOLOGY_ACK_SEND_ATTEMPTS {
-        let result = tokio::time::timeout(
-            TOPOLOGY_ACK_SEND_TIMEOUT,
-            link.send_control(&ControlMessage::TopologySyncAck { sync_id }),
-        )
-        .await;
-        match result {
-            Ok(Ok(())) => {
-                tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id, attempt = attempt + 1, "reliable topology snapshot acknowledgement sent");
-                return true;
-            }
-            Ok(Err(error)) => {
-                last_failure = Some(error.to_string());
-                tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id, attempt = attempt + 1, error = %error, "reliable topology snapshot acknowledgement send failed");
-            }
-            Err(_) => {
-                last_failure = Some("timeout".into());
-                tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id, attempt = attempt + 1, "reliable topology snapshot acknowledgement send timed out");
-            }
+    let ack = ControlMessage::TopologySyncAck { sync_id };
+    match send_control_retrying(link, &ack, &TOPOLOGY_ACK_RETRY).await {
+        Ok(()) => {
+            tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id, "reliable topology snapshot acknowledgement sent");
+            true
         }
-        if link.close_reason().is_some() || attempt + 1 == MAX_TOPOLOGY_ACK_SEND_ATTEMPTS {
-            break;
+        Err(error) => {
+            tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id, attempts = MAX_TOPOLOGY_ACK_SEND_ATTEMPTS, error = %error, "reliable topology snapshot acknowledgement delivery exhausted");
+            false
         }
-        tokio::time::sleep(topology_ack_retry_delay(attempt)).await;
     }
-    tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id, attempts = MAX_TOPOLOGY_ACK_SEND_ATTEMPTS, error = last_failure.as_deref().unwrap_or("unknown"), "reliable topology snapshot acknowledgement delivery exhausted");
-    false
 }
 
 pub(crate) async fn fanout_topology_delta(

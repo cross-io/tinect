@@ -213,7 +213,7 @@ pub(crate) async fn open_configured_circuit(
             );
             let open_message = ControlMessage::Open(request.clone());
             if let Err(error) =
-                send_control_with_admission_retry(link.as_ref(), &open_message).await
+                send_control_retrying(link.as_ref(), &open_message, &ADMISSION_RETRY).await
             {
                 circuit_opens.clear(link.instance(), request.circuit_id);
                 circuit_opens.cancel_attempt(&attempt);

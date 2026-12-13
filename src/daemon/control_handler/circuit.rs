@@ -3,8 +3,8 @@
 //! resolves the local source or exit state.
 
 use super::{
-    ControlHandler, OpenRejectReason, forward_failure_reason, send_control_with_admission_retry,
-    send_open_reject, send_retryable_open_reject,
+    ADMISSION_RETRY, ControlHandler, OpenRejectReason, forward_failure_reason,
+    send_control_retrying, send_open_reject, send_retryable_open_reject,
 };
 use crate::{
     circuit::lease::OpenResult,
@@ -72,9 +72,10 @@ impl ControlHandler {
                 return;
             }
         };
-        if let Err(error) = send_control_with_admission_retry(
+        if let Err(error) = send_control_retrying(
             binding.outgoing.as_ref(),
             &ControlMessage::Open(forwarded),
+            &ADMISSION_RETRY,
         )
         .await
         {
@@ -109,7 +110,7 @@ impl ControlHandler {
                     .install_circuit(link.instance(), circuit_id, data_key);
                 let acknowledgment = ControlMessage::open_ack(identity, circuit_id);
                 if let Err(error) =
-                    send_control_with_admission_retry(link.as_ref(), &acknowledgment).await
+                    send_control_retrying(link.as_ref(), &acknowledgment, &ADMISSION_RETRY).await
                 {
                     tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN acknowledgement send failed");
                 }
@@ -128,7 +129,8 @@ impl ControlHandler {
     ) {
         let link = &self.link;
         if let Some((key, previous)) = self.router.upstream(link.instance(), circuit_id) {
-            if let Err(error) = send_control_with_admission_retry(previous.as_ref(), message).await
+            if let Err(error) =
+                send_control_retrying(previous.as_ref(), message, &ADMISSION_RETRY).await
             {
                 self.router.abort_relay(key, link.instance());
                 tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN acknowledgement relay failed");
@@ -172,7 +174,7 @@ impl ControlHandler {
         {
             Ok(Some(previous)) => {
                 if let Err(error) =
-                    send_control_with_admission_retry(previous.as_ref(), message).await
+                    send_control_retrying(previous.as_ref(), message, &ADMISSION_RETRY).await
                 {
                     tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN rejection relay failed after local cleanup");
                     send_open_reject(
@@ -226,7 +228,7 @@ impl ControlHandler {
                 .release_circuit(link.instance(), circuit_id);
             if let Some(next) = closed.outgoing
                 && let Err(error) =
-                    send_control_with_admission_retry(next.outgoing.as_ref(), message).await
+                    send_control_retrying(next.outgoing.as_ref(), message, &ADMISSION_RETRY).await
             {
                 tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit CLOSE relay failed");
             }
@@ -249,7 +251,8 @@ impl ControlHandler {
         let key = BindingKey::new(link.instance(), circuit_id);
         match self.router.renew_binding(key, public_key, counter) {
             Ok(Some(next)) => {
-                if let Err(error) = send_control_with_admission_retry(next.as_ref(), message).await
+                if let Err(error) =
+                    send_control_retrying(next.as_ref(), message, &ADMISSION_RETRY).await
                 {
                     // RENEW arrived from the previous hop, so the failure
                     // feedback goes straight back on `link`.
@@ -259,7 +262,7 @@ impl ControlHandler {
                         circuit_id,
                         CircuitBrokenReason::RelayFailure.into(),
                     );
-                    let _ = send_control_with_admission_retry(link.as_ref(), &broken).await;
+                    let _ = send_control_retrying(link.as_ref(), &broken, &ADMISSION_RETRY).await;
                     tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit RENEW relay failed");
                 }
             }
@@ -267,7 +270,7 @@ impl ControlHandler {
                 let acknowledgment =
                     ControlMessage::circuit_renew_ack(identity, circuit_id, counter);
                 if let Err(error) =
-                    send_control_with_admission_retry(link.as_ref(), &acknowledgment).await
+                    send_control_retrying(link.as_ref(), &acknowledgment, &ADMISSION_RETRY).await
                 {
                     tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit RENEW acknowledgement send failed");
                 }
@@ -285,7 +288,7 @@ impl ControlHandler {
                     CircuitBrokenReason::RenewRejected.into(),
                 );
                 if let Err(send_error) =
-                    send_control_with_admission_retry(link.as_ref(), &broken).await
+                    send_control_retrying(link.as_ref(), &broken, &ADMISSION_RETRY).await
                 {
                     tracing::debug!(
                         peer_name = %link.peer,
@@ -324,7 +327,8 @@ impl ControlHandler {
             return;
         }
         if let Some((key, previous)) = self.router.upstream(link.instance(), circuit_id) {
-            if let Err(error) = send_control_with_admission_retry(previous.as_ref(), message).await
+            if let Err(error) =
+                send_control_retrying(previous.as_ref(), message, &ADMISSION_RETRY).await
             {
                 self.router.abort_relay(key, link.instance());
                 let broken = ControlMessage::circuit_broken(
@@ -332,7 +336,7 @@ impl ControlHandler {
                     circuit_id,
                     CircuitBrokenReason::RelayFailure.into(),
                 );
-                let _ = send_control_with_admission_retry(previous.as_ref(), &broken).await;
+                let _ = send_control_retrying(previous.as_ref(), &broken, &ADMISSION_RETRY).await;
                 tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit RENEW acknowledgement relay failed");
             }
         } else if !self.runtime.circuits.opens.resolve(
@@ -367,7 +371,7 @@ impl ControlHandler {
             let forwarded =
                 ControlMessage::circuit_broken(self.identity.as_ref(), circuit_id, reason_code);
             let send_result =
-                send_control_with_admission_retry(previous.as_ref(), &forwarded).await;
+                send_control_retrying(previous.as_ref(), &forwarded, &ADMISSION_RETRY).await;
             self.router.abort_relay(key, link.instance());
             if let Err(error) = send_result {
                 tracing::warn!(peer_name = %link.peer, ?circuit_id, error = %error, "circuit-broken feedback relay failed");

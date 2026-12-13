@@ -4,8 +4,8 @@ use super::circuit_resolution::{
     DestinationResolution, ResolvedCandidate, active_path_has_valid_proof, resolve_destination,
 };
 use super::control_handler::{
-    CONTROL_ADMISSION_RETRY_ATTEMPTS, is_local_control_admission,
-    is_local_control_admission_rejection, send_control_with_admission_retry,
+    ADMISSION_RETRY, CONTROL_ADMISSION_RETRY_ATTEMPTS, admission_backoff,
+    is_local_control_admission, is_local_control_admission_rejection, send_control_retrying,
 };
 use super::link_helpers::reconnect_jitter_seed;
 use super::support::unix_now;

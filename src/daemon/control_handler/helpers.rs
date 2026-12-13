@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{control::CircuitBrokenReason, daemon::runtime::LinkRegistry};
+use std::time::Duration;
 
 pub(crate) async fn notify_broken(
     links: &LinkRegistry,
@@ -26,42 +27,16 @@ pub(crate) async fn notify_broken(
             circuit_id,
             CircuitBrokenReason::LinkClosed.into(),
         );
-        const ATTEMPTS: usize = 3;
-        for attempt in 0..ATTEMPTS {
-            let result = tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                link.send_control(&message),
-            )
-            .await;
-            match result {
-                Ok(Ok(())) => break,
-                Ok(Err(carrier::CarrierError::AdmissionRejected)) if attempt + 1 < ATTEMPTS => {
-                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)))
-                        .await;
-                }
-                Ok(Err(error)) => {
-                    tracing::debug!(
-                        peer_name = %link.peer,
-                        peer_identity = %link.peer_identity,
-                        ?circuit_id,
-                        error = %error,
-                        "circuit-broken notification could not be delivered"
-                    );
-                    break;
-                }
-                Err(_) if attempt + 1 < ATTEMPTS => {
-                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)))
-                        .await;
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        peer_name = %link.peer,
-                        peer_identity = %link.peer_identity,
-                        ?circuit_id,
-                        "circuit-broken notification timed out"
-                    );
-                }
-            }
+        if let Err(error) =
+            send_control_retrying(link.as_ref(), &message, &BROKEN_NOTICE_RETRY).await
+        {
+            tracing::debug!(
+                peer_name = %link.peer,
+                peer_identity = %link.peer_identity,
+                ?circuit_id,
+                error = %error,
+                "circuit-broken notification could not be delivered"
+            );
         }
     }
 }
@@ -95,7 +70,7 @@ pub(crate) async fn send_open_reject(
     reason: OpenRejectReason,
 ) {
     let message = ControlMessage::open_reject(identity, circuit_id, retryable, reason.into());
-    if let Err(error) = send_control_with_admission_retry(link, &message).await {
+    if let Err(error) = send_control_retrying(link, &message, &ADMISSION_RETRY).await {
         tracing::debug!(
             peer_name = %link.peer_name(),
             ?circuit_id,
@@ -120,30 +95,65 @@ pub(crate) async fn send_retryable_open_reject(
     .await;
 }
 
-pub(crate) const CONTROL_ADMISSION_RETRY_ATTEMPTS: usize = 3;
+pub(crate) const CONTROL_ADMISSION_RETRY_ATTEMPTS: u8 = 3;
 
-pub(crate) async fn send_control_with_admission_retry(
+/// A bounded retry schedule for one control message.
+pub(crate) struct ControlRetry {
+    pub(crate) attempts: u8,
+    /// Bounds each attempt below the carrier's own control-stream timeout.
+    pub(crate) attempt_timeout: Option<Duration>,
+    /// The pause after the zero-based failed `attempt`.
+    pub(crate) backoff: fn(u8) -> Duration,
+    pub(crate) retryable: fn(&carrier::CarrierError) -> bool,
+}
+
+/// Retry local control-stream admission failures.
+pub(crate) const ADMISSION_RETRY: ControlRetry = ControlRetry {
+    attempts: CONTROL_ADMISSION_RETRY_ATTEMPTS,
+    attempt_timeout: None,
+    backoff: admission_backoff,
+    retryable: is_local_control_admission,
+};
+
+/// Notify a previous hop that its circuit broke without stalling Link
+/// teardown behind a saturated control stream.
+const BROKEN_NOTICE_RETRY: ControlRetry = ControlRetry {
+    attempts: 3,
+    attempt_timeout: Some(Duration::from_millis(500)),
+    backoff: |attempt| Duration::from_millis(20 * (u64::from(attempt) + 1)),
+    retryable: is_local_control_admission,
+};
+
+pub(crate) fn admission_backoff(attempt: u8) -> Duration {
+    Duration::from_millis(50 * (u64::from(attempt) + 1))
+}
+
+/// Send `message`, retrying each failure `retry` accepts while the Link stays
+/// open. An attempt that exceeds `retry.attempt_timeout` fails with
+/// `ControlStreamTimeout`.
+pub(crate) async fn send_control_retrying(
     link: &dyn LinkHandle,
     message: &ControlMessage,
+    retry: &ControlRetry,
 ) -> Result<(), carrier::CarrierError> {
-    for attempt in 0..CONTROL_ADMISSION_RETRY_ATTEMPTS {
-        match link
-            .send_control(message)
-            .await
-            .map_err(carrier::CarrierError::from)
-        {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if is_local_control_admission(&error)
-                    && attempt + 1 < CONTROL_ADMISSION_RETRY_ATTEMPTS =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                    .await;
-            }
-            Err(error) => return Err(error),
+    let mut attempt = 0;
+    loop {
+        let sent = link.send_control(message);
+        let result = match retry.attempt_timeout {
+            Some(limit) => tokio::time::timeout(limit, sent)
+                .await
+                .unwrap_or(Err(crate::link::LinkError::ControlStreamTimeout)),
+            None => sent.await,
+        };
+        let Err(error) = result.map_err(carrier::CarrierError::from) else {
+            return Ok(());
+        };
+        if attempt + 1 >= retry.attempts || link.is_closed() || !(retry.retryable)(&error) {
+            return Err(error);
         }
+        tokio::time::sleep((retry.backoff)(attempt)).await;
+        attempt += 1;
     }
-    unreachable!("control admission retry loop always returns on its final attempt")
 }
 
 /// Wait for the first authenticated Link without repeatedly scanning the

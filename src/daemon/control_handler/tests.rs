@@ -323,7 +323,7 @@ async fn control_admission_retry_retries_only_local_transient_failures() {
         Err(LinkError::ControlStreamTimeout),
         Ok(()),
     ]);
-    send_control_with_admission_retry(&link, &ControlMessage::Ping)
+    send_control_retrying(&link, &ControlMessage::Ping, &ADMISSION_RETRY)
         .await
         .unwrap();
     let messages = link.controls();
@@ -336,7 +336,7 @@ async fn control_admission_retry_retries_only_local_transient_failures() {
 
     let terminal = control_test_link([Err(LinkError::WouldBlock)]);
     assert!(matches!(
-        send_control_with_admission_retry(&terminal, &ControlMessage::Pong).await,
+        send_control_retrying(&terminal, &ControlMessage::Pong, &ADMISSION_RETRY).await,
         Err(carrier::CarrierError::WouldBlock)
     ));
     assert_eq!(terminal.controls().len(), 1);
@@ -2261,10 +2261,33 @@ async fn control_admission_retry_surfaces_error_after_exhausting_attempts() {
         Err(LinkError::AdmissionRejected),
     ]);
     assert!(matches!(
-        send_control_with_admission_retry(&link, &ControlMessage::Ping).await,
+        send_control_retrying(&link, &ControlMessage::Ping, &ADMISSION_RETRY).await,
         Err(carrier::CarrierError::AdmissionRejected)
     ));
-    assert_eq!(link.controls().len(), CONTROL_ADMISSION_RETRY_ATTEMPTS);
+    assert_eq!(
+        link.controls().len(),
+        usize::from(CONTROL_ADMISSION_RETRY_ATTEMPTS)
+    );
+}
+
+#[tokio::test]
+async fn control_retry_policy_bounds_attempts_and_selects_retried_failures() {
+    const RETRY_ANY: ControlRetry = ControlRetry {
+        attempts: 2,
+        attempt_timeout: None,
+        backoff: |_| std::time::Duration::ZERO,
+        retryable: |_| true,
+    };
+    let link = control_test_link([
+        Err(LinkError::EndpointClosed),
+        Err(LinkError::WouldBlock),
+        Ok(()),
+    ]);
+    assert!(matches!(
+        send_control_retrying(&link, &ControlMessage::Ping, &RETRY_ANY).await,
+        Err(carrier::CarrierError::WouldBlock)
+    ));
+    assert_eq!(link.controls().len(), 2);
 }
 
 #[tokio::test]

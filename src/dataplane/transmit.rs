@@ -752,4 +752,34 @@ mod tests {
         flows.insert(flow(capacity));
         assert_eq!(flows.eviction_candidate(&flow(0)), Some(&flow(1)));
     }
+
+    #[tokio::test]
+    async fn binding_health_edges_wake_route_refresh_without_duplicate_notifications() {
+        let opens = CircuitOpenManager::default();
+        let healthy = AtomicBool::new(true);
+
+        let generation = opens.active_generation();
+        assert!(!set_binding_health(&healthy, true, &opens));
+        assert_eq!(opens.active_generation(), generation);
+
+        assert!(set_binding_health(&healthy, false, &opens));
+        tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            opens.wait_active_change(generation),
+        )
+        .await
+        .expect("a binding health failure must wake route refresh");
+
+        let unhealthy_generation = opens.active_generation();
+        assert!(!set_binding_health(&healthy, false, &opens));
+        assert_eq!(opens.active_generation(), unhealthy_generation);
+
+        assert!(set_binding_health(&healthy, true, &opens));
+        tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            opens.wait_active_change(unhealthy_generation),
+        )
+        .await
+        .expect("binding health recovery must wake route refresh");
+    }
 }

@@ -164,7 +164,9 @@ impl FakeIpMode for TestFakeIpReturnRewriter {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secure_receive_covers_direction_and_admission_rejection_paths() {
-    if unsafe { libc::geteuid() } != 0 || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none() {
+    if crate::platform::effective_uid() != 0
+        || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+    {
         return;
     }
     let _network_namespace = crate::test_support::NetworkNamespace::enter();
@@ -286,7 +288,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_opens: opens,
         return_flows,
@@ -471,7 +473,9 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secure_router_reads_tun_and_encrypts_selected_route() {
-    if unsafe { libc::geteuid() } != 0 || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none() {
+    if crate::platform::effective_uid() != 0
+        || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+    {
         return;
     }
     let _network_namespace = crate::test_support::NetworkNamespace::enter();
@@ -544,7 +548,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_dns: CircuitDnsClient::default(),
     };
@@ -1017,7 +1021,8 @@ async fn secure_sender_health_reset_timer_does_not_revive_a_closed_link() {
 
 #[cfg(target_os = "linux")]
 fn skip_unless_privileged() -> bool {
-    (unsafe { libc::geteuid() }) != 0 || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
+    crate::platform::effective_uid() != 0
+        || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
 }
 
 #[cfg(target_os = "linux")]
@@ -1140,7 +1145,7 @@ fn test_receive_context(
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_opens: CircuitOpenManager::default(),
         return_flows: crate::return_path::ReturnFlowTable::default(),
@@ -1161,7 +1166,7 @@ fn test_inbound_dispatch(identity: Arc<SigningKey>) -> InboundDispatch {
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_dns: CircuitDnsClient::default(),
     }
@@ -1396,17 +1401,10 @@ async fn secure_receive_relays_frames_and_reports_unknown_sessions() {
 
     let relay_circuit = CircuitId([251; 16]);
     let relay_labels = RelayLabelTables::default();
-    let table = Arc::new(std::sync::RwLock::new(LabelTable::default()));
+    let table = Arc::new(parking_lot::RwLock::new(LabelTable::default()));
     let outgoing: crate::link::LinkRef = relay_client.clone();
-    table
-        .write()
-        .unwrap()
-        .install(relay_circuit, outgoing)
-        .unwrap();
-    relay_labels
-        .write()
-        .unwrap()
-        .insert(server_link.instance(), table);
+    table.write().install(relay_circuit, outgoing).unwrap();
+    relay_labels.write().insert(server_link.instance(), table);
 
     let metrics = Arc::new(Observability::new(0));
     let supervisor = DaemonSupervisor::default();

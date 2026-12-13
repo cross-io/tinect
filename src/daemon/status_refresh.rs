@@ -19,7 +19,6 @@ pub(crate) async fn refresh_status_snapshot(
 ) {
     let metrics = links
         .lock()
-        .expect("link registry lock")
         .iter()
         .map(|(peer, link)| (peer.clone(), link.metrics()))
         .collect::<HashMap<_, _>>();
@@ -163,7 +162,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let node_names = observable_node_names(&config);
@@ -234,7 +233,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let node_names = observable_node_names(&config);
@@ -330,7 +329,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -366,7 +365,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let observability = Arc::new(Observability::new(0));
         let supervisor = DaemonSupervisor::default();

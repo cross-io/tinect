@@ -16,7 +16,7 @@ pub fn network_plan(
     if !tun.enabled {
         return Ok(Vec::new());
     }
-    if require_root && unsafe { geteuid() } != 0 {
+    if require_root && super::effective_uid() != 0 {
         return Err(PlatformError::Permission);
     }
     let mut plan = Vec::new();
@@ -147,19 +147,6 @@ pub fn run_lifecycle_hooks(
             failures.join("; ")
         )))
     }
-}
-
-#[cfg(unix)]
-unsafe fn geteuid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() }
-}
-
-#[cfg(not(unix))]
-unsafe fn geteuid() -> u32 {
-    1
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

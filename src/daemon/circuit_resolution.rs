@@ -23,7 +23,6 @@ pub(crate) async fn active_path_proof_valid_until(
     let first_hop = active.path.get(1)?;
     let first_link_valid = links
         .lock()
-        .expect("link registry lock")
         .values()
         .any(|link| link.instance() == active.link_instance && link.peer_identity == *first_hop);
     if !first_link_valid {
@@ -88,12 +87,7 @@ async fn resolve_candidates(
     topology: &SharedTopology,
 ) -> Vec<ResolvedCandidate> {
     let paths = resolve_paths(c, destination, topology).await;
-    let connected = links
-        .lock()
-        .expect("link registry lock")
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let connected = links.lock().values().cloned().collect::<Vec<_>>();
     let mut candidates = Vec::new();
     for (candidate_rank, path) in paths.into_iter().enumerate() {
         let Some(next_hop) = path.get(1) else {
@@ -403,7 +397,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn empty_resolution_is_temporarily_unavailable_without_an_active_lease() {
         let config = crate::daemon::test_support::minimal_config();
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let result = resolve_destination(&config, "missing", &links, &topology, None, 4, 9).await;
         assert!(result.candidates.is_empty());
@@ -420,7 +414,7 @@ pub(crate) mod tests {
         let config = config_with_client_peer(&pair.client_key, Vec::new());
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -484,7 +478,7 @@ pub(crate) mod tests {
                 paths: Vec::new(),
             },
         );
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let result = resolve_destination(&config, "exit", &links, &topology, None, 1, 1).await;
         // The manual path resolves to [local, relay, exit], but no registered
@@ -523,7 +517,7 @@ pub(crate) mod tests {
         assert_eq!(pair.server_link.peer_identity, relay);
         pair.server_link.mark_topology_snapshot_received();
         pair.server_link.mark_topology_snapshot_acknowledged();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -538,7 +532,7 @@ pub(crate) mod tests {
         let config = config_with_client_peer(&pair.client_key, Vec::new());
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));

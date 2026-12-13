@@ -107,7 +107,7 @@ pub(crate) fn outbound_attempt_timeout(_health: &LinkHealthConfig) -> std::time:
 /// replacement.
 pub(crate) async fn register_link(links: &LinkRegistry, candidate: Arc<carrier::Link>) -> bool {
     let replaced = {
-        let mut registered = links.lock().expect("link registry lock");
+        let mut registered = links.lock();
         match registered.get(&candidate.peer) {
             Some(current) => {
                 let previous = current.clone();
@@ -134,7 +134,7 @@ pub(crate) async fn remove_link_if_current(
     opens: &dataplane::CircuitOpenManager,
 ) {
     let removed = {
-        let mut registered = links.lock().expect("link registry lock");
+        let mut registered = links.lock();
         if registered
             .get(peer)
             .is_some_and(|current| current.instance() == instance)

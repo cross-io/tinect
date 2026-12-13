@@ -12,11 +12,12 @@ use crate::{
     status::{CircuitStatus, DaemonState, LinkStatus, MigrationState, RouteStatus, Status},
     topology::Topology,
 };
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     future::Future,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -31,11 +32,11 @@ pub use task_group::TaskGroup;
 
 // The link registry is touched from the accept loop, dialers, control
 // handlers and health/topology tasks. All critical sections are short
-// HashMap operations without any await point. A std Mutex makes that boundary
+// HashMap operations without any await point. A synchronous Mutex makes that boundary
 // explicit: accidentally retaining its guard across an await makes a
 // supervised Tokio task non-Send and fails compilation instead of stalling
 // Link registration at runtime.
-pub type LinkRegistry = Arc<StdMutex<HashMap<String, Arc<Link>>>>;
+pub type LinkRegistry = Arc<Mutex<HashMap<String, Arc<Link>>>>;
 pub type SharedTopology = Arc<RwLock<Topology>>;
 pub type SharedDaemonState = Arc<RwLock<DaemonState>>;
 
@@ -49,7 +50,7 @@ pub struct DaemonSupervisor {
 
 struct SupervisorInner {
     cancellation: CancellationToken,
-    tasks: StdMutex<JoinSet<()>>,
+    tasks: Mutex<JoinSet<()>>,
     active: Arc<AtomicUsize>,
     failures: AtomicUsize,
     shutting_down: AtomicBool,
@@ -73,7 +74,7 @@ impl Default for SupervisorInner {
     fn default() -> Self {
         Self {
             cancellation: CancellationToken::new(),
-            tasks: StdMutex::new(JoinSet::new()),
+            tasks: Mutex::new(JoinSet::new()),
             active: Arc::new(AtomicUsize::new(0)),
             failures: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -112,7 +113,7 @@ impl DaemonSupervisor {
         }
         let cancellation = self.token();
         let active = self.inner.active.clone();
-        let mut tasks = self.inner.tasks.lock().expect("supervisor task lock");
+        let mut tasks = self.inner.tasks.lock();
         while let Some(result) = tasks.try_join_next() {
             if let Err(error) = result {
                 self.inner.failures.fetch_add(1, Ordering::Relaxed);
@@ -153,7 +154,7 @@ impl DaemonSupervisor {
         }
         self.inner.cancellation.cancel();
         let mut tasks = {
-            let mut registered = self.inner.tasks.lock().expect("supervisor task lock");
+            let mut registered = self.inner.tasks.lock();
             std::mem::take(&mut *registered)
         };
         let previous_failures = self.inner.failures.load(Ordering::Relaxed);
@@ -218,7 +219,7 @@ impl Runtime {
         Ok(Self {
             config,
             dns,
-            links: Arc::new(StdMutex::new(HashMap::new())),
+            links: Arc::new(Mutex::new(HashMap::new())),
             topology: Arc::new(RwLock::new(Topology::default())),
             state,
             observability,
@@ -419,7 +420,7 @@ mod tests {
         };
         let runtime = Runtime::new(config).unwrap();
         assert_eq!(runtime.state.blocking_read().status.node, "a");
-        assert!(runtime.links.lock().expect("link registry lock").is_empty());
+        assert!(runtime.links.lock().is_empty());
         assert_eq!(runtime.circuits.opens.active_generation(), 0);
     }
 
@@ -528,10 +529,10 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(supervisor.inner.tasks.lock().unwrap().len() <= 1);
+            assert!(supervisor.inner.tasks.lock().len() <= 1);
         }
         supervisor.shutdown(Duration::from_secs(1)).await.unwrap();
-        assert!(supervisor.inner.tasks.lock().unwrap().is_empty());
+        assert!(supervisor.inner.tasks.lock().is_empty());
     }
 
     #[tokio::test]

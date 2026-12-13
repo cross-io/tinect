@@ -340,12 +340,7 @@ async fn up_loaded(
             let router = dataplane::spawn_tun_router_secure(
                 device,
                 route_snapshot,
-                links
-                    .lock()
-                    .expect("link registry lock")
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                links.lock().values().cloned().collect::<Vec<_>>(),
                 local_identity.clone(),
                 dataplane::RouterEgress {
                     remote: egress.clone(),
@@ -537,7 +532,6 @@ async fn up_loaded(
                         router.replace_routes(snapshot).await;
                         let connected = refresh_links
                             .lock()
-                            .expect("link registry lock")
                             .values()
                             .cloned()
                             .collect::<Vec<_>>();
@@ -637,12 +631,7 @@ async fn up_loaded(
     }
     // Closing Links first wakes protocol readers and prevents a still-open
     // connection from outliving the network resources that shutdown releases.
-    let registered_links = links
-        .lock()
-        .expect("link registry lock")
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let registered_links = links.lock().values().cloned().collect::<Vec<_>>();
     for link in registered_links {
         link.close("daemon shutdown");
     }

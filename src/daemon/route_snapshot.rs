@@ -20,12 +20,7 @@ pub(crate) async fn build_route_snapshot(
     topology: &SharedTopology,
     circuit_opens: &dataplane::CircuitOpenManager,
 ) -> dataplane::RouteSnapshot {
-    let connected = links
-        .lock()
-        .expect("link registry lock")
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let connected = links.lock().values().cloned().collect::<Vec<_>>();
     let active_circuits = circuit_opens
         .active_circuits()
         .await
@@ -209,7 +204,7 @@ mod tests {
     #[tokio::test]
     async fn empty_active_snapshot_has_no_secure_or_domain_bindings() {
         let config = crate::daemon::test_support::minimal_config();
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = dataplane::CircuitOpenManager::default();
 
@@ -228,7 +223,7 @@ mod tests {
         );
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -259,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn route_snapshot_skips_bad_peer_keys_and_leases_without_active_circuits() {
         let pair = link_pair_with_client_key(identity::generate()).await;
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = dataplane::CircuitOpenManager::default();
 
@@ -282,7 +277,7 @@ mod tests {
         let config = config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
 
         // A one-hop lease has no second hop to bridge.
@@ -337,7 +332,7 @@ mod tests {
         );
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -375,7 +370,7 @@ mod tests {
         assert!(!config.domain_route_imports().is_empty());
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));

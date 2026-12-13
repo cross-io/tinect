@@ -40,7 +40,7 @@ impl RouteOperationReceipt {
 
 #[derive(Clone)]
 pub(crate) struct RouteOperations {
-    pending: Arc<std::sync::Mutex<Vec<Arc<PendingRouteOperation>>>>,
+    pending: Arc<parking_lot::Mutex<Vec<Arc<PendingRouteOperation>>>>,
     ownership: Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>>,
 }
 
@@ -84,7 +84,7 @@ impl RouteOperations {
             }),
             ownership: self.ownership.clone(),
         };
-        let mut pending = self.pending.lock().expect("route operation lock");
+        let mut pending = self.pending.lock();
         pending.retain(|operation| {
             !operation
                 .consumed
@@ -95,7 +95,7 @@ impl RouteOperations {
     }
 
     fn take_pending(&self) -> Vec<RouteOperationReceipt> {
-        std::mem::take(&mut *self.pending.lock().expect("route operation lock"))
+        std::mem::take(&mut *self.pending.lock())
             .into_iter()
             .map(|pending| RouteOperationReceipt {
                 pending,
@@ -105,10 +105,7 @@ impl RouteOperations {
     }
 
     fn requeue(&self, receipt: RouteOperationReceipt) {
-        self.pending
-            .lock()
-            .expect("route operation lock")
-            .push(receipt.pending);
+        self.pending.lock().push(receipt.pending);
     }
 }
 

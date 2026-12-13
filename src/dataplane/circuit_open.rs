@@ -180,15 +180,12 @@ type CircuitSlots = Arc<Mutex<HashMap<String, CircuitSlot>>>;
 /// any exit path, including a panic unwind) releases the claim, so a worker
 /// that dies cannot strand its destination forever.
 pub struct WorkerClaim {
-    workers: Arc<std::sync::Mutex<HashSet<String>>>,
+    workers: Arc<parking_lot::Mutex<HashSet<String>>>,
     destination: String,
 }
 impl Drop for WorkerClaim {
     fn drop(&mut self) {
-        self.workers
-            .lock()
-            .expect("worker claim lock")
-            .remove(&self.destination);
+        self.workers.lock().remove(&self.destination);
     }
 }
 
@@ -256,7 +253,7 @@ pub struct CircuitOpenManager {
     circuit_id_generator: Arc<CircuitIdGenerator>,
     authorized_links: AuthorizedOpenLinks,
     slots: CircuitSlots,
-    active_workers: Arc<std::sync::Mutex<HashSet<String>>>,
+    active_workers: Arc<parking_lot::Mutex<HashSet<String>>>,
     active_changed: Arc<tokio::sync::Notify>,
     active_generation: Arc<AtomicU64>,
     next_lease_epoch: Arc<AtomicU64>,
@@ -1290,7 +1287,7 @@ impl CircuitOpenManager {
     /// when dropped, so a panicking worker cannot leave the destination
     /// permanently unclaimable.
     pub fn claim_worker(&self, destination: &str) -> Option<WorkerClaim> {
-        let mut workers = self.active_workers.lock().expect("worker claim lock");
+        let mut workers = self.active_workers.lock();
         if !workers.insert(destination.to_owned()) {
             return None;
         }

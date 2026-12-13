@@ -627,7 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn single_link_startup_wait_honors_an_expired_deadline_without_polling() {
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let opens = dataplane::CircuitOpenManager::default();
         assert!(
             wait_for_any_link(&links, &opens, std::time::Duration::ZERO)
@@ -778,7 +778,7 @@ mod tests {
             .active_for_destination("exit")
             .await
             .unwrap();
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let supervisor = DaemonSupervisor::default();
         hard_revoke_active_circuit(
             &runtime.circuits.opens,
@@ -890,7 +890,7 @@ mod tests {
             last_error: None,
             metrics: None,
         });
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let opens = dataplane::CircuitOpenManager::default();
         mark_link(&state, "exit", false, Some("down".into())).await;
         mark_current_link(&state, &links, "exit", 99, true, None, &opens).await;
@@ -907,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn candidate_resolution_without_a_candidate_preserves_unavailable_state() {
         let config = crate::daemon::test_support::minimal_config();
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let resolution =
             resolve_destination(&config, "missing", &links, &topology, None, 0, 0).await;
@@ -1017,13 +1017,7 @@ mod tests {
 
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
-                if let Some(link) = runtime
-                    .links
-                    .lock()
-                    .expect("link registry lock")
-                    .get("client")
-                    .cloned()
-                {
+                if let Some(link) = runtime.links.lock().get("client").cloned() {
                     break link;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1264,7 +1258,6 @@ mod tests {
         runtime
             .links
             .lock()
-            .unwrap()
             .insert("exit".into(), server_link.clone());
         server_link.set_healthy(true);
         let circuit_id = tinect::circuit::CircuitId([7; 16]);
@@ -1430,7 +1423,6 @@ mod tests {
         runtime
             .links
             .lock()
-            .unwrap()
             .insert("client".into(), server_link.clone());
         let next_key = identity::generate();
         let next_public = identity::encode_public(&next_key.verifying_key());
@@ -1501,7 +1493,6 @@ mod tests {
         runtime
             .links
             .lock()
-            .unwrap()
             .insert("next".into(), next_link.clone());
         let transit = tinect::policy::TransitPolicy::new(true, HashMap::new());
         let router = Arc::new(Router::new(
@@ -2107,7 +2098,6 @@ mod tests {
         source_runtime
             .links
             .lock()
-            .unwrap()
             .insert("server".into(), client_link.clone());
         let source_supervisor = DaemonSupervisor::default();
         let source_context = Arc::new(daemon::circuit_reconciler::CircuitReconcileContext::new(
@@ -2293,7 +2283,6 @@ mod tests {
         runtime
             .links
             .lock()
-            .unwrap()
             .insert("client".into(), server_link.clone());
         let transit = tinect::policy::TransitPolicy::new(true, HashMap::new());
         let router = Arc::new(Router::new(
@@ -2491,9 +2480,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(server_link.queue_topology_deltas(full).await);
-        let registry: tinect::runtime::LinkRegistry = Arc::new(std::sync::Mutex::new(
-            std::collections::HashMap::from([("peer".into(), server_link.clone())]),
-        ));
+        let registry: tinect::runtime::LinkRegistry =
+            Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
+                ("peer".into(), server_link.clone()),
+            ])));
         let extra = LinkStateAdvertisement {
             origin: "ffffffffffffffffffffffffffffffff".into(),
             sequence: 1,

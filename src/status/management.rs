@@ -151,7 +151,7 @@ pub fn bind_status_socket(path: impl AsRef<Path>) -> io::Result<BoundStatusSocke
         std::fs::create_dir_all(parent)?;
     }
     if let Ok(identity) = socket_identity(path) {
-        if identity.uid != unsafe { geteuid() } {
+        if identity.uid != crate::platform::effective_uid() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "refusing to replace a foreign-UID status socket",
@@ -282,14 +282,6 @@ async fn handle_client(mut stream: UnixStream, state: Arc<RwLock<DaemonState>>) 
             }
         }
     }
-}
-
-#[cfg(unix)]
-unsafe fn geteuid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

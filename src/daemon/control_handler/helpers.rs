@@ -168,7 +168,6 @@ pub(crate) fn registered_link_by_instance(
 ) -> Option<Arc<carrier::Link>> {
     links
         .lock()
-        .expect("link registry lock")
         .values()
         .find(|link| link.instance() == instance)
         .cloned()
@@ -263,13 +262,7 @@ pub(crate) async fn wait_for_any_link(
         // registers concurrently, either this read sees it or the subsequent
         // waiter sees the changed generation; neither outcome loses wakeup.
         let generation = opens.active_generation();
-        if let Some(link) = links
-            .lock()
-            .expect("link registry lock")
-            .values()
-            .next()
-            .cloned()
-        {
+        if let Some(link) = links.lock().values().next().cloned() {
             return Some(link);
         }
         if Instant::now() >= deadline {

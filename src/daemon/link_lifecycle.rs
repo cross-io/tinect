@@ -184,7 +184,6 @@ pub(crate) async fn start_links(
                 // forever.
                 let registered_link = outbound_links
                     .lock()
-                    .expect("link registry lock")
                     .get(&peer_name)
                     .cloned();
                 if let Some(link) = registered_link {
@@ -395,12 +394,7 @@ mod tests {
     }
 
     fn registered_link(runtime: &Runtime, peer: &str) -> Option<Arc<carrier::Link>> {
-        runtime
-            .links
-            .lock()
-            .expect("link registry lock")
-            .get(peer)
-            .cloned()
+        runtime.links.lock().get(peer).cloned()
     }
 
     async fn link_last_error(runtime: &Runtime, peer: &str) -> Option<String> {
@@ -647,7 +641,6 @@ mod tests {
         runtime
             .links
             .lock()
-            .expect("link registry lock")
             .insert("b".into(), pair.client_link.clone());
         let supervisor = DaemonSupervisor::default();
         start_links(&config, &runtime, supervisor.clone(), &key)
@@ -691,7 +684,6 @@ mod tests {
         runtime
             .links
             .lock()
-            .expect("link registry lock")
             .insert("b".into(), pair.client_link.clone());
         let supervisor = DaemonSupervisor::default();
         start_links(&config, &runtime, supervisor.clone(), &key)

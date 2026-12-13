@@ -4,10 +4,8 @@
 //! socket or QUIC dependency, so callers cannot accidentally claim ordering
 //! of asynchronous carrier writes as a protocol guarantee.
 
-use std::{
-    collections::VecDeque,
-    sync::{Mutex, MutexGuard},
-};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PriorityClass {
@@ -71,7 +69,7 @@ impl Drop for QueuedStream<'_> {
         let Some(ticket) = self.ticket.take() else {
             return;
         };
-        let mut state = self.gate.lock_state();
+        let mut state = self.gate.state.lock();
         let index = Admission::index(self.class);
         state.admission.cancel(self.class, ticket);
         if let Some(position) = state.granted[index]
@@ -87,12 +85,6 @@ impl Drop for QueuedStream<'_> {
 }
 
 impl Gate {
-    fn lock_state(&self) -> MutexGuard<'_, GateState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn stream_limits(class: PriorityClass) -> Option<(usize, usize)> {
         match class {
             PriorityClass::S0 => Some((MAX_S0_PENDING, MAX_S0_PENDING_BYTES)),
@@ -136,7 +128,7 @@ impl Gate {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut state = self.lock_state();
+                let mut state = self.state.lock();
                 if queued.ticket.is_none() {
                     let current = state.admission.pending(class);
                     if Self::stream_limits(class).is_some_and(|(count, byte_limit)| {
@@ -172,7 +164,7 @@ impl Gate {
             class,
             PriorityClass::D0 | PriorityClass::D1 | PriorityClass::D2
         ));
-        let Ok(mut state) = self.state.try_lock() else {
+        let Some(mut state) = self.state.try_lock() else {
             return false;
         };
         let ticket = state.admission.enqueue(class, 0);
@@ -319,7 +311,7 @@ mod tests {
     async fn stream_byte_budget_rejects_before_admission() {
         let gate = Gate::default();
         {
-            let mut state = gate.state.lock().unwrap();
+            let mut state = gate.state.lock();
             state
                 .admission
                 .enqueue(PriorityClass::S1, MAX_S1_PENDING_BYTES);
@@ -330,24 +322,13 @@ mod tests {
     #[tokio::test]
     async fn cancelled_stream_waiter_releases_its_exact_queue_budget() {
         let gate = std::sync::Arc::new(Gate::default());
-        gate.state
-            .lock()
-            .unwrap()
-            .admission
-            .enqueue(PriorityClass::S0, 1);
+        gate.state.lock().admission.enqueue(PriorityClass::S0, 1);
         let waiter_gate = gate.clone();
         let waiter =
             tokio::spawn(async move { waiter_gate.admit_stream(PriorityClass::S1, 123).await });
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
-                if gate
-                    .state
-                    .lock()
-                    .unwrap()
-                    .admission
-                    .pending(PriorityClass::S1)
-                    == 1
-                {
+                if gate.state.lock().admission.pending(PriorityClass::S1) == 1 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -358,7 +339,7 @@ mod tests {
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
 
-        let state = gate.state.lock().unwrap();
+        let state = gate.state.lock();
         assert_eq!(state.admission.pending(PriorityClass::S1), 0);
         assert_eq!(state.admission.pending_bytes(PriorityClass::S1), 0);
         assert!(state.granted[Admission::index(PriorityClass::S1)].is_empty());
@@ -368,7 +349,7 @@ mod tests {
     fn dropping_a_granted_stream_removes_only_its_ticket() {
         let gate = Gate::default();
         let ticket = {
-            let mut state = gate.state.lock().unwrap();
+            let mut state = gate.state.lock();
             let ticket = state.admission.enqueue(PriorityClass::S0, 7);
             state.granted[Admission::index(PriorityClass::S0)].push_back(ticket);
             ticket
@@ -379,7 +360,7 @@ mod tests {
             class: PriorityClass::S0,
             ticket: Some(ticket),
         });
-        let state = gate.state.lock().unwrap();
+        let state = gate.state.lock();
         assert_eq!(state.admission.pending(PriorityClass::S0), 0);
         assert!(state.granted[Admission::index(PriorityClass::S0)].is_empty());
     }

@@ -55,7 +55,6 @@ pub(crate) async fn start(
                 let current_links: HashSet<String> = context
                     .links
                     .lock()
-                    .expect("link registry lock")
                     .keys()
                     .cloned()
                     .collect();

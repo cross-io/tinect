@@ -38,6 +38,7 @@ hkdf = "0.13.0"
 inout = "0.2.2"
 ipnet = { version = "2.12.1", features = ["serde"] }
 libc = "0.2.189"
+parking_lot = "0.13"
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.14.8"
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
@@ -46,25 +47,26 @@ serde_json = "1.0.151"
 serde_yaml = "0.9.34"
 sha2 = "0.11.0"
 thiserror = "2.0.19"
-tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.19", features = ["rt"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 tun = { version = "0.8.14", features = ["async"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
-tinect-fake-tcp = { path = "crates/tinect-fake-tcp" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util = "0.3.33"
 mnl = "0.3.1"
 nftnl = { version = "0.9.3", features = ["nftnl-1-2-6"] }
 rtnetlink = "0.21.0"
+tinect-fake-tcp = { path = "crates/tinect-fake-tcp" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pfctl = { git = "https://github.com/ihciah/pfctl-rs.git", rev = "c9b32b7" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.53.1", features = ["test-util"] }
 
 [build-dependencies]
 vergen-gix = "10.0.2"

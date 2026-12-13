@@ -9,7 +9,9 @@ use super::PlatformError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use tokio::sync::{mpsc, oneshot};
 
@@ -164,16 +166,8 @@ struct Worker {
 #[cfg(target_os = "linux")]
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.sender
-            .get_mut()
-            .expect("conntrack sender mutex poisoned")
-            .take();
-        if let Some(thread) = self
-            .thread
-            .get_mut()
-            .expect("conntrack thread mutex poisoned")
-            .take()
-        {
+        self.sender.get_mut().take();
+        if let Some(thread) = self.thread.get_mut().take() {
             let _ = thread.join();
         }
     }
@@ -273,7 +267,6 @@ impl DirectConntrack {
                 .worker
                 .sender
                 .lock()
-                .map_err(|_| PlatformError::Command("ctnetlink worker lock poisoned".into()))?
                 .as_ref()
                 .cloned()
                 .ok_or_else(|| PlatformError::Command("ctnetlink worker stopped".into()))?;
@@ -1342,31 +1335,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_reports_lock_poisoned() {
-        let conntrack = DirectConntrack {
-            zone: 1,
-            worker: Arc::new(Worker {
-                sender: Mutex::new(None),
-                thread: Mutex::new(None),
-            }),
-        };
-        let worker = conntrack.worker.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = worker.sender.lock().unwrap();
-            panic!("poison the sender mutex for the test");
-        })
-        .join();
-        let key = conntrack.flow_key(&ipv4_udp_packet()).unwrap();
-        let error = conntrack.delete_fallback(key).await.unwrap_err();
-        assert!(error.to_string().contains("lock poisoned"));
-        // Clear the poison so the worker's Drop does not panic on the
-        // deliberately poisoned mutex.
-        conntrack.worker.sender.clear_poison();
-    }
-
-    #[tokio::test]
     async fn direct_conntrack_worker_opens_flushes_and_deletes_idempotently() {
-        if unsafe { libc::geteuid() } != 0
+        if crate::platform::effective_uid() != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
             return;

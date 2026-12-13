@@ -162,12 +162,7 @@ pub(crate) async fn fanout_topology_delta(
     if advertisements.is_empty() {
         return;
     }
-    let peers = links
-        .lock()
-        .expect("link registry lock")
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let peers = links.lock().values().cloned().collect::<Vec<_>>();
     let mut last_snapshot_request = None;
     for peer in peers {
         if peer.instance() == incoming_instance {
@@ -715,7 +710,7 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_skips_empty_deltas_without_touching_links() {
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         fanout_topology_delta(0, Vec::new(), &links).await;
     }
 
@@ -732,7 +727,7 @@ mod tests {
             .map(unsigned_lsa)
             .collect::<Vec<_>>();
         assert!(pair.server_link.queue_topology_deltas(filled).await);
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));

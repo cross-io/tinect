@@ -15,11 +15,9 @@ use chacha20poly1305::{
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use inout::InOutBuf;
+use parking_lot::Mutex;
 use sha2::Sha256;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 const DOMAIN: &[u8] = b"tinect-physical-payload-v2\0";
@@ -419,12 +417,7 @@ impl PhysicalSession {
                 .map_err(|_| PhysicalError::Authentication)?;
             decode_control(form, plain)?
         };
-        if !self
-            .replay
-            .lock()
-            .expect("physical replay lock")
-            .accept(sequence)
-        {
+        if !self.replay.lock().accept(sequence) {
             return Err(PhysicalError::Replay);
         }
         Ok(payload)

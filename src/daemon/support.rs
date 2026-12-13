@@ -249,7 +249,7 @@ pub(crate) async fn mark_current_link(
     error: Option<String>,
     opens: &dataplane::CircuitOpenManager,
 ) {
-    let current = links.lock().expect("link registry lock").get(peer).cloned();
+    let current = links.lock().get(peer).cloned();
     if current
         .as_ref()
         .is_some_and(|current| current.instance() != instance)
@@ -277,7 +277,7 @@ pub(crate) async fn mark_unbound_link(
     peer: &str,
     error: Option<String>,
 ) {
-    if links.lock().expect("link registry lock").contains_key(peer) {
+    if links.lock().contains_key(peer) {
         tracing::debug!(%peer, "discarding link-attempt failure for a currently registered Link");
         return;
     }

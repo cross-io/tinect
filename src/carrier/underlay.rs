@@ -1,6 +1,7 @@
 //! Shared UDP underlay for Quinn and the RFC-0014 bare Physical carrier.
 use super::{BareDatagram, CarrierError, InboundPacketKind};
 use crate::config::CarrierProtocol;
+use parking_lot::Mutex;
 use quinn::{AsyncUdpSocket, Endpoint, ServerConfig, UdpPoller};
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -8,7 +9,7 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
 };
 use tokio::sync::{Notify, mpsc};
@@ -31,7 +32,7 @@ impl ReceiveIdRoutes {
                 "zero receive id",
             ));
         }
-        match self.0.lock().expect("receive-id route lock").entry(id) {
+        match self.0.lock().entry(id) {
             Entry::Occupied(_) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "receive id already registered",
@@ -45,7 +46,7 @@ impl ReceiveIdRoutes {
     }
 
     pub(crate) fn unregister(&self, id: u32) {
-        self.0.lock().expect("receive-id route lock").remove(&id);
+        self.0.lock().remove(&id);
     }
 
     /// Routes a bare Physical packet by the clear receive id in bytes 1..5.
@@ -55,7 +56,7 @@ impl ReceiveIdRoutes {
             return;
         };
         let id = u32::from_be_bytes(id.try_into().expect("four-byte receive id"));
-        if let Some(sender) = self.0.lock().expect("receive-id route lock").get(&id) {
+        if let Some(sender) = self.0.lock().get(&id) {
             let _ = sender.try_send(BareDatagram {
                 source,
                 frame: packet.to_vec(),
@@ -187,7 +188,7 @@ impl AsyncUdpSocket for MixedUdpSocket {
         if bufs.is_empty() || meta.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut packets = self.quic_packets.lock().expect("QUIC packet queue lock");
+        let mut packets = self.quic_packets.lock();
         match Pin::new(&mut *packets).poll_recv(cx) {
             Poll::Ready(Some((source, packet))) => {
                 let len = packet.len();
@@ -538,7 +539,7 @@ mod tests {
     async fn poll_recv_reports_reader_shutdown() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mixed = MixedUdpSocket::new(socket).unwrap();
-        mixed.quic_packets.lock().unwrap().close();
+        mixed.quic_packets.lock().close();
         let mut packet = [0; 8];
         let mut bufs = [IoSliceMut::new(&mut packet)];
         let mut meta = [quinn::udp::RecvMeta::default()];
@@ -702,7 +703,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn fake_tcp_endpoint_uses_the_linux_quicp_underlay() {
-        if unsafe { libc::geteuid() } != 0
+        if crate::platform::effective_uid() != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
             return;

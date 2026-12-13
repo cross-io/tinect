@@ -1171,7 +1171,6 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     );
                     let current = links
                         .lock()
-                        .expect("link registry lock")
                         .get(&link.peer)
                         .is_some_and(|current| current.instance() == link.instance());
                     if current {
@@ -1195,7 +1194,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
         // task.  Remove only this instance: a reconnect may already have
         // replaced it in the registry while this old handler was unwinding.
         let removed = {
-            let mut registered = links.lock().expect("link registry lock");
+            let mut registered = links.lock();
             registered
                 .get(&link.peer)
                 .is_some_and(|current| current.instance() == link.instance())

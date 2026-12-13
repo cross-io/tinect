@@ -167,7 +167,7 @@ mod rfc8_tests {
         let frame = sender.encrypt(b"opaque").unwrap().to_vec();
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(frame.clone()).await.unwrap();
-        let labels = std::sync::RwLock::new(LabelTable::default());
+        let labels = parking_lot::RwLock::new(LabelTable::default());
         assert_eq!(
             relay_once_with_feedback(&mut rx, &labels).await.unwrap(),
             Some(id)
@@ -2096,9 +2096,8 @@ async fn receive_secure_link<F: FakeIpMode>(
             context
                 .relay_labels
                 .read()
-                .expect("relay label table lock")
                 .get(&link.instance())
-                .and_then(|table| table.read().expect("relay label lock").forward(circuit_id))
+                .and_then(|table| table.read().forward(circuit_id))
         });
         if let Some(binding) = relay {
             if let Err(error) = binding.outgoing.send_forward(frame.as_ref())
@@ -2690,7 +2689,7 @@ mod circuit_dns_tests {
     async fn dns_response_chunks_reassemble_out_of_order() {
         let client = CircuitDnsClient::default();
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             7,
             PendingDnsQuery {
                 link_instance: 1,
@@ -2720,7 +2719,7 @@ mod circuit_dns_tests {
     async fn cancelled_dns_query_registration_removes_its_pending_token() {
         let client = CircuitDnsClient::default();
         let (sender, _receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             6,
             PendingDnsQuery {
                 link_instance: 1,
@@ -2737,7 +2736,7 @@ mod circuit_dns_tests {
         tokio::task::yield_now().await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(client.state.lock().unwrap().pending.is_empty());
+        assert!(client.state.lock().pending.is_empty());
     }
 
     #[test]
@@ -2774,7 +2773,7 @@ mod circuit_dns_tests {
     async fn dns_response_errors_fail_pending_queries_and_remove_the_token() {
         let client = CircuitDnsClient::default();
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             11,
             PendingDnsQuery {
                 link_instance: 4,
@@ -2792,7 +2791,7 @@ mod circuit_dns_tests {
             )
             .unwrap();
         assert_eq!(receiver.await.unwrap(), Err("upstream failed".into()));
-        assert!(!client.state.lock().unwrap().pending.contains_key(&11));
+        assert!(!client.state.lock().pending.contains_key(&11));
         assert!(
             client
                 .complete(
@@ -2808,7 +2807,7 @@ mod circuit_dns_tests {
     fn dns_response_range_and_count_errors_keep_state_for_recovery() {
         let client = CircuitDnsClient::default();
         let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             12,
             PendingDnsQuery {
                 link_instance: 5,
@@ -2839,7 +2838,7 @@ mod circuit_dns_tests {
         assert!(receiver.try_recv().is_ok());
 
         let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             13,
             PendingDnsQuery {
                 link_instance: 6,
@@ -2879,7 +2878,7 @@ mod circuit_dns_tests {
         let link_id = CircuitId([7; 16]);
         let circuit_id = CircuitId([8; 16]);
         {
-            let mut state = client.state.lock().unwrap();
+            let mut state = client.state.lock();
             state.pending.insert(
                 14,
                 PendingDnsQuery {
@@ -2909,7 +2908,7 @@ mod circuit_dns_tests {
             circuit_receiver.try_recv().unwrap(),
             Err("Circuit closed before DNS response".into())
         );
-        assert!(client.state.lock().unwrap().pending.is_empty());
+        assert!(client.state.lock().pending.is_empty());
     }
 }
 
@@ -4516,7 +4515,7 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn privileged_direct_egress_transitions_from_closed_to_ready() {
-        if unsafe { libc::geteuid() } != 0
+        if crate::platform::effective_uid() != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
             return;
@@ -4531,7 +4530,7 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_direct_conntrack_cleanup_is_idempotent_for_untracked_packets() {
-        if unsafe { libc::geteuid() } != 0
+        if crate::platform::effective_uid() != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
             return;
@@ -4993,7 +4992,7 @@ mod path_mtu_tests {
         ));
         let token = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Some(token) = client.state.lock().unwrap().pending.keys().next().copied() {
+                if let Some(token) = client.state.lock().pending.keys().next().copied() {
                     return token;
                 }
                 tokio::task::yield_now().await;
@@ -5033,7 +5032,7 @@ mod path_mtu_tests {
         ));
         let token = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Some(token) = client.state.lock().unwrap().pending.keys().next().copied() {
+                if let Some(token) = client.state.lock().pending.keys().next().copied() {
                     return token;
                 }
                 tokio::task::yield_now().await;
@@ -5079,7 +5078,7 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_secure_receive_authenticates_unknown_and_authorized_frames() {
-        if unsafe { libc::geteuid() } != 0
+        if crate::platform::effective_uid() != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
             return;
@@ -5192,7 +5191,7 @@ mod path_mtu_tests {
             circuit_router: Arc::new(crate::circuit::Router::new(
                 "receiver",
                 crate::policy::TransitPolicy::new(false, std::collections::HashMap::new()),
-                Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             )),
             circuit_opens,
             return_flows: crate::return_path::ReturnFlowTable::default(),
@@ -5563,7 +5562,7 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_single_link_tun_bridge_rejects_bound_source_spoof() {
-        if unsafe { libc::geteuid() } != 0
+        if crate::platform::effective_uid() != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
             return;

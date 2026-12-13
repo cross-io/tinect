@@ -88,7 +88,7 @@ pub(crate) fn spawn_physical_dispatcher(link: Arc<carrier::Link>, supervisor: Da
 
 pub(crate) fn spawn_relay_worker(
     link: Arc<carrier::Link>,
-    labels: Arc<std::sync::RwLock<tinect::circuit::LabelTable>>,
+    labels: Arc<parking_lot::RwLock<tinect::circuit::LabelTable>>,
     identity: Arc<ed25519_dalek::SigningKey>,
     supervisor: DaemonSupervisor,
 ) {
@@ -217,7 +217,7 @@ mod tests {
         let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
         assert!(pair.server_link.take_forward_receiver().await.is_some());
         let supervisor = DaemonSupervisor::default();
-        let labels = Arc::new(std::sync::RwLock::new(
+        let labels = Arc::new(parking_lot::RwLock::new(
             tinect::circuit::LabelTable::default(),
         ));
         spawn_relay_worker(
@@ -233,7 +233,7 @@ mod tests {
     }
 
     struct RecordingLink {
-        sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        sent: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
     }
 
     impl tinect::link::LinkHandle for RecordingLink {
@@ -264,10 +264,7 @@ mod tests {
         }
 
         fn send_forward(&self, frame: &[u8]) -> Result<(), tinect::link::LinkError> {
-            self.sent
-                .lock()
-                .expect("recording link lock")
-                .push(frame.to_vec());
+            self.sent.lock().push(frame.to_vec());
             Ok(())
         }
 
@@ -291,7 +288,7 @@ mod tests {
     async fn relay_worker_forwards_bound_frames_and_reports_unknown_labels() {
         let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
         let supervisor = DaemonSupervisor::default();
-        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let recording: tinect::link::LinkRef = Arc::new(RecordingLink { sent: sent.clone() });
         assert_eq!(recording.peer_name(), "recording");
         assert_eq!(recording.peer_identity(), "recording-identity");
@@ -305,7 +302,7 @@ mod tests {
         labels_table
             .install(tinect::circuit::CircuitId([5; 16]), recording)
             .unwrap();
-        let labels = Arc::new(std::sync::RwLock::new(labels_table));
+        let labels = Arc::new(parking_lot::RwLock::new(labels_table));
         spawn_relay_worker(
             pair.server_link.clone(),
             labels,
@@ -325,7 +322,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            if sent.lock().expect("recording link lock").len() == 1 {
+            if sent.lock().len() == 1 {
                 break;
             }
             assert!(

@@ -32,7 +32,6 @@ pub(crate) async fn start_topology_advertisements(
                 sequence = sequence.wrapping_add(1);
                 let peers = links
                     .lock()
-                    .expect("link registry lock")
                     .values()
                     .cloned()
                     .collect::<Vec<_>>();
@@ -108,7 +107,7 @@ mod tests {
     async fn advertisement_worker_publishes_an_empty_local_snapshot() {
         let config = crate::daemon::test_support::minimal_config();
         let key = Arc::new(identity::generate());
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
             tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
@@ -208,7 +207,7 @@ mod tests {
         config.link_health.keepalive_secs = 1;
         config.link_health.idle_timeout_secs = 5;
         let key = Arc::new(identity::generate());
-        let links = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".into(),
             link.clone(),
         )])));

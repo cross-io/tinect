@@ -476,7 +476,7 @@ async fn removed_destination_worker_exits_before_path_resolution() {
 #[tokio::test]
 async fn renewal_rejects_missing_active_state_peer_and_link() {
     let mut config = crate::daemon::test_support::minimal_config();
-    let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = dataplane::CircuitOpenManager::default();
     let key = identity::generate();
     assert!(!renew_active_circuit_once(&config, "exit", &links, &opens, &key).await);
@@ -611,7 +611,6 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("destination".into(), source_link.clone());
     let circuit_id = tinect::circuit::CircuitId([31; 16]);
     runtime
@@ -798,7 +797,6 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("destination".into(), source_link.clone());
     let resolve_link = source_link.clone();
     let resolve_opens = runtime.circuits.opens.clone();
@@ -1262,7 +1260,6 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let circuit_id = tinect::circuit::CircuitId([41; 16]);
     let circuit_key = chacha20poly1305::Key::from([41; 32]);
@@ -1360,7 +1357,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
 #[tokio::test]
 async fn renewal_without_a_configured_peer_keeps_the_lease() {
     let config = crate::daemon::test_support::minimal_config();
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = dataplane::CircuitOpenManager::default();
     opens
         .activate(
@@ -1386,7 +1383,7 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
         &pair.client_key,
         Vec::new(),
     );
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
@@ -1423,7 +1420,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         config.local_identity().unwrap(),
         config.peer_identity("exit").unwrap(),
     ];
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
@@ -1621,7 +1618,6 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     runtime
         .circuits
@@ -1778,7 +1774,6 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     runtime
         .circuits
@@ -1865,7 +1860,7 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
         .mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut links = runtime.links.lock().unwrap();
+        let mut links = runtime.links.lock();
         links.insert("active".into(), active_pair.server_link.clone());
         links.insert("candidate".into(), candidate_pair.server_link.clone());
     }
@@ -1961,7 +1956,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut links = runtime.links.lock().unwrap();
+        let mut links = runtime.links.lock();
         links.insert("active".into(), active_pair.server_link.clone());
         links.insert("candidate".into(), candidate_pair.server_link.clone());
     }
@@ -2175,7 +2170,6 @@ async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
@@ -2212,7 +2206,6 @@ async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
@@ -2265,7 +2258,6 @@ async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
@@ -2524,7 +2516,7 @@ async fn migration_harness(
     let local_identity = config.local_identity().unwrap();
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut links = runtime.links.lock().unwrap();
+        let mut links = runtime.links.lock();
         links.insert("active".into(), active_pair.server_link.clone());
         links.insert("candidate".into(), candidate_pair.server_link.clone());
     }
@@ -2655,7 +2647,6 @@ async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let circuit_id = tinect::circuit::CircuitId([51; 16]);
     runtime
@@ -2721,7 +2712,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
         config.local_identity().unwrap(),
         config.peer_identity("exit").unwrap(),
     ];
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
@@ -2797,7 +2788,6 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let server_instance = pair.server_link.instance();
@@ -2922,7 +2912,6 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let server_instance = pair.server_link.instance();
@@ -3019,7 +3008,6 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3085,7 +3073,6 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3176,7 +3163,6 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3682,7 +3668,6 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3697,7 +3682,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
     // Removing the first hop from the registry leaves no ready candidate;
     // the committed worker resets its migration readiness tracking and the
     // next renewal withdraws the unprovable lease.
-    runtime.links.lock().unwrap().remove("client");
+    runtime.links.lock().remove("client");
     opens.request_reconcile();
     let mut revoked = false;
     for _ in 0..60 {
@@ -3736,7 +3721,6 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let replacement_path = vec![

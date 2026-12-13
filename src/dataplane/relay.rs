@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 pub async fn relay_once(
     receiver: &mut mpsc::Receiver<Vec<u8>>,
-    labels: &std::sync::RwLock<LabelTable>,
+    labels: &parking_lot::RwLock<LabelTable>,
 ) -> Result<(), CarrierError> {
     match relay_once_with_feedback(receiver, labels).await? {
         Some(_) => Err(CarrierError::Protocol("unknown circuit label".into())),
@@ -22,7 +22,7 @@ pub async fn relay_once(
 /// authenticated upstream feedback message without exposing the payload.
 pub async fn relay_once_with_feedback(
     receiver: &mut mpsc::Receiver<Vec<u8>>,
-    labels: &std::sync::RwLock<LabelTable>,
+    labels: &parking_lot::RwLock<LabelTable>,
 ) -> Result<Option<CircuitId>, CarrierError> {
     let payload = receiver
         .recv()
@@ -30,7 +30,7 @@ pub async fn relay_once_with_feedback(
         .ok_or_else(|| CarrierError::Protocol("physical payload dispatcher stopped".into()))?;
     let circuit_id = crypto::frame_circuit_id(payload.as_ref())
         .map_err(|e| CarrierError::Protocol(format!("invalid forwarded frame: {e}")))?;
-    let Some(binding) = labels.read().expect("relay label lock").forward(circuit_id) else {
+    let Some(binding) = labels.read().forward(circuit_id) else {
         return Ok(Some(circuit_id));
     };
     // The relay binding authenticates the circuit and owns the next hop, but
@@ -48,8 +48,9 @@ mod tests {
         control::ControlMessage,
         link::{LinkError, LinkFuture, LinkHandle, LinkRef},
     };
+    use parking_lot::Mutex;
     use std::sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     };
 
@@ -89,10 +90,7 @@ mod tests {
             if self.fail_forward.load(Ordering::Acquire) {
                 return Err(LinkError::AdmissionRejected);
             }
-            self.sent
-                .lock()
-                .expect("test link lock")
-                .push(frame.to_vec());
+            self.sent.lock().push(frame.to_vec());
             Ok(())
         }
 
@@ -114,7 +112,7 @@ mod tests {
         let (tx, mut receiver) = mpsc::channel(1);
         drop(tx);
         assert!(matches!(
-            relay_once_with_feedback(&mut receiver, &std::sync::RwLock::new(LabelTable::default()))
+            relay_once_with_feedback(&mut receiver, &parking_lot::RwLock::new(LabelTable::default()))
                 .await,
             Err(CarrierError::Protocol(message))
                 if message == "physical payload dispatcher stopped"
@@ -123,7 +121,7 @@ mod tests {
         let (tx, mut receiver) = mpsc::channel(1);
         tx.send(vec![0; 15]).await.unwrap();
         assert!(matches!(
-            relay_once_with_feedback(&mut receiver, &std::sync::RwLock::new(LabelTable::default()))
+            relay_once_with_feedback(&mut receiver, &parking_lot::RwLock::new(LabelTable::default()))
                 .await,
             Err(CarrierError::Protocol(message))
                 if message == "invalid forwarded frame: encrypted frame is truncated"
@@ -136,7 +134,7 @@ mod tests {
         let (tx, mut receiver) = mpsc::channel(1);
         tx.send(encrypted_frame(circuit_id)).await.unwrap();
 
-        let labels = std::sync::RwLock::new(LabelTable::default());
+        let labels = parking_lot::RwLock::new(LabelTable::default());
         assert!(matches!(
             relay_once(&mut receiver, &labels).await,
             Err(CarrierError::Protocol(message)) if message == "unknown circuit label"
@@ -158,7 +156,7 @@ mod tests {
         outgoing.send_control(&ControlMessage::Ping).await.unwrap();
         let mut labels = LabelTable::default();
         labels.install(circuit_id, outgoing.clone()).unwrap();
-        let labels = std::sync::RwLock::new(labels);
+        let labels = parking_lot::RwLock::new(labels);
 
         let frame = encrypted_frame(circuit_id);
         let (tx, mut receiver) = mpsc::channel(1);
@@ -167,7 +165,7 @@ mod tests {
             relay_once_with_feedback(&mut receiver, &labels).await,
             Ok(None)
         ));
-        assert_eq!(sent.lock().unwrap().as_slice(), &[frame]);
+        assert_eq!(sent.lock().as_slice(), &[frame]);
 
         let failing = Arc::new(TestLink {
             sent: Arc::new(Mutex::new(Vec::new())),
@@ -175,7 +173,7 @@ mod tests {
         });
         let mut labels = LabelTable::default();
         labels.install(circuit_id, failing).unwrap();
-        let labels = std::sync::RwLock::new(labels);
+        let labels = parking_lot::RwLock::new(labels);
         let (tx, mut receiver) = mpsc::channel(1);
         tx.send(encrypted_frame(circuit_id)).await.unwrap();
         assert!(matches!(

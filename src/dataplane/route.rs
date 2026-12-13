@@ -119,18 +119,18 @@ pub(super) struct CircuitDnsState {
 /// does not duplicate keys or pending responses.
 #[derive(Clone, Default)]
 pub struct CircuitDnsClient {
-    pub(super) state: Arc<std::sync::Mutex<CircuitDnsState>>,
+    pub(super) state: Arc<parking_lot::Mutex<CircuitDnsState>>,
 }
 
 /// Holds admission for one exit-side upstream query until processing ends.
 pub(super) struct CircuitDnsUpstreamPermit {
-    state: Arc<std::sync::Mutex<CircuitDnsState>>,
+    state: Arc<parking_lot::Mutex<CircuitDnsState>>,
     circuit: (u64, CircuitId),
 }
 
 impl Drop for CircuitDnsUpstreamPermit {
     fn drop(&mut self) {
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         state.upstream_in_flight_total = state.upstream_in_flight_total.saturating_sub(1);
         if let Some(count) = state.upstream_in_flight.get_mut(&self.circuit) {
             *count = count.saturating_sub(1);
@@ -146,23 +146,19 @@ impl Drop for CircuitDnsUpstreamPermit {
 /// future while a Circuit response is in flight (for example during DNS
 /// listener shutdown).
 pub(super) struct PendingDnsRegistration {
-    state: Arc<std::sync::Mutex<CircuitDnsState>>,
+    state: Arc<parking_lot::Mutex<CircuitDnsState>>,
     token: u64,
 }
 
 impl PendingDnsRegistration {
-    pub(super) fn new(state: Arc<std::sync::Mutex<CircuitDnsState>>, token: u64) -> Self {
+    pub(super) fn new(state: Arc<parking_lot::Mutex<CircuitDnsState>>, token: u64) -> Self {
         Self { state, token }
     }
 }
 
 impl Drop for PendingDnsRegistration {
     fn drop(&mut self) {
-        self.state
-            .lock()
-            .expect("Circuit DNS state lock")
-            .pending
-            .remove(&self.token);
+        self.state.lock().pending.remove(&self.token);
     }
 }
 
@@ -173,7 +169,7 @@ impl CircuitDnsClient {
         circuit_id: CircuitId,
     ) -> Option<CircuitDnsUpstreamPermit> {
         let circuit = (link_instance, circuit_id);
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         if state.upstream_in_flight_total >= MAX_UPSTREAM_DNS_QUERIES
             || state.upstream_in_flight.get(&circuit).copied().unwrap_or(0)
                 >= MAX_CIRCUIT_UPSTREAM_DNS_QUERIES
@@ -198,7 +194,7 @@ impl CircuitDnsClient {
             return Err("Circuit DNS candidate is no longer healthy".into());
         }
         let (token, receiver, frame) = {
-            let mut state = self.state.lock().expect("Circuit DNS state lock");
+            let mut state = self.state.lock();
             state.next_token = state.next_token.wrapping_add(1).max(1);
             let token = state.next_token;
             if state.pending.len() >= MAX_PENDING_DNS_QUERIES {
@@ -269,7 +265,7 @@ impl CircuitDnsClient {
         payload: &[u8],
     ) -> Result<(), String> {
         let (token, status, index, total, chunk) = decode_dns_response(payload)?;
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         let Some(pending) = state.pending.get_mut(&token) else {
             return Err("unknown or expired Circuit DNS token".into());
         };
@@ -322,7 +318,7 @@ impl CircuitDnsClient {
     }
 
     pub fn remove_link(&self, link_instance: u64) {
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         state
             .senders
             .retain(|(instance, _), _| *instance != link_instance);
@@ -330,7 +326,7 @@ impl CircuitDnsClient {
     }
 
     pub fn remove_circuit(&self, link_instance: u64, circuit_id: CircuitId) {
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         state.senders.remove(&(link_instance, circuit_id));
         fail_pending(&mut state, |query| {
             query.link_instance == link_instance && query.circuit_id == circuit_id
@@ -931,7 +927,7 @@ mod tests {
     fn dns_response_chunks_are_bounded_but_keep_state_for_recovery() {
         let client = CircuitDnsClient::default();
         let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             7,
             PendingDnsQuery {
                 link_instance: 1,
@@ -953,7 +949,7 @@ mod tests {
         // Range errors keep state: the DATAGRAM channel is unreliable, so a
         // corrupt chunk must not kill a query that later valid chunks can
         // still assemble. The waiter stays pending...
-        assert!(client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(client.state.lock().pending.contains_key(&7));
         assert!(receiver.try_recv().is_err());
         // ...and a subsequent error-status chunk still resolves it.
         assert!(
@@ -969,12 +965,12 @@ mod tests {
             receiver.blocking_recv().unwrap().unwrap_err(),
             "upstream failed"
         );
-        assert!(!client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(!client.state.lock().pending.contains_key(&7));
 
         // A chunk larger than the encoder ever emits is rejected the same
         // way: error reported, state kept.
         let (sender, _receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             8,
             PendingDnsQuery {
                 link_instance: 1,
@@ -993,7 +989,7 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(client.state.lock().unwrap().pending.contains_key(&8));
+        assert!(client.state.lock().pending.contains_key(&8));
     }
 
     #[test]
@@ -1001,7 +997,7 @@ mod tests {
         let client = CircuitDnsClient::default();
         let (sender, mut receiver) = oneshot::channel();
         let circuit_id = CircuitId([7; 16]);
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             7,
             PendingDnsQuery {
                 link_instance: 1,
@@ -1016,11 +1012,11 @@ mod tests {
         let error = encode_dns_response(7, 1, 0, 1, b"wrong circuit");
         assert!(client.complete(1, CircuitId([8; 16]), &error).is_err());
         assert!(client.complete(2, circuit_id, &error).is_err());
-        assert!(client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(client.state.lock().pending.contains_key(&7));
         assert!(receiver.try_recv().is_err());
         client.complete(1, circuit_id, &success).unwrap();
         assert_eq!(receiver.blocking_recv().unwrap().unwrap(), b"answer");
-        assert!(!client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(!client.state.lock().pending.contains_key(&7));
     }
 
     #[test]
@@ -1036,11 +1032,11 @@ mod tests {
         assert!(client.try_acquire_upstream(1, circuit_id).is_some());
         drop(permits);
         drop(other);
-        assert!(client.state.lock().unwrap().upstream_in_flight.is_empty());
-        assert_eq!(client.state.lock().unwrap().upstream_in_flight_total, 0);
+        assert!(client.state.lock().upstream_in_flight.is_empty());
+        assert_eq!(client.state.lock().upstream_in_flight_total, 0);
 
         let client = CircuitDnsClient::default();
-        client.state.lock().unwrap().upstream_in_flight_total = MAX_UPSTREAM_DNS_QUERIES - 1;
+        client.state.lock().upstream_in_flight_total = MAX_UPSTREAM_DNS_QUERIES - 1;
         let permit = client.try_acquire_upstream(1, circuit_id).unwrap();
         assert!(client.try_acquire_upstream(2, CircuitId([8; 16])).is_none());
         drop(permit);
@@ -1051,7 +1047,7 @@ mod tests {
     fn dns_completion_reassembles_errors_and_cleans_up_closed_circuits() {
         let client = CircuitDnsClient::default();
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             9,
             PendingDnsQuery {
                 link_instance: 1,
@@ -1090,7 +1086,7 @@ mod tests {
         );
 
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             10,
             PendingDnsQuery {
                 link_instance: 2,
@@ -1114,7 +1110,7 @@ mod tests {
         );
 
         let (sender, _receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             11,
             PendingDnsQuery {
                 link_instance: 3,
@@ -1168,7 +1164,7 @@ mod tests {
         ] {
             let (sender, receiver) = oneshot::channel();
             receivers.push(receiver);
-            client.state.lock().unwrap().pending.insert(
+            client.state.lock().pending.insert(
                 token,
                 PendingDnsQuery {
                     link_instance,
@@ -1365,7 +1361,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!error.is_empty());
-        assert!(client.state.lock().unwrap().pending.is_empty());
+        assert!(client.state.lock().pending.is_empty());
         endpoint.close(0u32.into(), b"test complete");
     }
 

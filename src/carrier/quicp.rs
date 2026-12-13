@@ -9,6 +9,7 @@ use super::{
     underlay::{ReaderShutdown, ReceiveIdRoutes},
 };
 use crate::platform::quicp::RawTcpSocket;
+use parking_lot::Mutex;
 use quinn::{AsyncUdpSocket, UdpPoller, udp::RecvMeta};
 use std::{
     collections::{HashMap, VecDeque},
@@ -16,7 +17,7 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, futures::OwnedNotified};
@@ -188,7 +189,7 @@ impl QuicpSocket {
                 else {
                     break;
                 };
-                let mut sessions = sessions.lock().unwrap();
+                let mut sessions = sessions.lock();
                 let expired = reap_expired_sessions(&mut sessions, Instant::now());
                 if expired > 0 {
                     tracing::debug!(
@@ -241,7 +242,7 @@ impl QuicpSocket {
             .try_send(&outbound.bytes, outbound.packet.destination)
     }
     pub(crate) fn send_bare(&self, remote: SocketAddr, frame: &[u8]) -> io::Result<usize> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock();
         if !sessions.contains_key(&remote) {
             if !make_session_room(&mut sessions, Instant::now()) {
                 return Err(io::Error::from(io::ErrorKind::WouldBlock));
@@ -317,7 +318,7 @@ impl QuicpSocket {
         meta: &mut [RecvMeta],
         max: usize,
     ) -> Option<usize> {
-        let mut received = self.received.lock().unwrap();
+        let mut received = self.received.lock();
         fill_received_datagrams(&mut received, self.local, bufs, meta, max)
     }
 
@@ -331,7 +332,7 @@ impl QuicpSocket {
             return Ok(());
         }
         let remote = parsed.source;
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock();
         if let Some(session) = sessions.get_mut(&remote) {
             if session.state.state() == tinect_fake_tcp::State::SynReceived
                 && parsed.flags == tinect_fake_tcp::flags::SYN
@@ -368,7 +369,7 @@ impl QuicpSocket {
                 if super::classify_inbound_packet(&payload) == InboundPacketKind::BarePhysical {
                     self.receive_ids.dispatch(remote, &payload);
                 } else {
-                    let mut received = self.received.lock().unwrap();
+                    let mut received = self.received.lock();
                     if received.len() < MAX_QUICP_RECEIVED {
                         received.push_back((remote, payload));
                     }
@@ -431,7 +432,7 @@ impl AsyncUdpSocket for QuicpSocket {
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
         let remote = transmit.destination;
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock();
         if !sessions.contains_key(&remote) {
             if !make_session_room(&mut sessions, Instant::now()) {
                 return Err(io::Error::from(io::ErrorKind::WouldBlock));
@@ -505,7 +506,7 @@ impl AsyncUdpSocket for QuicpSocket {
             if let Some(filled) = self.fill_recv_bufs(bufs, meta, max) {
                 return std::task::Poll::Ready(Ok(filled));
             }
-            let mut waiter = self.waiter.lock().unwrap();
+            let mut waiter = self.waiter.lock();
             if waiter.is_none() {
                 *waiter = Some(Box::pin(self.notify.clone().notified_owned()));
             }
@@ -531,7 +532,7 @@ impl AsyncUdpSocket for QuicpSocket {
 
 impl Drop for QuicpSocket {
     fn drop(&mut self) {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock();
         for session in sessions.values_mut() {
             if let Ok(reset) = session.state.reset() {
                 let _ = self.send_raw(&reset);
@@ -800,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_socket_handshake_delivers_quic_and_bare_datagrams() {
-        if unsafe { libc::geteuid() } != 0
+        if crate::platform::effective_uid() != 0
             || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
         {
             return;
@@ -943,12 +944,12 @@ mod tests {
         };
         quinn::AsyncUdpSocket::try_send(client.as_ref(), &transmit).unwrap();
 
-        server.sessions.lock().unwrap().insert(
+        server.sessions.lock().insert(
             remote(100),
             half_open(Instant::now() - quicp_handshake_timeout() - Duration::from_secs(1)),
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!server.sessions.lock().unwrap().contains_key(&remote(100)));
+        assert!(!server.sessions.lock().contains_key(&remote(100)));
     }
 
     /// Builds a `QuicpSocket` over a UDP-backed stand-in raw socket so the
@@ -1010,7 +1011,7 @@ mod tests {
         handshake_reply: Option<tinect_fake_tcp::OutboundPacket>,
         last_activity: Instant,
     ) {
-        socket.sessions.lock().unwrap().insert(
+        socket.sessions.lock().insert(
             peer,
             QuicpSession {
                 state,
@@ -1025,7 +1026,6 @@ mod tests {
         socket
             .sessions
             .lock()
-            .unwrap()
             .get(peer)
             .map(|session| session.state.state())
     }
@@ -1091,7 +1091,7 @@ mod tests {
 
         assert_eq!(socket.send_bare(peer, b"one").unwrap(), 3);
         {
-            let sessions = socket.sessions.lock().unwrap();
+            let sessions = socket.sessions.lock();
             let session = sessions.get(&peer).unwrap();
             assert_eq!(session.state.state(), tinect_fake_tcp::State::SynSent);
             assert_eq!(session.pending.len(), 1);
@@ -1124,16 +1124,7 @@ mod tests {
         insert_session(&socket, peer, socket_side, Vec::new(), None, stale);
 
         assert_eq!(socket.send_bare(peer, b"data").unwrap(), 4);
-        assert!(
-            socket
-                .sessions
-                .lock()
-                .unwrap()
-                .get(&peer)
-                .unwrap()
-                .last_activity
-                > stale
-        );
+        assert!(socket.sessions.lock().get(&peer).unwrap().last_activity > stale);
         // encapsulate() rejects frames beyond the IPv4 payload limit.
         let huge = vec![0_u8; 65_500];
         assert!(socket.send_bare(peer, &huge).is_err());
@@ -1148,7 +1139,7 @@ mod tests {
         // Unknown peer: the session is created and the datagram queued.
         quinn::AsyncUdpSocket::try_send(&socket, &transmit(peer, b"first")).unwrap();
         {
-            let sessions = socket.sessions.lock().unwrap();
+            let sessions = socket.sessions.lock();
             let session = sessions.get(&peer).unwrap();
             assert_eq!(session.state.state(), tinect_fake_tcp::State::SynSent);
             assert_eq!(session.pending.len(), 1);
@@ -1168,16 +1159,7 @@ mod tests {
         let stale = Instant::now() - Duration::from_secs(1);
         insert_session(&socket, peer, socket_side, Vec::new(), None, stale);
         quinn::AsyncUdpSocket::try_send(&socket, &transmit(peer, b"live")).unwrap();
-        assert!(
-            socket
-                .sessions
-                .lock()
-                .unwrap()
-                .get(&peer)
-                .unwrap()
-                .last_activity
-                > stale
-        );
+        assert!(socket.sessions.lock().get(&peer).unwrap().last_activity > stale);
         let huge = vec![0_u8; 65_500];
         assert!(quinn::AsyncUdpSocket::try_send(&socket, &transmit(peer, &huge)).is_err());
     }
@@ -1188,7 +1170,7 @@ mod tests {
         let now = Instant::now();
         let template = established(now);
         {
-            let mut sessions = socket.sessions.lock().unwrap();
+            let mut sessions = socket.sessions.lock();
             for index in 0..MAX_QUICP_SESSIONS as u16 {
                 sessions.insert(remote(index), template.clone());
             }
@@ -1211,7 +1193,7 @@ mod tests {
         let syn = foreign.start().unwrap();
         socket.receive_one(&syn.bytes).unwrap();
         assert_eq!(session_state(&socket, &peer), None);
-        assert_eq!(socket.sessions.lock().unwrap().len(), MAX_QUICP_SESSIONS);
+        assert_eq!(socket.sessions.lock().len(), MAX_QUICP_SESSIONS);
     }
 
     #[tokio::test]
@@ -1234,7 +1216,7 @@ mod tests {
         socket
             .receive_one(&tinect_fake_tcp::encode(&lone_ack).unwrap())
             .unwrap();
-        assert!(socket.sessions.lock().unwrap().is_empty());
+        assert!(socket.sessions.lock().is_empty());
 
         // Packets addressed to a different local port are ignored.
         let mut wrong_port = syn.packet.clone();
@@ -1242,13 +1224,13 @@ mod tests {
         socket
             .receive_one(&tinect_fake_tcp::encode(&wrong_port).unwrap())
             .unwrap();
-        assert!(socket.sessions.lock().unwrap().is_empty());
+        assert!(socket.sessions.lock().is_empty());
 
         // A valid SYN opens a half-open session; retransmits replay the reply.
         socket.receive_one(&syn.bytes).unwrap();
         socket.receive_one(&syn.bytes).unwrap();
         let syn_ack = {
-            let sessions = socket.sessions.lock().unwrap();
+            let sessions = socket.sessions.lock();
             assert_eq!(sessions.len(), 1);
             let session = sessions.get(&peer).unwrap();
             assert_eq!(session.state.state(), tinect_fake_tcp::State::SynReceived);
@@ -1293,11 +1275,11 @@ mod tests {
         // Established payloads land in the decoded receive queue...
         let data = peer_side.encapsulate(&[0x40, 1, 2]).unwrap();
         socket.receive_one(&data.bytes).unwrap();
-        assert_eq!(socket.received.lock().unwrap().len(), 1);
+        assert_eq!(socket.received.lock().len(), 1);
 
         // ...unless the queue is already full.
         {
-            let mut received = socket.received.lock().unwrap();
+            let mut received = socket.received.lock();
             received.clear();
             for _ in 0..MAX_QUICP_RECEIVED {
                 received.push_back((peer, vec![0]));
@@ -1305,7 +1287,7 @@ mod tests {
         }
         let data = peer_side.encapsulate(&[0x40, 3]).unwrap();
         socket.receive_one(&data.bytes).unwrap();
-        assert_eq!(socket.received.lock().unwrap().len(), MAX_QUICP_RECEIVED);
+        assert_eq!(socket.received.lock().len(), MAX_QUICP_RECEIVED);
     }
 
     #[tokio::test]
@@ -1324,7 +1306,7 @@ mod tests {
         let datagram = receiver.recv().await.unwrap();
         assert_eq!(datagram.source, peer);
         assert_eq!(datagram.frame, bare);
-        assert!(socket.received.lock().unwrap().is_empty());
+        assert!(socket.received.lock().is_empty());
     }
 
     #[tokio::test]
@@ -1361,7 +1343,7 @@ mod tests {
         socket.send_bare(peer, b"queued-1").unwrap();
         socket.send_bare(peer, b"queued-2").unwrap();
         let syn = {
-            let sessions = socket.sessions.lock().unwrap();
+            let sessions = socket.sessions.lock();
             sessions
                 .get(&peer)
                 .unwrap()
@@ -1372,7 +1354,7 @@ mod tests {
 
         let (_server, syn_ack) = tinect_fake_tcp::FakeTcpSession::accept(&syn.bytes, 77).unwrap();
         socket.receive_one(&syn_ack.bytes).unwrap();
-        let sessions = socket.sessions.lock().unwrap();
+        let sessions = socket.sessions.lock();
         let session = sessions.get(&peer).unwrap();
         assert_eq!(session.state.state(), tinect_fake_tcp::State::Established);
         assert!(session.pending.is_empty());
@@ -1453,11 +1435,7 @@ mod tests {
             quinn::AsyncUdpSocket::poll_recv(&socket, &mut cx, &mut bufs, &mut meta).is_pending()
         );
         // A decoded datagram plus a wakeup completes the poll.
-        socket
-            .received
-            .lock()
-            .unwrap()
-            .push_back((peer, vec![0x40, 7]));
+        socket.received.lock().push_back((peer, vec![0x40, 7]));
         socket.notify.notify_waiters();
         assert!(matches!(
             quinn::AsyncUdpSocket::poll_recv(&socket, &mut cx, &mut bufs, &mut meta),

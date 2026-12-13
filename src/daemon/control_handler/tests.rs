@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use tinect::link::{LinkError, LinkFuture};
 
 struct LiveControlHarness {
@@ -142,7 +142,6 @@ impl LiveControlHarness {
         runtime
             .links
             .lock()
-            .expect("link registry lock")
             .insert("client".into(), server_link.clone());
         let router = Arc::new(Router::new(
             server_identity.clone(),
@@ -229,14 +228,7 @@ impl LiveControlHarness {
     async fn wait_until_client_unregistered(&self, timeout: std::time::Duration) {
         tokio::time::timeout(timeout, async {
             loop {
-                if self
-                    .runtime
-                    .links
-                    .lock()
-                    .expect("link registry lock")
-                    .get("client")
-                    .is_none()
-                {
+                if self.runtime.links.lock().get("client").is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -277,7 +269,7 @@ impl ControlTestLink {
     }
 
     fn messages(&self) -> Vec<ControlMessage> {
-        self.messages.lock().expect("messages lock").clone()
+        self.messages.lock().clone()
     }
 }
 
@@ -313,19 +305,10 @@ impl LinkHandle for ControlTestLink {
     }
 
     fn send_control<'a>(&'a self, message: &'a ControlMessage) -> LinkFuture<'a> {
-        self.messages
-            .lock()
-            .expect("messages lock")
-            .push(message.clone());
-        let outcome = self
-            .outcomes
-            .lock()
-            .expect("outcomes lock")
-            .first()
-            .cloned()
-            .unwrap_or(Ok(()));
-        if !self.outcomes.lock().expect("outcomes lock").is_empty() {
-            let _ = self.outcomes.lock().expect("outcomes lock").remove(0);
+        self.messages.lock().push(message.clone());
+        let outcome = self.outcomes.lock().first().cloned().unwrap_or(Ok(()));
+        if !self.outcomes.lock().is_empty() {
+            let _ = self.outcomes.lock().remove(0);
         }
         Box::pin(async move { outcome })
     }
@@ -546,7 +529,7 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
 
 #[test]
 fn registered_link_lookup_handles_empty_registry() {
-    let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     assert!(registered_link_by_instance(&links, 42).is_none());
 }
 
@@ -625,7 +608,6 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     runtime
         .links
         .lock()
-        .expect("link registry lock")
         .insert("client".into(), server_link.clone());
     let router = Arc::new(Router::new(
         server_identity.clone(),
@@ -1629,7 +1611,7 @@ async fn wait_for_any_link_returns_registered_link_or_times_out() {
     .expect("registered link is returned immediately");
     assert_eq!(found.instance(), harness.server_link.instance());
 
-    let empty: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let empty: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     assert!(
         wait_for_any_link(&empty, &opens, std::time::Duration::ZERO)
             .await
@@ -1927,7 +1909,6 @@ async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
         bytes[..4].copy_from_slice(&index.to_le_bytes());
         labels
             .write()
-            .expect("relay label lock")
             .install(
                 tinect::circuit::CircuitId(bytes),
                 harness.client_link.clone(),
@@ -2304,7 +2285,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut registered = runtime.links.lock().expect("link registry lock");
+        let mut registered = runtime.links.lock();
         registered.insert("client".into(), server_client_link.clone());
         registered.insert("downstream".into(), server_downstream_link.clone());
     }
@@ -2364,7 +2345,6 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         bytes[..4].copy_from_slice(&index.to_le_bytes());
         downstream_labels
             .write()
-            .expect("relay label lock")
             .install(
                 tinect::circuit::CircuitId(bytes),
                 server_client_link.clone(),
@@ -2611,17 +2591,14 @@ async fn control_admission_retry_surfaces_error_after_exhausting_attempts() {
 async fn wait_for_any_link_wakes_when_a_link_registers() {
     let harness = LiveControlHarness::new_without_handler(0).await;
     let opens = harness.runtime.circuits.opens.clone();
-    let registry: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let registry: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let registering = tokio::spawn({
         let registry = registry.clone();
         let opens = opens.clone();
         let link = harness.server_link.clone();
         async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            registry
-                .lock()
-                .expect("link registry lock")
-                .insert("client".into(), link);
+            registry.lock().insert("client".into(), link);
             opens.request_reconcile();
         }
     });
@@ -2824,7 +2801,6 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
         .runtime
         .links
         .lock()
-        .expect("link registry lock")
         .insert("client".into(), harness.client_link.clone());
     for report_id in 1..=3u64 {
         harness
@@ -3017,7 +2993,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut registered = runtime.links.lock().expect("link registry lock");
+        let mut registered = runtime.links.lock();
         registered.insert("client".into(), server_client_link.clone());
         registered.insert("downstream".into(), server_downstream_link.clone());
     }
@@ -3763,7 +3739,7 @@ impl ThreeNodeHarness {
             .insert("downstream".into(), peer("downstream", &downstream_key).1);
         let runtime = Runtime::new(config).unwrap();
         {
-            let mut registered = runtime.links.lock().expect("link registry lock");
+            let mut registered = runtime.links.lock();
             registered.insert("client".into(), server_client_link.clone());
             registered.insert("downstream".into(), server_downstream_link.clone());
         }
@@ -3849,13 +3825,11 @@ impl ThreeNodeHarness {
         self.router
             .relay_labels_for(self.server_client_link.instance())
             .write()
-            .expect("relay label lock")
             .install(circuit_id, binding.outgoing.clone())
             .expect("forward label install");
         self.router
             .relay_labels_for(binding.outgoing.instance())
             .write()
-            .expect("relay label lock")
             .install(circuit_id, self.server_client_link.clone())
             .expect("reverse label install");
     }

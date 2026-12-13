@@ -1,7 +1,5 @@
 use super::circuit_reconciler::secure_dataplane_required;
-use super::control_handler::{
-    ControlHandlerContext, notify_broken, spawn as spawn_control_handler,
-};
+use super::control_handler::{ControlHandlerContext, notify_broken, spawn_control_handler};
 use super::link_helpers::{
     outbound_attempt_timeout, outbound_bind_address, reconnect_delay_with_jitter,
     reconnect_jitter_seed, register_link, remove_link_if_current,

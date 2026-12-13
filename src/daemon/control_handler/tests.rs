@@ -1,10 +1,19 @@
 use super::*;
+use crate::control::CircuitBrokenReason;
 use crate::daemon::circuit_reconciler::open_configured_circuit;
+use crate::daemon::support::{
+    MAX_TOPOLOGY_SNAPSHOT_RECOVERY_ATTEMPTS, RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS,
+    RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS, topology_snapshot_ack_timeout,
+    topology_snapshot_reassembly_timeout,
+};
+use crate::daemon::topology_sync::{SnapshotAssembly, TopologyRxState};
+use crate::dataplane;
 use crate::identity::{self, NodeId};
 use crate::link::LinkError;
 use crate::test_support::{LinkPair, LinkPairSpec, TestLink, link_pair};
 use crate::topology::LinkStateAdvertisement;
 use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 
 struct LiveControlHarness {
     client_key: ed25519_dalek::SigningKey,
@@ -196,138 +205,83 @@ fn control_test_link(outcomes: impl IntoIterator<Item = Result<(), LinkError>>) 
         .with_control_outcomes(outcomes)
 }
 
+fn assembly(started: Instant) -> SnapshotAssembly {
+    SnapshotAssembly {
+        chunks: vec![None],
+        bytes: 0,
+        lsa_count: 0,
+        neighbors: 0,
+        started,
+    }
+}
+
 #[test]
-fn snapshot_requests_merge_and_deadlines_are_selected_by_age() {
-    assert!(!merge_topology_snapshot_request(false));
-    assert!(merge_topology_snapshot_request(true));
-    let empty = HashMap::new();
-    assert!(next_snapshot_reassembly_deadline(&empty).is_none());
+fn snapshot_reassembly_deadlines_are_selected_by_age() {
+    let mut exchange = TopologyExchange::default();
+    assert!(exchange.next_reassembly_deadline().is_none());
 
     let now = Instant::now();
-    let mut snapshots = HashMap::new();
-    snapshots.insert(
-        1,
-        SnapshotAssembly {
-            chunks: vec![None],
-            bytes: 0,
-            lsa_count: 0,
-            neighbors: 0,
-            started: now,
-        },
-    );
-    snapshots.insert(
-        2,
-        SnapshotAssembly {
-            chunks: vec![None],
-            bytes: 0,
-            lsa_count: 0,
-            neighbors: 0,
-            started: now + std::time::Duration::from_secs(1),
-        },
-    );
-    let deadline = next_snapshot_reassembly_deadline(&snapshots).unwrap();
+    exchange.assemblies.insert(1, assembly(now));
+    exchange
+        .assemblies
+        .insert(2, assembly(now + std::time::Duration::from_secs(1)));
+    let deadline = exchange.next_reassembly_deadline().unwrap();
     assert!(deadline <= now + topology_snapshot_reassembly_timeout());
 }
 
 #[test]
 fn superseded_snapshot_assemblies_are_removed_immediately() {
-    let mut snapshots = HashMap::new();
-    let mut superseded = VecDeque::new();
+    let mut exchange = TopologyExchange::default();
     for sync_id in [11, 12] {
-        snapshots.insert(
-            sync_id,
-            SnapshotAssembly {
-                chunks: vec![None],
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: Instant::now(),
-            },
-        );
+        exchange
+            .assemblies
+            .insert(sync_id, assembly(Instant::now()));
     }
 
-    retain_current_snapshot_assembly(&mut snapshots, &mut superseded, 12);
+    exchange.retain_assembly(12);
 
-    assert_eq!(snapshots.len(), 1);
-    assert!(snapshots.contains_key(&12));
-    assert_eq!(superseded, VecDeque::from([11]));
+    assert_eq!(exchange.assemblies.len(), 1);
+    assert!(exchange.assemblies.contains_key(&12));
+    assert_eq!(exchange.superseded, VecDeque::from([11]));
 }
 
 #[test]
 fn expired_snapshot_assemblies_are_added_to_superseded_window() {
-    let mut snapshots = HashMap::new();
-    let mut superseded = VecDeque::new();
+    let mut exchange = TopologyExchange::default();
     let started = Instant::now()
         .checked_sub(topology_snapshot_reassembly_timeout() + std::time::Duration::from_secs(1))
         .unwrap();
-    snapshots.insert(
-        13,
-        SnapshotAssembly {
-            chunks: vec![None],
-            bytes: 0,
-            lsa_count: 0,
-            neighbors: 0,
-            started,
-        },
-    );
+    exchange.assemblies.insert(13, assembly(started));
 
-    assert!(prune_expired_snapshot_assemblies(
-        &mut snapshots,
-        &mut superseded,
-    ));
-    assert!(snapshots.is_empty());
-    assert_eq!(superseded, VecDeque::from([13]));
+    assert!(exchange.prune_expired_assemblies());
+    assert!(exchange.assemblies.is_empty());
+    assert_eq!(exchange.superseded, VecDeque::from([13]));
 }
 
 #[test]
 fn superseded_snapshot_window_deduplicates_and_evicts_old_ids() {
-    let mut superseded = VecDeque::new();
-    remember_superseded_snapshot(&mut superseded, 1);
-    remember_superseded_snapshot(&mut superseded, 1);
-    assert_eq!(superseded, VecDeque::from([1]));
+    let mut exchange = TopologyExchange::default();
+    exchange.remember_superseded(1);
+    exchange.remember_superseded(1);
+    assert_eq!(exchange.superseded, VecDeque::from([1]));
     for sync_id in 2..=(RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS as u64 + 2) {
-        remember_superseded_snapshot(&mut superseded, sync_id);
+        exchange.remember_superseded(sync_id);
     }
-    assert_eq!(superseded.len(), RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS);
-    assert!(!superseded.contains(&1));
-
-    let mut snapshots = HashMap::from([
-        (
-            20,
-            SnapshotAssembly {
-                chunks: vec![None],
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: Instant::now(),
-            },
-        ),
-        (
-            21,
-            SnapshotAssembly {
-                chunks: vec![None],
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: Instant::now(),
-            },
-        ),
-    ]);
-    discard_snapshot_assemblies(&mut snapshots, &mut superseded);
-    assert!(snapshots.is_empty());
-    assert!(superseded.contains(&20));
-    assert!(superseded.contains(&21));
-
-    let mut topology_sync = TopologySyncState::new();
-    topology_sync.begin_receive(99);
-    invalidate_topology_receive(
-        &mut topology_sync,
-        &mut snapshots,
-        &mut superseded,
-        Some(99),
+    assert_eq!(
+        exchange.superseded.len(),
+        RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS
     );
-    assert_eq!(topology_sync.rx, TopologyRxState::AwaitingInitial);
-    assert!(superseded.contains(&99));
+    assert!(!exchange.superseded.contains(&1));
+
+    exchange.assemblies.insert(20, assembly(Instant::now()));
+    exchange.assemblies.insert(21, assembly(Instant::now()));
+    exchange.state.begin_receive(99);
+    exchange.invalidate_receive(Some(99));
+    assert!(exchange.assemblies.is_empty());
+    assert!(exchange.superseded.contains(&20));
+    assert!(exchange.superseded.contains(&21));
+    assert_eq!(exchange.state.rx, TopologyRxState::AwaitingInitial);
+    assert!(exchange.superseded.contains(&99));
 }
 
 #[test]
@@ -1394,7 +1348,7 @@ async fn control_handler_closes_link_when_initial_snapshot_send_fails() {
     harness
         .server_link
         .close("initial snapshot send failure test");
-    spawn(
+    spawn_control_handler(
         harness.server_link.clone(),
         ControlHandlerContext {
             router: harness.router.clone(),
@@ -3661,26 +3615,21 @@ async fn control_handler_breaks_circuit_when_renewal_relay_forward_fails() {
 #[test]
 fn snapshot_reassembly_uses_the_earliest_deadline() {
     let now = Instant::now();
-    let mut snapshots = HashMap::new();
+    let mut exchange = TopologyExchange::default();
     for (sync_id, age) in [(1, 2_u64), (2, 6_u64)] {
-        snapshots.insert(
+        exchange.assemblies.insert(
             sync_id,
-            SnapshotAssembly {
-                chunks: Vec::new(),
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: now
-                    .checked_sub(std::time::Duration::from_secs(age))
+            assembly(
+                now.checked_sub(std::time::Duration::from_secs(age))
                     .unwrap(),
-            },
+            ),
         );
     }
 
     assert_eq!(
-        next_snapshot_reassembly_deadline(&snapshots),
+        exchange.next_reassembly_deadline(),
         Some(
-            snapshots[&2]
+            exchange.assemblies[&2]
                 .started
                 .checked_add(topology_snapshot_reassembly_timeout())
                 .unwrap()

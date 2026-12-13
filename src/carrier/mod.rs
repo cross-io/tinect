@@ -342,23 +342,38 @@ impl Link {
     pub fn fec_enabled(&self) -> bool {
         self.fec.enabled
     }
-    pub fn fec_repair_rate_milli(&self) -> u16 {
+    fn fec_repair_rate_milli(&self) -> u16 {
         self.fec.repair_rate_milli()
     }
-    pub fn take_fec_report(&self) -> Option<crate::fec::FecReport> {
+    fn take_fec_report(&self) -> Option<crate::fec::FecReport> {
         if self.fec.enabled {
             self.fec.take_report()
         } else {
             None
         }
     }
-    pub fn requeue_fec_report(&self, report: crate::fec::FecReport) {
+    fn requeue_fec_report(&self, report: crate::fec::FecReport) {
         if self.fec.enabled {
             self.fec.requeue_report(report);
         }
     }
 
-    pub fn take_fec_feedback_worker(self: &Arc<Self>) -> Option<LinkWorker> {
+    /// The Link's background workers: capacity tracking and, with FEC,
+    /// feedback, recovery probing and tail repair. Each is handed out once.
+    pub fn take_workers(self: &Arc<Self>) -> Vec<LinkWorker> {
+        [
+            self.take_capacity_monitor(),
+            self.take_bare_pmtu_worker(),
+            self.take_fec_feedback_worker(),
+            self.take_fec_recovery_worker(),
+            self.take_fec_tail_worker(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn take_fec_feedback_worker(self: &Arc<Self>) -> Option<LinkWorker> {
         if !self.fec.enabled || self.fec.feedback_started.swap(true, Ordering::AcqRel) {
             return None;
         }
@@ -401,7 +416,7 @@ impl Link {
         }))
     }
 
-    pub fn take_fec_recovery_worker(self: &Arc<Self>) -> Option<LinkWorker> {
+    fn take_fec_recovery_worker(self: &Arc<Self>) -> Option<LinkWorker> {
         if !self.fec.enabled || self.fec.recovery_started.swap(true, Ordering::AcqRel) {
             return None;
         }
@@ -441,7 +456,7 @@ impl Link {
         }))
     }
 
-    pub fn take_fec_tail_worker(self: &Arc<Self>) -> Option<LinkWorker> {
+    fn take_fec_tail_worker(self: &Arc<Self>) -> Option<LinkWorker> {
         if !self.fec.enabled || self.fec.tail_started.swap(true, Ordering::AcqRel) {
             return None;
         }
@@ -600,7 +615,7 @@ impl Link {
     pub async fn clear_topology_deltas(&self) {
         self.topology_delta_outbox.lock().await.take();
     }
-    pub async fn recv_datagram(&self) -> Result<impl AsRef<[u8]>, CarrierError> {
+    async fn recv_datagram(&self) -> Result<impl AsRef<[u8]>, CarrierError> {
         // Quinn already returns an owned `Bytes`. Keep that ownership through
         // physical AEAD parsing instead of copying every DATAGRAM into a new
         // Vec before the frame is authenticated.
@@ -802,7 +817,7 @@ impl Link {
         }
     }
     /// Record payloads skipped by a bounded forward subscriber queue.
-    pub fn record_forward_queue_drop(&self, skipped: u64) {
+    fn record_forward_queue_drop(&self, skipped: u64) {
         self.counters.forward_queue_drops.add(skipped);
     }
     pub fn tx_idle_for(&self) -> Duration {
@@ -2251,6 +2266,18 @@ mod tests {
         );
         link.close("test shutdown");
         accepted.close("test shutdown");
+    }
+
+    #[tokio::test]
+    async fn each_link_hands_out_its_carrier_and_fec_workers_once() {
+        let (quic, quic_peer) = full_quic_link_pair(1_000).await;
+        assert_eq!(quic.take_workers().len(), 4);
+        assert!(quic.take_workers().is_empty());
+        let (bare, bare_peer, ..) = bare_quic_link_pair(0).await;
+        assert_eq!(bare.take_workers().len(), 1);
+        for link in [quic, quic_peer, bare, bare_peer] {
+            link.close("test shutdown");
+        }
     }
 
     #[tokio::test]

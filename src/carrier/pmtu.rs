@@ -204,7 +204,7 @@ impl Link {
     /// Quinn exposes DPLPMTUD changes through a polled DATAGRAM limit.  Keep
     /// the local capacity event path independent from topology/route refresh
     /// cadence by polling that limit with a weak Link reference.
-    pub fn take_capacity_monitor(self: &Arc<Self>) -> Option<LinkWorker> {
+    pub(super) fn take_capacity_monitor(self: &Arc<Self>) -> Option<LinkWorker> {
         let LinkCarrier::Quic { capacity } = &self.carrier else {
             return None;
         };
@@ -227,7 +227,7 @@ impl Link {
     }
 
     /// Start the RFC-0014 authenticated binary-search probe loop.
-    pub fn take_bare_pmtu_worker(self: &Arc<Self>) -> Option<LinkWorker> {
+    pub(super) fn take_bare_pmtu_worker(self: &Arc<Self>) -> Option<LinkWorker> {
         let LinkCarrier::BareUdp { pmtu, .. } = &self.carrier else {
             return None;
         };

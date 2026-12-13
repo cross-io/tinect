@@ -545,12 +545,17 @@ mod tests {
     }
 
     async fn add_default_route(handle: &Handle, gateway: IpAddr, index: u32) {
-        let route = RouteMessageBuilder::<IpAddr>::new()
-            .gateway(gateway)
-            .unwrap()
-            .output_interface(index)
-            .build();
-        handle.route().add(route).execute().await.unwrap();
+        let any: IpAddr = match gateway {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let default = IpNet::new(any, 0).unwrap();
+        handle
+            .route()
+            .add(route_message(default, Some(gateway), index))
+            .execute()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -20,7 +20,8 @@ pub struct SecureRoute {
 /// are replaced together so a packet can never observe priorities from one
 /// snapshot with bindings from another.
 pub struct RouteSnapshot {
-    pub bindings: Vec<SecureRoute>,
+    /// Shared so a queued packet holds its binding by reference count.
+    pub bindings: Vec<Arc<SecureRoute>>,
     pub imports: Vec<RouteImport>,
     prefix_choices: HashMap<IpNet, PrefixRouteChoice>,
     domain_bindings: Vec<DomainSecureRoute>,
@@ -55,13 +56,13 @@ impl SharedRoutes {
 
 #[derive(Clone, Copy)]
 pub(super) enum RouteSelection<'a> {
-    Secure(&'a SecureRoute),
+    Secure(&'a Arc<SecureRoute>),
     Direct,
 }
 
 pub(super) enum DomainResolutionCandidate {
     Secure {
-        binding: Box<SecureRoute>,
+        binding: Arc<SecureRoute>,
         upstream_dns: Arc<[crate::config::DnsServer]>,
     },
     Direct {
@@ -84,7 +85,7 @@ impl DomainResolutionCandidate {
 
 struct DomainSecureRoute {
     set_id: crate::route_sets::SetId,
-    binding: SecureRoute,
+    binding: Arc<SecureRoute>,
     upstream_dns: Arc<[crate::config::DnsServer]>,
 }
 
@@ -458,6 +459,7 @@ impl RouteSnapshot {
         self.bindings
             .iter()
             .chain(self.domain_bindings.iter().map(|route| &route.binding))
+            .map(Arc::as_ref)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -504,7 +506,7 @@ impl RouteSnapshot {
             choices
         };
         Self {
-            bindings,
+            bindings: bindings.into_iter().map(Arc::new).collect(),
             imports,
             prefix_choices,
             domain_bindings: Vec::new(),
@@ -532,7 +534,7 @@ impl RouteSnapshot {
             .into_iter()
             .map(|(set_id, binding, upstream_dns)| DomainSecureRoute {
                 set_id,
-                binding,
+                binding: Arc::new(binding),
                 upstream_dns,
             })
             .collect();
@@ -622,7 +624,8 @@ impl RouteSnapshot {
             if !binding.healthy.load(Ordering::Relaxed) {
                 continue;
             }
-            if secure.is_none_or(|current: &SecureRoute| binding.priority >= current.priority) {
+            if secure.is_none_or(|current: &Arc<SecureRoute>| binding.priority >= current.priority)
+            {
                 secure = Some(binding);
             }
         }
@@ -677,7 +680,7 @@ impl RouteSnapshot {
             .matching_domain_bindings(domain)
             .into_iter()
             .map(|route| DomainResolutionCandidate::Secure {
-                binding: Box::new(route.binding.clone()),
+                binding: route.binding.clone(),
                 upstream_dns: route.upstream_dns.clone(),
             })
             .collect::<Vec<_>>();

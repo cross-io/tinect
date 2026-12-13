@@ -606,6 +606,26 @@ fn spawn_sender_worker(healthy: bool) -> SenderWorkerFixture {
     }
 }
 
+fn fixture_route(
+    circuit_id: CircuitId,
+    data_key: chacha20poly1305::Key,
+    link: LinkRef,
+    fixture: &SenderWorkerFixture,
+) -> Arc<SecureRoute> {
+    Arc::new(SecureRoute {
+        prefix: "0.0.0.0/0".parse().unwrap(),
+        exit: "exit".into(),
+        priority: 0,
+        link,
+        circuit_id,
+        data_key,
+        healthy: fixture.healthy.clone(),
+        lease_epoch: 1,
+        send_gate: fixture.send_gate.clone(),
+        send_budget: fixture.budget.clone(),
+    })
+}
+
 fn queued_secure(
     packet: &[u8],
     circuit_id: CircuitId,
@@ -615,14 +635,7 @@ fn queued_secure(
 ) -> QueuedSecurePacket {
     QueuedSecurePacket {
         packet: packet.to_vec(),
-        exit: "exit".into(),
-        circuit_id,
-        data_key,
-        link,
-        healthy: fixture.healthy.clone(),
-        lease_epoch: 1,
-        send_gate: fixture.send_gate.clone(),
-        send_budget: fixture.budget.clone(),
+        route: fixture_route(circuit_id, data_key, link, fixture),
     }
 }
 
@@ -761,10 +774,7 @@ async fn secure_sender_rechecks_send_gate_before_every_carrier_attempt() {
     let feeder_stop = CancellationToken::new();
     let feeder = {
         let tx = fixture.tx.clone();
-        let link = client_link.clone();
-        let healthy = fixture.healthy.clone();
-        let send_gate = fixture.send_gate.clone();
-        let budget = fixture.budget.clone();
+        let route = fixture_route(circuit_id, data_key, client_link.clone(), &fixture);
         let stop = feeder_stop.clone();
         tokio::spawn(async move {
             let mut index = 0_u32;
@@ -779,14 +789,7 @@ async fn secure_sender_rechecks_send_gate_before_every_carrier_attempt() {
                 if tx
                     .send(QueuedSecurePacket {
                         packet,
-                        exit: "exit".into(),
-                        circuit_id,
-                        data_key,
-                        link: link.clone(),
-                        healthy: healthy.clone(),
-                        lease_epoch: 1,
-                        send_gate: send_gate.clone(),
-                        send_budget: budget.clone(),
+                        route: route.clone(),
                     })
                     .await
                     .is_err()

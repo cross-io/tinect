@@ -1069,7 +1069,7 @@ async fn resolve_overlay_dns(
                                 .send(Ok(crate::fake_ip::OverlayDnsResponse {
                                     wire,
                                     preferred_route: crate::fake_ip::RoutePreference::Exit(
-                                        binding.exit,
+                                        binding.exit.clone(),
                                     ),
                                 }));
                             return;
@@ -1585,13 +1585,8 @@ async fn receive_secure_link<F: FakeIpMode>(
             continue;
         }
         context.circuit_router.refresh_binding(key);
-        let source_name = context
-            .egress
-            .names
-            .get(&source)
-            .cloned()
-            .unwrap_or_else(|| link.peer.clone());
-        context.metrics.circuit_rx(&source_name, packet.len());
+        let source_name = context.egress.names.get(&source).unwrap_or(&link.peer);
+        context.metrics.circuit_rx(source_name, packet.len());
         if direction == crypto::DataDirection::DnsForward {
             let (token, upstream, wire) = match decode_dns_query(&packet) {
                 Ok(query) => query,
@@ -3643,14 +3638,18 @@ mod path_mtu_tests {
     ) -> QueuedSecurePacket {
         QueuedSecurePacket {
             packet: packet.to_vec(),
-            exit: exit.into(),
-            circuit_id,
-            data_key,
-            link,
-            healthy,
-            lease_epoch,
-            send_gate,
-            send_budget,
+            route: Arc::new(SecureRoute {
+                prefix: "0.0.0.0/0".parse().unwrap(),
+                exit: exit.into(),
+                priority: 0,
+                link,
+                circuit_id,
+                data_key,
+                healthy,
+                lease_epoch,
+                send_gate,
+                send_budget,
+            }),
         }
     }
 

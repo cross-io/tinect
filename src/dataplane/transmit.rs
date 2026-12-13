@@ -115,13 +115,16 @@ impl<F: FakeIpMode> Transmitter<F> {
         let Some(translation) = self.return_flows.translate_return(packet) else {
             return false;
         };
-        let payload = if let Some(fake_destination) = translation.fake_destination {
-            crate::fake_ip::encode_fake_ip_envelope(packet, fake_destination)
-        } else {
-            packet.to_vec()
+        let envelope;
+        let payload = match translation.fake_destination {
+            Some(fake_destination) => {
+                envelope = crate::fake_ip::encode_fake_ip_envelope(packet, fake_destination);
+                &envelope
+            }
+            None => &*packet,
         };
         let target = &translation.target;
-        let Some(frame) = self.return_flows.encrypt_return(target, &payload) else {
+        let Some(frame) = self.return_flows.encrypt_return(target, payload) else {
             self.metrics.reject("return_path:no_session");
             return true;
         };
@@ -263,7 +266,7 @@ impl<F: FakeIpMode> Transmitter<F> {
     async fn send_secure(
         &mut self,
         packet: &mut [u8],
-        route: &SecureRoute,
+        route: &Arc<SecureRoute>,
         outbound: Outbound,
     ) -> Result<(), TunStopped> {
         // The overlay recovered: a flow that fell back to direct egress
@@ -283,15 +286,6 @@ impl<F: FakeIpMode> Transmitter<F> {
             self.metrics.reject("packet:unsupported_or_malformed");
             return Ok(());
         }
-        // Save the pre-translation header for PTB: `translate_outbound`
-        // rewrites the FakeIP destination to the real upstream address, but
-        // the local socket only knows the fake address. A PTB carrying the
-        // real address would not match any socket and be ignored.
-        let original = outbound.is_fake().then(|| packet.to_vec());
-        if outbound.is_fake() && !self.fake_ip.translate_outbound(packet) {
-            self.metrics.reject("fake_ip:translation_failed");
-            return Ok(());
-        }
         let envelope_len = outbound.envelope_len();
         // Use the live send budget for MSS clamping, not the snapshot-time
         // `binding.mtu` copy. The budget can be tightened by the first-hop
@@ -302,6 +296,18 @@ impl<F: FakeIpMode> Transmitter<F> {
         // segments the peer was just told to send. Loading once keeps clamp
         // and drop consistent for this packet.
         let budget = route.send_budget.load(Ordering::Acquire);
+        // Save the pre-translation header for PTB: `translate_outbound`
+        // rewrites the FakeIP destination to the real upstream address, but
+        // the local socket only knows the fake address. A PTB carrying the
+        // real address would not match any socket and be ignored. Only a
+        // packet over the budget can need one; translation and MSS clamping
+        // keep its length.
+        let oversized = !user_packet_fits_current_budget(packet.len() + envelope_len, budget);
+        let original = (oversized && outbound.is_fake()).then(|| packet.to_vec());
+        if outbound.is_fake() && !self.fake_ip.translate_outbound(packet) {
+            self.metrics.reject("fake_ip:translation_failed");
+            return Ok(());
+        }
         let inner_mtu = u16::try_from(budget.saturating_sub(envelope_len)).unwrap_or(u16::MAX);
         clamp_mss_if_enabled(packet, inner_mtu, self.clamp_mss);
         match source_send_rejection(
@@ -341,7 +347,7 @@ impl<F: FakeIpMode> Transmitter<F> {
     async fn send_oversized(
         &mut self,
         oversized: Oversized<'_>,
-        route: &SecureRoute,
+        route: &Arc<SecureRoute>,
         outbound: &Outbound,
     ) {
         let Oversized {
@@ -514,7 +520,7 @@ impl SecureSenders {
     }
 
     /// Queues a circuit payload for `route`; a full queue drops it.
-    fn enqueue(&mut self, route: &SecureRoute, payload: Vec<u8>) -> bool {
+    fn enqueue(&mut self, route: &Arc<SecureRoute>, payload: Vec<u8>) -> bool {
         if !self.workers.contains_key(&route.exit) {
             let (sender, receiver) = mpsc::channel(SECURE_SENDER_QUEUE);
             self.supervisor.spawn_background(run_secure_sender_worker(
@@ -528,14 +534,7 @@ impl SecureSenders {
         }
         let queued = QueuedSecurePacket {
             packet: payload,
-            exit: route.exit.clone(),
-            circuit_id: route.circuit_id,
-            data_key: route.data_key,
-            link: route.link.clone(),
-            healthy: route.healthy.clone(),
-            lease_epoch: route.lease_epoch,
-            send_gate: route.send_gate.clone(),
-            send_budget: route.send_budget.clone(),
+            route: route.clone(),
         };
         if self.workers[&route.exit].try_send(queued).is_err() {
             self.metrics.reject("queue:send_drop");
@@ -546,18 +545,40 @@ impl SecureSenders {
     }
 }
 
-/// Outbound queue item. Fields are the minimum the sender worker needs so the
-/// TUN reader does not clone a full `SecureRoute` on every packet.
+/// Outbound queue item: a circuit payload and the binding it was routed
+/// with, shared with the route snapshot.
 pub(super) struct QueuedSecurePacket {
     pub(super) packet: Vec<u8>,
-    pub(super) exit: String,
-    pub(super) circuit_id: CircuitId,
-    pub(super) data_key: chacha20poly1305::Key,
-    pub(super) link: LinkRef,
-    pub(super) healthy: Arc<AtomicBool>,
-    pub(super) lease_epoch: u64,
-    pub(super) send_gate: Arc<AtomicBool>,
-    pub(super) send_budget: Arc<AtomicUsize>,
+    pub(super) route: Arc<SecureRoute>,
+}
+
+/// The sender session of the circuit a worker currently serves. A worker
+/// serves one exit and a successful rebuild changes both the lease epoch and
+/// circuit id, so one slot is enough: queued packets of the old lease are
+/// rejected by the send gate before they reach it, and repeated circuit
+/// reconstruction cannot grow a cache.
+struct CircuitSession {
+    lease_epoch: u64,
+    circuit_id: CircuitId,
+    link_instance: u64,
+    session: crypto::SenderSession,
+}
+
+impl CircuitSession {
+    fn new(route: &SecureRoute) -> Self {
+        Self {
+            lease_epoch: route.lease_epoch,
+            circuit_id: route.circuit_id,
+            link_instance: route.link.instance(),
+            session: crypto::SenderSession::from_key(route.circuit_id, route.data_key),
+        }
+    }
+
+    fn serves(&self, route: &SecureRoute) -> bool {
+        self.lease_epoch == route.lease_epoch
+            && self.circuit_id == route.circuit_id
+            && self.link_instance == route.link.instance()
+    }
 }
 
 pub(super) fn set_binding_health(
@@ -580,23 +601,19 @@ pub(super) async fn run_secure_sender_worker(
     supervisor: DaemonSupervisor,
 ) {
     tracing::info!("secure sender worker started");
-    let mut sender_sessions =
-        HashMap::<(String, u64, CircuitId), (u64, crypto::SenderSession)>::new();
-    while let Some(queued) = tokio::select! {
+    let mut current = None::<CircuitSession>;
+    while let Some(QueuedSecurePacket { packet, route }) = tokio::select! {
         _ = cancellation.cancelled() => return,
         packet = receiver.recv() => packet,
     } {
-        let QueuedSecurePacket {
-            packet,
+        let SecureRoute {
             exit,
-            circuit_id,
-            data_key,
             link,
             healthy,
-            lease_epoch,
             send_gate,
             send_budget,
-        } = queued;
+            ..
+        } = &*route;
         if let Some(reason) = secure_sender_rejection(
             send_gate.load(Ordering::Acquire),
             packet.len(),
@@ -605,36 +622,16 @@ pub(super) async fn run_secure_sender_worker(
             metrics.reject(reason.metric());
             continue;
         }
-        // A successful rebuild changes both the lease epoch and circuit id.
-        // Stale queued packets are rejected by the send gate above, so old
-        // sessions can be discarded once the new binding reaches this worker.
-        // This keeps repeated circuit reconstruction from growing the cache
-        // without bound.
-        sender_sessions.retain(|(session_exit, session_epoch, session_circuit), _| {
-            session_exit != &exit
-                || (*session_epoch == lease_epoch && *session_circuit == circuit_id)
-        });
-        let link_instance = link.instance();
-        let session = sender_sessions
-            .entry((exit.clone(), lease_epoch, circuit_id))
-            .or_insert_with(|| {
-                (
-                    link_instance,
-                    crypto::SenderSession::from_key(circuit_id, data_key),
-                )
-            });
-        if session.0 != link_instance {
-            *session = (
-                link_instance,
-                crypto::SenderSession::from_key(circuit_id, data_key),
-            );
-        }
-        let frame = match session.1.encrypt(&packet) {
+        let session = match &mut current {
+            Some(session) if session.serves(&route) => session,
+            slot => slot.insert(CircuitSession::new(&route)),
+        };
+        let frame = match session.session.encrypt(&packet) {
             Ok(frame) => Some(frame),
             Err(error) => {
                 metrics.reject("session:sequence_exhausted");
                 tracing::warn!(%exit, error = %error, "circuit data sequence exhausted");
-                circuit_opens.request_rebuild(&exit);
+                circuit_opens.request_rebuild(exit);
                 None
             }
         };

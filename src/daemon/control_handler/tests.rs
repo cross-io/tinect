@@ -892,7 +892,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .await
             .unwrap()
             .unwrap(),
-        dataplane::OpenResult::Acknowledged
+        crate::circuit::lease::OpenResult::Acknowledged
     );
     assert!(
         harness
@@ -942,7 +942,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .await
             .unwrap()
             .unwrap(),
-        dataplane::OpenResult::Rejected {
+        crate::circuit::lease::OpenResult::Rejected {
             retryable: true,
             reason_code: OpenRejectReason::LocalControlAdmission.into(),
         }
@@ -985,7 +985,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .await
             .unwrap()
             .unwrap(),
-        dataplane::OpenResult::RenewAcknowledged { counter: 9 }
+        crate::circuit::lease::OpenResult::RenewAcknowledged { counter: 9 }
     );
 
     let broken_id = crate::circuit::CircuitId([44; 16]);
@@ -3941,7 +3941,7 @@ fn snapshot_reassembly_uses_the_earliest_deadline() {
 #[tokio::test]
 async fn single_link_startup_wait_honors_an_expired_deadline_without_polling() {
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     assert!(
         wait_for_any_link(&links, &opens, std::time::Duration::ZERO)
             .await

@@ -112,7 +112,7 @@ fn renewal_failure_grace_uses_one_long_lease_and_then_expires() {
 
 #[tokio::test]
 async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     opens
         .activate(
             "exit".into(),
@@ -471,7 +471,7 @@ async fn removed_destination_worker_exits_before_path_resolution() {
 async fn renewal_rejects_missing_active_state_peer_and_link() {
     let mut config = crate::test_support::minimal_config();
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     let key = identity::generate();
     assert!(!renew_active_circuit_once(&directory(&config), "exit", &links, &opens, &key).await);
 
@@ -636,7 +636,7 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
                     resolve_link.instance(),
                     circuit_id,
                     &resolve_public,
-                    dataplane::OpenResult::RenewAcknowledged { counter },
+                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                 )
                 .await
         );
@@ -767,7 +767,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
                     resolve_link.instance(),
                     circuit_id,
                     &resolve_public,
-                    dataplane::OpenResult::Acknowledged,
+                    crate::circuit::lease::OpenResult::Acknowledged,
                 )
                 .await
         );
@@ -853,7 +853,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
                     reject_source_link.instance(),
                     *circuit_id,
                     &reject_public,
-                    dataplane::OpenResult::Rejected {
+                    crate::circuit::lease::OpenResult::Rejected {
                         retryable: *retryable,
                         reason_code: *reason_code,
                     },
@@ -1162,7 +1162,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
 #[tokio::test]
 async fn migration_failure_logging_requires_a_started_migration() {
     let config = crate::test_support::minimal_config();
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     // No migration record at all: nothing to log.
     log_migration_failure(&directory(&config), "exit", &opens, "no migration").await;
 
@@ -1288,7 +1288,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
 async fn renewal_without_a_configured_peer_keeps_the_lease() {
     let config = crate::test_support::minimal_config();
     let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     opens
         .activate(
             "ghost".into(),
@@ -1324,7 +1324,7 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     let circuit_id = crate::circuit::CircuitId([42; 16]);
     opens
         .activate(
@@ -1368,7 +1368,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     let base_runtime = Runtime::new(config.clone()).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context = CircuitReconcileContext {
@@ -1410,7 +1410,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
                     resolver_instance,
                     circuit_id,
                     &resolver_public,
-                    dataplane::OpenResult::Rejected {
+                    crate::circuit::lease::OpenResult::Rejected {
                         retryable: false,
                         reason_code: crate::control::OpenRejectReason::Generic.into(),
                     },
@@ -1459,7 +1459,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
                     resolver_instance,
                     circuit_id,
                     &resolver_public,
-                    dataplane::OpenResult::Rejected {
+                    crate::circuit::lease::OpenResult::Rejected {
                         retryable: false,
                         reason_code: crate::control::OpenRejectReason::Generic.into(),
                     },
@@ -1606,7 +1606,7 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
                     resolve_link.instance(),
                     circuit_id,
                     &client_public,
-                    dataplane::OpenResult::RenewAcknowledged { counter },
+                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                 )
                 .await
         );
@@ -1974,7 +1974,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
                     resolve_link.instance(),
                     circuit_id,
                     &resolve_public,
-                    dataplane::OpenResult::Acknowledged,
+                    crate::circuit::lease::OpenResult::Acknowledged,
                 )
                 .await
         );
@@ -2254,7 +2254,7 @@ fn spawn_client_ack_driver(pair: &crate::test_support::LinkPair) -> tokio::task:
 /// into the open manager, mirroring the control-plane handler.
 fn spawn_server_resolve_driver(
     pair: &crate::test_support::LinkPair,
-    opens: dataplane::CircuitOpenManager,
+    opens: crate::circuit::lease::CircuitOpenManager,
     destination_public: ed25519_dalek::VerifyingKey,
 ) -> tokio::task::JoinHandle<()> {
     let server_link = pair.server_link.clone();
@@ -2268,7 +2268,7 @@ fn spawn_server_resolve_driver(
                             server_instance,
                             circuit_id,
                             &destination_public,
-                            dataplane::OpenResult::Acknowledged,
+                            crate::circuit::lease::OpenResult::Acknowledged,
                         )
                         .await;
                 }
@@ -2282,7 +2282,7 @@ fn spawn_server_resolve_driver(
                             server_instance,
                             circuit_id,
                             &destination_public,
-                            dataplane::OpenResult::RenewAcknowledged { counter },
+                            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                         )
                         .await;
                 }
@@ -2315,9 +2315,9 @@ fn close_pair(pair: &crate::test_support::LinkPair) {
 /// fire on its own. The deadline is wall-clock so real network IO can
 /// complete while the tokio clock is paused.
 async fn wait_for_active_paused(
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
     destination: &str,
-) -> dataplane::ActiveCircuit {
+) -> crate::circuit::lease::ActiveCircuit {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Some(active) = opens.active_for_destination(destination).await {
@@ -2334,10 +2334,10 @@ async fn wait_for_active_paused(
 /// Poll with a wall-clock deadline so real network IO can complete even
 /// while the tokio clock is paused.
 async fn wait_for_circuit_matching(
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
     destination: &str,
-    predicate: impl Fn(&dataplane::ActiveCircuit) -> bool,
-) -> dataplane::ActiveCircuit {
+    predicate: impl Fn(&crate::circuit::lease::ActiveCircuit) -> bool,
+) -> crate::circuit::lease::ActiveCircuit {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if let Some(active) = opens.active_for_destination(destination).await
@@ -2356,10 +2356,10 @@ async fn wait_for_circuit_matching(
 /// Like [`wait_for_circuit_matching`], but also advances the paused tokio
 /// clock so the worker's virtual backoff timers can fire.
 async fn wait_for_swap_paused(
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
     destination: &str,
     retired: crate::circuit::CircuitId,
-) -> dataplane::ActiveCircuit {
+) -> crate::circuit::lease::ActiveCircuit {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if let Some(active) = opens.active_for_destination(destination).await
@@ -2464,7 +2464,7 @@ async fn advertise_relay(harness: &MigrationHarness, sequence: u64) {
 async fn activate_direct_circuit(
     harness: &MigrationHarness,
     marker: u8,
-) -> dataplane::ActiveCircuit {
+) -> crate::circuit::lease::ActiveCircuit {
     harness
         .runtime
         .circuits
@@ -2489,7 +2489,10 @@ async fn activate_direct_circuit(
 /// Activate the direct circuit, then resolve the relay path and start a
 /// migration record targeting it, so a worker observes an in-flight
 /// preferred-path migration. Returns the still-active direct lease.
-async fn begin_relay_migration(harness: &MigrationHarness, marker: u8) -> dataplane::ActiveCircuit {
+async fn begin_relay_migration(
+    harness: &MigrationHarness,
+    marker: u8,
+) -> crate::circuit::lease::ActiveCircuit {
     let active = activate_direct_circuit(harness, marker).await;
     let resolution = resolve_destination(
         harness.runtime.config.as_ref(),
@@ -2618,7 +2621,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     opens
         .activate(
             "exit".into(),
@@ -2645,9 +2648,9 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
                 panic!("expected CircuitRenew");
             };
             let result = if round == 2 {
-                dataplane::OpenResult::RenewAcknowledged { counter }
+                crate::circuit::lease::OpenResult::RenewAcknowledged { counter }
             } else {
-                dataplane::OpenResult::Rejected {
+                crate::circuit::lease::OpenResult::Rejected {
                     retryable: true,
                     reason_code: crate::control::OpenRejectReason::LocalControlAdmission.into(),
                 }
@@ -2753,7 +2756,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
                     server_instance,
                     circuit_id,
                     &responder_public,
-                    dataplane::OpenResult::RenewAcknowledged { counter },
+                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                 )
                 .await
         );
@@ -2787,7 +2790,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
                     server_instance,
                     circuit_id,
                     &responder_public,
-                    dataplane::OpenResult::RenewAcknowledged { counter },
+                    crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                 )
                 .await
         );
@@ -2877,7 +2880,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
                     server_instance,
                     circuit_id,
                     &exit_public,
-                    dataplane::OpenResult::Rejected {
+                    crate::circuit::lease::OpenResult::Rejected {
                         retryable: false,
                         reason_code: crate::control::OpenRejectReason::Generic.into(),
                     },
@@ -3011,7 +3014,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
                             stale_instance,
                             circuit_id,
                             &stale_public,
-                            dataplane::OpenResult::Acknowledged,
+                            crate::circuit::lease::OpenResult::Acknowledged,
                         )
                         .await;
                 }
@@ -3025,7 +3028,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
                             stale_instance,
                             circuit_id,
                             &stale_public,
-                            dataplane::OpenResult::RenewAcknowledged { counter },
+                            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                         )
                         .await;
                 }
@@ -3137,7 +3140,7 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
                 pair.server_link.instance(),
                 circuit_id,
                 &exit_public,
-                dataplane::OpenResult::Acknowledged,
+                crate::circuit::lease::OpenResult::Acknowledged,
             )
             .await
     );
@@ -3481,7 +3484,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
                             resolve_instance,
                             circuit_id,
                             &resolve_public,
-                            dataplane::OpenResult::Rejected {
+                            crate::circuit::lease::OpenResult::Rejected {
                                 retryable,
                                 reason_code,
                             },
@@ -3672,7 +3675,7 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
                                 server_instance,
                                 circuit_id,
                                 &exit_public,
-                                dataplane::OpenResult::Rejected {
+                                crate::circuit::lease::OpenResult::Rejected {
                                     retryable: false,
                                     reason_code: crate::control::OpenRejectReason::Generic.into(),
                                 },
@@ -4032,7 +4035,7 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
         assert_eq!(circuit.migration_last_error.as_deref(), Some("failed"));
     }
 
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     let identity = crate::reconcile::CircuitIdentity {
         destination: "exit".into(),
         ordered_path: vec![node("source"), node("exit")],
@@ -4042,7 +4045,7 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
         opens
             .migration_readiness("exit", &identity, true, std::time::Duration::ZERO)
             .await,
-        Some(dataplane::MigrationReadiness::Ready)
+        Some(crate::circuit::lease::MigrationReadiness::Ready)
     ));
     opens.begin_migration("exit").await;
     log_migration_failure(&directory(&config), "exit", &opens, "test failure").await;

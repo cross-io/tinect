@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
+pub mod lease;
+
 /// Traffic refreshes the lease far more often than the 12-hour deadline needs
 /// it.  Throttling the deadline rewrite keeps authenticated DATA out of the
 /// data-plane writer lock: the fast path below only takes a read lock.

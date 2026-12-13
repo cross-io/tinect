@@ -23,7 +23,7 @@ fn forward_frame(payload: PhysicalPayload) -> Option<Vec<u8>> {
 
 pub(crate) fn spawn_capacity_event_listener(
     link: &Arc<carrier::Link>,
-    opens: dataplane::CircuitOpenManager,
+    opens: crate::circuit::lease::CircuitOpenManager,
     supervisor: DaemonSupervisor,
 ) {
     let mut events = link.subscribe_capacity_changed();
@@ -305,7 +305,7 @@ mod tests {
     async fn capacity_event_listener_stops_when_the_link_is_dropped() {
         let pair = crate::test_support::link_pair().await;
         let supervisor = DaemonSupervisor::default();
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         spawn_capacity_event_listener(&pair.server_link, opens, supervisor.clone());
         drop(pair.server_link);
         drop(pair.client_link);

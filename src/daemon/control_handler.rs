@@ -821,7 +821,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             link.instance(),
                             circuit_id,
                             &public_key,
-                            dataplane::OpenResult::Acknowledged,
+                            crate::circuit::lease::OpenResult::Acknowledged,
                         )
                         .await
                     {
@@ -867,7 +867,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                     link.instance(),
                                     circuit_id,
                                     &public_key,
-                                    dataplane::OpenResult::Rejected {
+                                    crate::circuit::lease::OpenResult::Rejected {
                                         retryable,
                                         reason_code,
                                     },
@@ -1035,7 +1035,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             link.instance(),
                             circuit_id,
                             &public_key,
-                            dataplane::OpenResult::RenewAcknowledged { counter },
+                            crate::circuit::lease::OpenResult::RenewAcknowledged { counter },
                         )
                         .await
                     {

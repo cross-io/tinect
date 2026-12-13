@@ -2,7 +2,7 @@
 
 use super::LinkRegistry;
 use crate::{
-    dataplane::{CircuitOpenManager, SessionManager},
+    circuit::lease::{CircuitOpenManager, SessionManager},
     identity::NodeId,
     link::{LinkDirectory, LinkRef},
     return_path::ReturnFlowTable,

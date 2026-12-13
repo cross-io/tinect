@@ -37,7 +37,7 @@ pub(crate) async fn update_migration_status(
 pub(crate) async fn log_migration_failure(
     directory: &NodeDirectory,
     destination: &str,
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
     reason: &str,
 ) {
     let Some((preferred, Some(started), _)) = opens.migration_snapshot(destination).await else {

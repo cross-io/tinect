@@ -1,6 +1,5 @@
 //! Compact circuit-labelled data frames used inside QUIC DATAGRAM payloads.
 use crate::config::RouteImport;
-use crate::reconcile::{CapacityEdge, CapacityVector};
 use crate::{
     carrier::{CarrierError, Link},
     circuit::{CircuitAuthorizations, RelayLabelTables, Router},
@@ -12,22 +11,24 @@ use crate::{
     topology::Topology,
 };
 use crate::{circuit::CircuitId, crypto};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use ipnet::IpNet;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Instant,
 };
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 use crate::circuit::LabelTable;
+#[cfg(test)]
+use crate::reconcile::{CapacityEdge, CapacityVector};
 
 mod circuit_open;
 mod egress;
@@ -35,15 +36,15 @@ mod packet;
 mod relay;
 mod route;
 
-pub use circuit_open::{
-    ActiveCircuit, CircuitOpenManager, InboundDispatch, MigrationReadiness, OpenAttemptInput,
-    OpenResult, SessionManager, should_report_circuit_broken_feedback,
+use crate::circuit::lease::{CircuitOpenManager, SessionManager};
+#[cfg(test)]
+use crate::circuit::lease::{
+    CommitError, MigrationReadiness, OpenAttempt, OpenAttemptInput, OpenResult,
 };
 use circuit_open::{CIRCUIT_BROKEN_FEEDBACK_ATTEMPTS, SecureReceiveContext};
+pub use circuit_open::{InboundDispatch, should_report_circuit_broken_feedback};
 #[cfg(test)]
-use circuit_open::{
-    CommitError, MAX_CIRCUIT_BROKEN_FEEDBACKS, OpenAttempt, circuit_broken_feedback_ttl,
-};
+use circuit_open::{MAX_CIRCUIT_BROKEN_FEEDBACKS, circuit_broken_feedback_ttl};
 pub use route::{CircuitDnsClient, RouteSnapshot, SecureRoute};
 use route::{
     DNS_RESPONSE_CHUNK, DomainResolutionCandidate, RouteSelection, decode_dns_query,

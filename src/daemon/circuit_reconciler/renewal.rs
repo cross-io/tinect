@@ -17,7 +17,10 @@ pub(crate) struct RenewalFailureGrace {
 }
 
 impl RenewalFailureGrace {
-    pub(crate) fn for_active(active: &dataplane::ActiveCircuit, started: Instant) -> Self {
+    pub(crate) fn for_active(
+        active: &crate::circuit::lease::ActiveCircuit,
+        started: Instant,
+    ) -> Self {
         Self {
             circuit_id: active.circuit_id,
             lease_epoch: active.lease_epoch,
@@ -25,7 +28,7 @@ impl RenewalFailureGrace {
         }
     }
 
-    pub(crate) fn belongs_to(self, active: &dataplane::ActiveCircuit) -> bool {
+    pub(crate) fn belongs_to(self, active: &crate::circuit::lease::ActiveCircuit) -> bool {
         self.circuit_id == active.circuit_id && self.lease_epoch == active.lease_epoch
     }
 }
@@ -43,7 +46,7 @@ pub(crate) async fn renew_active_circuit_once(
     directory: &NodeDirectory,
     destination: &str,
     links: &LinkRegistry,
-    circuit_opens: &dataplane::CircuitOpenManager,
+    circuit_opens: &crate::circuit::lease::CircuitOpenManager,
     key: &ed25519_dalek::SigningKey,
 ) -> bool {
     let Some(active) = circuit_opens.active_for_destination(destination).await else {
@@ -97,14 +100,14 @@ pub(crate) async fn renew_active_circuit_once(
         };
         let retryable_local_admission = matches!(
             &result,
-            Ok(Ok(dataplane::OpenResult::Rejected {
+            Ok(Ok(crate::circuit::lease::OpenResult::Rejected {
                 retryable: true,
                 reason_code,
             })) if is_local_control_admission_rejection(true, *reason_code)
         );
         if matches!(
             &result,
-            Ok(Ok(dataplane::OpenResult::RenewAcknowledged {
+            Ok(Ok(crate::circuit::lease::OpenResult::RenewAcknowledged {
                 counter: acknowledged,
             })) if *acknowledged == counter
         ) {

@@ -189,7 +189,7 @@ pub(crate) async fn open_configured_circuit(
                 ephemeral_public_key,
             );
             let attempt = match circuit_opens
-                .begin_attempt_with_capacity(dataplane::OpenAttemptInput {
+                .begin_attempt_with_capacity(crate::circuit::lease::OpenAttemptInput {
                     destination: destination.to_owned(),
                     circuit_id: request.circuit_id,
                     identity: crate::reconcile::CircuitIdentity {
@@ -300,7 +300,7 @@ pub(crate) async fn open_configured_circuit(
                 std::time::Duration::from_secs(5)
             };
             match tokio::time::timeout(ack_timeout, waiter).await {
-                Ok(Ok(dataplane::OpenResult::Acknowledged)) => {
+                Ok(Ok(crate::circuit::lease::OpenResult::Acknowledged)) => {
                     let old_active = circuit_opens.active_for_destination(destination).await;
                     if let Err(error) = circuit_opens
                         .commit_if_current(&attempt, data_key, path.clone(), path_inner_mtu)
@@ -508,7 +508,7 @@ pub(crate) async fn open_configured_circuit(
                                 .await
                             {
                                 match readiness {
-                                    dataplane::MigrationReadiness::Ready => {
+                                    crate::circuit::lease::MigrationReadiness::Ready => {
                                         let started =
                                             circuit_opens.begin_migration(destination).await;
                                         update_migration_status(
@@ -531,10 +531,12 @@ pub(crate) async fn open_configured_circuit(
                                         opened = false;
                                         break;
                                     }
-                                    dataplane::MigrationReadiness::PendingUntil(deadline) => {
+                                    crate::circuit::lease::MigrationReadiness::PendingUntil(
+                                        deadline,
+                                    ) => {
                                         migration_ready_at = Some(deadline);
                                     }
-                                    dataplane::MigrationReadiness::Pending => {}
+                                    crate::circuit::lease::MigrationReadiness::Pending => {}
                                 }
                             }
                         } else {
@@ -625,7 +627,7 @@ pub(crate) async fn open_configured_circuit(
                         }
                     }
                 }
-                Ok(Ok(dataplane::OpenResult::RenewAcknowledged { .. })) => {
+                Ok(Ok(crate::circuit::lease::OpenResult::RenewAcknowledged { .. })) => {
                     // A RenewAck can never satisfy an OPEN waiter. This is
                     // defensive handling for a future waiter implementation
                     // change: retire the attempt and its remote binding.
@@ -641,7 +643,7 @@ pub(crate) async fn open_configured_circuit(
                     .await;
                     tracing::debug!(dst = %destination, "discarded circuit OPEN waiter matched by a RENEW acknowledgement");
                 }
-                Ok(Ok(dataplane::OpenResult::Rejected {
+                Ok(Ok(crate::circuit::lease::OpenResult::Rejected {
                     retryable,
                     reason_code,
                 })) => {

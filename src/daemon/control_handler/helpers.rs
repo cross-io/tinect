@@ -258,7 +258,7 @@ pub(crate) async fn send_control_with_admission_retry(
 /// the lifecycle source used by circuit reconciliation.
 pub(crate) async fn wait_for_any_link(
     links: &LinkRegistry,
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
     timeout: std::time::Duration,
 ) -> Option<Arc<carrier::Link>> {
     let deadline = Instant::now() + timeout;

@@ -20,7 +20,7 @@ pub(crate) async fn build_route_snapshot(
     directory: &NodeDirectory,
     links: &LinkRegistry,
     topology: &SharedTopology,
-    circuit_opens: &dataplane::CircuitOpenManager,
+    circuit_opens: &crate::circuit::lease::CircuitOpenManager,
 ) -> dataplane::RouteSnapshot {
     let connected = links.lock().values().cloned().collect::<Vec<_>>();
     let active_circuits = circuit_opens
@@ -194,7 +194,7 @@ mod tests {
         let config = crate::test_support::minimal_config();
         let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
 
         let snapshot =
             build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
@@ -217,7 +217,7 @@ mod tests {
             pair.server_link.clone(),
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         opens
             .activate(
                 "exit".into(),
@@ -246,7 +246,7 @@ mod tests {
         let pair = link_pair().await;
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
 
         // An undeciperable peer public key cannot name the destination key.
         let mut bad_key =
@@ -273,7 +273,7 @@ mod tests {
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
 
         // A one-hop lease has no second hop to bridge.
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         opens
             .activate(
                 "exit".into(),
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(snapshot.all_bindings().count(), 0);
 
         // A lease whose link instance is not registered has no bridge Link.
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         opens
             .activate(
                 "exit".into(),
@@ -328,7 +328,7 @@ mod tests {
         // The empty topology has no relay -> exit advertisement, so neither
         // path evidence nor an existing proof is available.
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         opens
             .activate(
                 "exit".into(),
@@ -370,7 +370,7 @@ mod tests {
             pair.server_link.clone(),
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         opens
             .activate(
                 "exit".into(),

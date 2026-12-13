@@ -5,12 +5,12 @@ use super::*;
 /// hard revocation or leave the old lease eligible for dataplane sends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hard_revoke_active_circuit(
-    circuit_opens: &dataplane::CircuitOpenManager,
-    sessions: &dataplane::SessionManager,
+    circuit_opens: &crate::circuit::lease::CircuitOpenManager,
+    sessions: &crate::circuit::lease::SessionManager,
     return_flows: &crate::return_path::ReturnFlowTable,
     circuit_dns: &dataplane::CircuitDnsClient,
     destination: &str,
-    active: &dataplane::ActiveCircuit,
+    active: &crate::circuit::lease::ActiveCircuit,
     links: &LinkRegistry,
     source_key: &ed25519_dalek::SigningKey,
     supervisor: &DaemonSupervisor,

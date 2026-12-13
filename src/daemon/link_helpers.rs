@@ -3,7 +3,6 @@ use crate::{
     carrier,
     config::LinkHealthConfig,
     daemon::runtime::{LinkRegistry, SharedDaemonState},
-    dataplane,
 };
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -131,7 +130,7 @@ pub(crate) async fn remove_link_if_current(
     state: &SharedDaemonState,
     peer: &str,
     instance: u64,
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
 ) {
     let removed = {
         let mut registered = links.lock();

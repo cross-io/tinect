@@ -89,9 +89,11 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   `CircuitRuntime`. `CircuitRuntime` is a facade; it does not merge internal managers, locks, or
   packet-processing paths.
   `LinkRegistry` holds the current Link of each peer; a newly authenticated Link supersedes and
-  closes the registered one. Each Link's control handler owns its teardown: once the control stream
-  stops it releases the Link's circuit state through `CircuitRuntime::release_link` and removes the
-  Link from the registry only while it is still current.
+  closes the registered one. Each entry carries the Link epoch's `TopologySyncSession`, the
+  RFC-0016 readiness flags and Delta outbox, so a replacement Link always starts unsynchronized and
+  the carrier keeps no topology state. Each Link's control handler owns its teardown: once the
+  control stream stops it releases the Link's circuit state through `CircuitRuntime::release_link`
+  and removes the Link from the registry only while it is still current.
   `NetworkResources` retains the TUN handle until all workers stop, tracks residual route deletion
   and predecessor-restoration work, and collects detached operation results when the logical worker
   is cancelled. Partial route operations update the shared token before logical reconciliation

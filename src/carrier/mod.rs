@@ -32,12 +32,10 @@ use crate::{
     identity::NodeId,
     physical::{PhysicalPayload, PhysicalSession},
     priority::{self, StreamClass},
-    topology::LinkStateAdvertisement,
 };
 use ed25519_dalek::VerifyingKey;
 use quinn::Connection;
 use std::{
-    collections::{BTreeMap, HashSet},
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -50,7 +48,6 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-pub const MAX_PENDING_TOPOLOGY_DELTAS: usize = 4096;
 const CONTROL_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) const FORWARD_QUEUE_CAPACITY: usize = 1024;
@@ -74,42 +71,6 @@ pub struct LinkCapacityChanged {
     pub user_ip_capacity: u16,
     pub capacity_generation: u64,
     pub reason: CapacityChangeReason,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct TopologyDeltaOutbox {
-    /// The newest Delta for every origin that changed after the active
-    /// Snapshot was fixed. Keeping this per-Link makes an old epoch unable to
-    /// leak pending work into a replacement Link.
-    pending: BTreeMap<NodeId, LinkStateAdvertisement>,
-}
-
-impl TopologyDeltaOutbox {
-    fn enqueue(&mut self, advertisements: Vec<LinkStateAdvertisement>) -> bool {
-        let additional = advertisements
-            .iter()
-            .filter(|advertisement| !self.pending.contains_key(&advertisement.origin))
-            .map(|advertisement| advertisement.origin)
-            .collect::<HashSet<_>>()
-            .len();
-        if self.pending.len().saturating_add(additional) > MAX_PENDING_TOPOLOGY_DELTAS {
-            return false;
-        }
-        for advertisement in advertisements {
-            let replace = self
-                .pending
-                .get(&advertisement.origin)
-                .is_none_or(|current| current.sequence <= advertisement.sequence);
-            if replace {
-                self.pending.insert(advertisement.origin, advertisement);
-            }
-        }
-        true
-    }
-
-    fn take(&mut self) -> Vec<LinkStateAdvertisement> {
-        std::mem::take(&mut self.pending).into_values().collect()
-    }
 }
 
 /// Process-local monotonic clock used for lock-free link activity metrics.
@@ -145,9 +106,6 @@ pub struct Link {
     physical: PhysicalSession,
     priority: priority::Gate,
     stream_writers: StreamWriters,
-    topology_inbound_synced: AtomicBool,
-    topology_outbound_acked: AtomicBool,
-    topology_delta_outbox: AsyncMutex<TopologyDeltaOutbox>,
     last_tx_millis: AtomicU64,
     last_rx_millis: AtomicU64,
     /// Log at most one high-rate data-plane rejection per link per second.
@@ -232,54 +190,6 @@ impl LinkCarrier {
     }
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[cfg(test)]
-mod topology_outbox_tests {
-    use super::*;
-
-    fn advertisement(origin: u128, sequence: u64) -> LinkStateAdvertisement {
-        LinkStateAdvertisement {
-            origin: NodeId::from_bytes(origin.to_be_bytes()),
-            sequence,
-            expires_at: 1,
-            neighbors: Vec::new(),
-            public_key: crate::test_support::verifying_key("unsigned"),
-            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
-        }
-    }
-
-    #[test]
-    fn topology_delta_outbox_coalesces_per_origin() {
-        let mut outbox = TopologyDeltaOutbox::default();
-        assert!(outbox.enqueue(vec![advertisement(1, 1), advertisement(2, 4)]));
-        assert!(outbox.enqueue(vec![advertisement(1, 3), advertisement(2, 2)]));
-        let pending = outbox.take();
-        assert_eq!(pending.len(), 2);
-        assert_eq!(pending[0].sequence, 3);
-        assert_eq!(pending[1].sequence, 4);
-        assert!(outbox.take().is_empty());
-    }
-
-    #[test]
-    fn topology_delta_outbox_rejects_at_capacity_and_keeps_newest_per_origin() {
-        let mut outbox = TopologyDeltaOutbox::default();
-        for index in 0..MAX_PENDING_TOPOLOGY_DELTAS {
-            assert!(outbox.enqueue(vec![advertisement(index as u128, 1)]));
-        }
-        // At capacity a brand-new origin must be rejected so the caller can
-        // enter SnapshotRequired instead of silently losing the change.
-        assert!(!outbox.enqueue(vec![advertisement(u128::MAX, 1)]));
-        // A known origin is still coalesced to its newest sequence.
-        assert!(outbox.enqueue(vec![advertisement(0, 2)]));
-        let pending = outbox.take();
-        assert_eq!(pending.len(), MAX_PENDING_TOPOLOGY_DELTAS);
-        assert!(pending.iter().any(|advertisement| advertisement.origin
-            == NodeId::from_bytes([0; 16])
-            && advertisement.sequence == 2));
-        assert!(outbox.take().is_empty());
-    }
-}
-
 impl Link {
     fn new(
         peer: String,
@@ -307,9 +217,6 @@ impl Link {
             physical: handshake.physical,
             priority: handshake.priority,
             stream_writers: StreamWriters::default(),
-            topology_inbound_synced: AtomicBool::new(false),
-            topology_outbound_acked: AtomicBool::new(false),
-            topology_delta_outbox: AsyncMutex::new(TopologyDeltaOutbox::default()),
             last_tx_millis: AtomicU64::new(monotonic_millis()),
             last_rx_millis: AtomicU64::new(monotonic_millis()),
             last_dataplane_warning_second: AtomicU64::new(u64::MAX),
@@ -350,46 +257,6 @@ impl Link {
         .collect()
     }
 
-    /// A Link becomes eligible for topology-derived routing only after the
-    /// current epoch has completed both directions of RFC-0016's initial
-    /// Snapshot exchange.
-    pub fn topology_ready(&self) -> bool {
-        self.topology_inbound_synced.load(Ordering::Acquire)
-            && self.topology_outbound_acked.load(Ordering::Acquire)
-    }
-    pub fn mark_topology_snapshot_received(&self) -> bool {
-        self.topology_inbound_synced.store(true, Ordering::Release);
-        self.topology_ready()
-    }
-    pub fn mark_topology_snapshot_acknowledged(&self) -> bool {
-        self.topology_outbound_acked.store(true, Ordering::Release);
-        self.topology_ready()
-    }
-    pub fn mark_topology_inbound_unsynchronized(&self) {
-        self.topology_inbound_synced.store(false, Ordering::Release);
-    }
-    pub fn mark_topology_outbound_unsynchronized(&self) {
-        self.topology_outbound_acked.store(false, Ordering::Release);
-    }
-    pub fn mark_topology_unsynchronized(&self) {
-        self.mark_topology_inbound_unsynchronized();
-        self.mark_topology_outbound_unsynchronized();
-    }
-    /// Queue only the newest LSA for each origin while this Link is
-    /// synchronizing. The control handler flushes it after TopologyReady, so
-    /// a Delta can never overtake the Snapshot that must establish the epoch.
-    pub async fn queue_topology_deltas(&self, advertisements: Vec<LinkStateAdvertisement>) -> bool {
-        self.topology_delta_outbox
-            .lock()
-            .await
-            .enqueue(advertisements)
-    }
-    pub async fn take_topology_deltas(&self) -> Vec<LinkStateAdvertisement> {
-        self.topology_delta_outbox.lock().await.take()
-    }
-    pub async fn clear_topology_deltas(&self) {
-        self.topology_delta_outbox.lock().await.take();
-    }
     async fn recv_datagram(&self) -> Result<impl AsRef<[u8]>, CarrierError> {
         // Quinn already returns an owned `Bytes`. Keep that ownership through
         // physical AEAD parsing instead of copying every DATAGRAM into a new
@@ -815,6 +682,7 @@ mod tests {
         identity::{encode_public, generate},
     };
     use fec_link::FEC_READY_CAPACITY;
+    use std::collections::BTreeMap;
 
     pub(super) async fn join_task<T>(
         mut task: tokio::task::JoinHandle<T>,
@@ -876,24 +744,6 @@ mod tests {
         assert!(link.take_fec_report().is_none());
         assert!(link.max_datagram_size().is_some());
         assert!(link.confirmed_user_ip_capacity().is_some());
-        assert!(!link.topology_ready());
-        assert!(!link.mark_topology_snapshot_acknowledged());
-        assert!(link.mark_topology_snapshot_received());
-        assert!(link.topology_ready());
-        link.mark_topology_unsynchronized();
-        assert!(!link.topology_ready());
-        assert!(!link.mark_topology_snapshot_received());
-        let advertisement = LinkStateAdvertisement {
-            origin: NodeId::from_bytes([1; 16]),
-            sequence: 1,
-            expires_at: 1,
-            neighbors: Vec::new(),
-            public_key: crate::test_support::verifying_key("unsigned"),
-            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
-        };
-        assert!(link.queue_topology_deltas(vec![advertisement]).await);
-        assert_eq!(link.take_topology_deltas().await.len(), 1);
-        link.clear_topology_deltas().await;
         link.last_dataplane_warning_second
             .store(u64::MAX, Ordering::Relaxed);
         assert!(link.should_log_dataplane_warning());

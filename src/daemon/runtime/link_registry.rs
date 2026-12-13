@@ -2,6 +2,7 @@
 
 use crate::{
     carrier::Link,
+    daemon::topology_sync::TopologySyncSession,
     identity::NodeId,
     link::{LinkDirectory, LinkRef},
 };
@@ -17,10 +18,18 @@ use std::{collections::HashMap, sync::Arc};
 /// task non-Send and fails compilation instead of stalling Link registration
 /// at runtime.
 #[derive(Clone, Default)]
-pub struct LinkRegistry(Arc<Mutex<HashMap<String, Arc<Link>>>>);
+pub struct LinkRegistry(Arc<Mutex<HashMap<String, RegisteredLink>>>);
+
+/// A registered Link and the daemon state scoped to that Link epoch.
+#[derive(Clone)]
+pub struct RegisteredLink {
+    pub link: Arc<Link>,
+    pub sync: Arc<TopologySyncSession>,
+}
 
 impl LinkRegistry {
-    /// Make `link` the current Link of its peer.
+    /// Make `link` the current Link of its peer with a fresh topology
+    /// synchronization session.
     ///
     /// A newly authenticated Link always supersedes the registered instance.
     /// This is deliberate: after a peer crash its old QUIC connection can
@@ -28,11 +37,19 @@ impl LinkRegistry {
     /// peer's recovery connection. The displaced Link is closed after the
     /// lock is released; its instance-scoped cleanup cannot affect the
     /// replacement.
-    pub fn insert(&self, link: Arc<Link>) {
-        let superseded = self.0.lock().insert(link.peer.clone(), link);
+    pub fn insert(&self, link: Arc<Link>) -> RegisteredLink {
+        let registered = RegisteredLink {
+            link,
+            sync: Arc::default(),
+        };
+        let superseded = self
+            .0
+            .lock()
+            .insert(registered.link.peer.clone(), registered.clone());
         if let Some(superseded) = superseded {
-            superseded.close("superseded QUIC link");
+            superseded.link.close("superseded QUIC link");
         }
+        registered
     }
 
     /// Remove `link` if it is still the current Link of its peer and report
@@ -47,7 +64,7 @@ impl LinkRegistry {
     }
 
     pub fn get(&self, peer: &str) -> Option<Arc<Link>> {
-        self.0.lock().get(peer).cloned()
+        self.0.lock().get(peer).map(|entry| entry.link.clone())
     }
 
     /// Whether `link` is still the current Link of its peer.
@@ -60,16 +77,29 @@ impl LinkRegistry {
     }
 
     pub fn snapshot(&self) -> Vec<Arc<Link>> {
+        self.0
+            .lock()
+            .values()
+            .map(|entry| entry.link.clone())
+            .collect()
+    }
+
+    /// The registered Links together with their topology sessions.
+    pub fn entries(&self) -> Vec<RegisteredLink> {
         self.0.lock().values().cloned().collect()
     }
 
     fn find(&self, predicate: impl Fn(&Link) -> bool) -> Option<Arc<Link>> {
-        self.0.lock().values().find(|link| predicate(link)).cloned()
+        self.0
+            .lock()
+            .values()
+            .find(|entry| predicate(&entry.link))
+            .map(|entry| entry.link.clone())
     }
 }
 
-fn is_instance(current: Option<&Arc<Link>>, link: &Link) -> bool {
-    current.is_some_and(|current| current.instance() == link.instance())
+fn is_instance(current: Option<&RegisteredLink>, link: &Link) -> bool {
+    current.is_some_and(|current| current.link.instance() == link.instance())
 }
 
 impl LinkDirectory for LinkRegistry {
@@ -90,7 +120,7 @@ mod tests {
     use crate::test_support::{LinkPairSpec, link_pair};
 
     #[tokio::test]
-    async fn insert_supersedes_and_remove_ignores_a_replaced_instance() {
+    async fn insert_supersedes_with_a_fresh_session_and_remove_ignores_a_replaced_instance() {
         let registry = LinkRegistry::default();
         let first = link_pair().await;
         let second = LinkPairSpec {
@@ -99,13 +129,15 @@ mod tests {
         }
         .connect()
         .await;
-        registry.insert(first.server_link.clone());
-        registry.insert(second.server_link.clone());
+        let first_session = registry.insert(first.server_link.clone()).sync;
+        first_session.mark_synchronized();
+        let second_session = registry.insert(second.server_link.clone()).sync;
 
         assert!(first.server_link.close_reason().is_some());
         assert!(!registry.is_current(&first.server_link));
         assert!(!registry.remove(&first.server_link));
         assert!(registry.is_current(&second.server_link));
+        assert!(!second_session.is_ready());
         assert_eq!(
             registry
                 .by_instance(second.server_link.instance())

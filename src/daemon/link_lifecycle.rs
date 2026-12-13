@@ -242,7 +242,7 @@ pub(crate) async fn start_links(
 /// [unregisters](unregister_link) it.
 async fn establish_link(link: Arc<carrier::Link>, context: &ControlHandlerContext) {
     let runtime = &context.runtime;
-    runtime.links.insert(link.clone());
+    let registered = runtime.links.insert(link.clone());
     mark_current_link(
         &runtime.state,
         &runtime.links,
@@ -254,7 +254,7 @@ async fn establish_link(link: Arc<carrier::Link>, context: &ControlHandlerContex
     )
     .await;
     runtime.circuits.opens.request_reconcile();
-    spawn_control_handler(link, context.clone());
+    spawn_control_handler(registered, context.clone());
 }
 
 /// Remove `link` from the registry if it is still its peer's current Link and

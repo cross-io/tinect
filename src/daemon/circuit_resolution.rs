@@ -87,7 +87,7 @@ async fn resolve_candidates(
     topology: &SharedTopology,
 ) -> Vec<ResolvedCandidate> {
     let paths = resolve_paths(c, directory, destination, topology).await;
-    let connected = links.snapshot();
+    let connected = links.entries();
     let mut candidates = Vec::new();
     for (candidate_rank, path) in paths.into_iter().enumerate() {
         let Some(next_hop) = path.get(1) else {
@@ -95,8 +95,8 @@ async fn resolve_candidates(
         };
         let Some(link) = connected
             .iter()
-            .find(|link| link.peer_identity == *next_hop && link.topology_ready())
-            .cloned()
+            .find(|entry| entry.link.peer_identity == *next_hop && entry.sync.is_ready())
+            .map(|entry| entry.link.clone())
         else {
             continue;
         };
@@ -402,10 +402,11 @@ pub(crate) mod tests {
         // topology carries no relay -> exit advertisement, so path_evidence
         // fails and the candidate is skipped.
         assert_eq!(pair.server_link.peer_identity, relay);
-        pair.server_link.mark_topology_snapshot_received();
-        pair.server_link.mark_topology_snapshot_acknowledged();
         let links = LinkRegistry::default();
-        links.insert(pair.server_link.clone());
+        links
+            .insert(pair.server_link.clone())
+            .sync
+            .mark_synchronized();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let result = resolve_destination(
             &config,

@@ -175,17 +175,15 @@ impl ControlHandler {
     /// directions are ready and no Snapshot awaits its ACK.
     pub(super) async fn flush_topology_deltas(&mut self) -> ControlFlow<()> {
         let link = &self.link;
-        while self.topology.pending.is_none()
-            && self.topology.state.ready()
-            && link.topology_ready()
+        while self.topology.pending.is_none() && self.topology.state.ready() && self.sync.is_ready()
         {
-            let deltas = link.take_topology_deltas().await;
+            let deltas = self.sync.take_deltas().await;
             if deltas.is_empty() {
                 break;
             }
             if let Err(error) = send_topology_delta(link, deltas).await {
                 tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "reliable topology Delta flush failed");
-                link.mark_topology_unsynchronized();
+                self.sync.mark_unsynchronized();
                 link.close("reliable topology Delta flush failed");
                 return ControlFlow::Break(());
             }
@@ -196,14 +194,20 @@ impl ControlHandler {
     /// Invalidate the receive direction and ask the peer for a new Snapshot.
     async fn refuse_snapshot(&mut self, sync_id: Option<u64>, reason: SnapshotRecoveryReason) {
         self.topology.invalidate_receive(sync_id);
-        request_topology_snapshot_recovery(&self.link, &mut self.topology.last_request, reason)
-            .await;
+        request_topology_snapshot_recovery(
+            &self.link,
+            &self.sync,
+            &mut self.topology.last_request,
+            reason,
+        )
+        .await;
     }
 
     pub(super) async fn prune_expired_snapshots(&mut self) {
         if self.topology.prune_expired_assemblies() {
             request_topology_snapshot_recovery(
                 &self.link,
+                &self.sync,
                 &mut self.topology.last_request,
                 SnapshotRecoveryReason::ReassemblyTimeout,
             )
@@ -215,13 +219,13 @@ impl ControlHandler {
     pub(super) async fn recover_unacknowledged_snapshot(&mut self) -> ControlFlow<()> {
         let link = &self.link;
         self.topology.state.invalidate_tx();
-        link.mark_topology_outbound_unsynchronized();
+        self.sync.mark_outbound_unsynchronized();
         if self.topology.recovery_budget_exhausted() {
             tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id = self.topology.pending.as_ref().map(|pending| pending.sync_id), "topology snapshot recovery budget exhausted");
             link.close("topology_sync_recovery_budget_exhausted");
             return ControlFlow::Break(());
         }
-        link.clear_topology_deltas().await;
+        self.sync.clear_deltas().await;
         self.send_snapshot(
             "topology snapshot recovery send failed",
             "topology snapshot recovery send failed",
@@ -234,7 +238,7 @@ impl ControlHandler {
         // RFC-0016: the peer only flushes Deltas after its own full
         // readiness, which already implies our inbound baseline was applied
         // and ACKed. Gate only on the RX state machine: requiring
-        // `link.topology_ready()` here would additionally demand our own
+        // `sync.is_ready()` here would additionally demand our own
         // outbound Snapshot ACK, but that ACK and the peer's Delta travel on
         // different QUIC uni streams whose arrival order is not guaranteed,
         // so a legitimate Delta could spuriously invalidate RX and burn the
@@ -420,7 +424,7 @@ impl ControlHandler {
         if send_topology_snapshot_ack(link, sync_id).await {
             let restored_rx = self.topology.state.restore_completed_snapshot(sync_id);
             if self.topology.state.can_apply_delta()
-                && (link.mark_topology_snapshot_received() || restored_rx)
+                && (self.sync.mark_snapshot_received() || restored_rx)
             {
                 // The Link flag may already have been set by another
                 // duplicate, but the local state machine still needs a wakeup
@@ -428,7 +432,7 @@ impl ControlHandler {
                 self.runtime.circuits.opens.request_reconcile();
             }
         } else {
-            link.mark_topology_inbound_unsynchronized();
+            self.sync.mark_inbound_unsynchronized();
         }
     }
 
@@ -440,7 +444,7 @@ impl ControlHandler {
         let link = &self.link;
         self.topology.state.applied(sync_id);
         self.topology.record_completed(sync_id);
-        let became_ready = link.mark_topology_snapshot_received();
+        let became_ready = self.sync.mark_snapshot_received();
         if !result.fanout.is_empty() {
             fanout_topology_delta(link.instance(), result.fanout, &self.runtime.links).await;
         }
@@ -448,10 +452,10 @@ impl ControlHandler {
             self.runtime.circuits.opens.request_reconcile();
         }
         if !send_topology_snapshot_ack(link, sync_id).await {
-            link.mark_topology_inbound_unsynchronized();
+            self.sync.mark_inbound_unsynchronized();
             return ControlFlow::Continue(());
         }
-        if !link.topology_ready() && self.topology.pending.is_none() {
+        if !self.sync.is_ready() && self.topology.pending.is_none() {
             // RFC-0016: SnapshotRequired recovery is bidirectional. The
             // peer's fresh Snapshot just repaired our inbound; if our own
             // outbound is still unsynchronized (e.g. its Delta outbox
@@ -486,7 +490,7 @@ impl ControlHandler {
             && self.topology.state.acknowledge(sync_id)
         {
             self.topology.pending = None;
-            if link.mark_topology_snapshot_acknowledged() {
+            if self.sync.mark_snapshot_acknowledged() {
                 self.runtime.circuits.opens.request_reconcile();
             }
             tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, sync_id, "reliable topology snapshot acknowledged");
@@ -501,7 +505,7 @@ impl ControlHandler {
         // The peer requests our outbound Snapshot. Keep the already applied
         // inbound Snapshot usable; resetting both directions can leave the
         // two handlers waiting for each other's recovery Snapshot.
-        link.mark_topology_outbound_unsynchronized();
+        self.sync.mark_outbound_unsynchronized();
         if self.topology.pending.is_some() {
             // A current Snapshot is already in flight. RFC-0016 requires
             // duplicate Requests to merge rather than replacing it and
@@ -514,7 +518,7 @@ impl ControlHandler {
         // current topology. Only Deltas already represented by that Snapshot
         // may be discarded; changes queued while it is being generated or
         // sent remain in the outbox.
-        link.clear_topology_deltas().await;
+        self.sync.clear_deltas().await;
         self.topology.state.invalidate_tx();
         if self.topology.recovery_budget_exhausted() {
             tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, "topology snapshot recovery budget exhausted by request");

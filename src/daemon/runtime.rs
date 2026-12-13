@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 mod circuit_runtime;
 mod link_registry;
 pub use circuit_runtime::CircuitRuntime;
-pub use link_registry::LinkRegistry;
+pub use link_registry::{LinkRegistry, RegisteredLink};
 
 pub type SharedTopology = Arc<RwLock<Topology>>;
 pub type SharedDaemonState = Arc<RwLock<DaemonState>>;

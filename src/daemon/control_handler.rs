@@ -16,7 +16,10 @@ use crate::{
     carrier,
     circuit::Router,
     control::{ControlMessage, OpenRejectReason, SignedBy, TopologySyncMode},
-    daemon::runtime::Runtime,
+    daemon::{
+        runtime::{RegisteredLink, Runtime},
+        topology_sync::TopologySyncSession,
+    },
     task::DaemonSupervisor,
 };
 use std::{ops::ControlFlow, sync::Arc, time::Instant};
@@ -35,7 +38,8 @@ pub(crate) struct ControlHandlerContext {
     pub(crate) supervisor: DaemonSupervisor,
 }
 
-pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHandlerContext) {
+pub(crate) fn spawn_control_handler(registered: RegisteredLink, context: ControlHandlerContext) {
+    let RegisteredLink { link, sync } = registered;
     let ControlHandlerContext {
         router,
         runtime,
@@ -55,6 +59,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
     supervisor.spawn_background(
         ControlHandler {
             link,
+            sync,
             router,
             runtime,
             identity,
@@ -68,6 +73,8 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
 /// share.
 struct ControlHandler {
     link: Arc<carrier::Link>,
+    /// The Link epoch's topology state shared with fanout and resolution.
+    sync: Arc<TopologySyncSession>,
     router: Arc<Router>,
     runtime: Runtime,
     identity: Arc<ed25519_dalek::SigningKey>,

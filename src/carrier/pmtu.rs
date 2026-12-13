@@ -3,7 +3,6 @@
 
 use super::{
     CapacityChangeReason, CarrierError, Link, LinkCapacityChanged, LinkCarrier, LinkWorker,
-    is_local_backpressure_errno, is_local_oversize_errno,
 };
 use crate::{
     mtu::{
@@ -59,6 +58,15 @@ impl BarePmtu {
             acknowledged: Notify::new(),
             started: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn physical_capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed) as usize
+    }
+
+    /// The confirmed capacity in bare wire bytes.
+    pub(super) fn wire_capacity(&self) -> usize {
+        self.physical_capacity().saturating_add(BARE_RECEIVE_ID_LEN)
     }
 
     /// Check that a probe of `wire_len` bare bytes really targets
@@ -336,12 +344,6 @@ pub(super) fn classify_pmtu_failure(error: &CarrierError) -> PmtuFailureReason {
     match error {
         CarrierError::DatagramTooLarge { .. } => PmtuFailureReason::LocalOversize,
         CarrierError::AdmissionRejected => PmtuFailureReason::QueuePressure,
-        CarrierError::LocalIo(errno) if is_local_backpressure_errno(*errno) => {
-            PmtuFailureReason::QueuePressure
-        }
-        CarrierError::LocalIo(errno) if is_local_oversize_errno(*errno) => {
-            PmtuFailureReason::LocalOversize
-        }
         CarrierError::EndpointClosed
         | CarrierError::Quinn(_)
         | CarrierError::Connect(_)
@@ -721,14 +723,6 @@ mod tests {
         assert_eq!(
             classify_pmtu_failure(&CarrierError::AdmissionRejected),
             PmtuFailureReason::QueuePressure
-        );
-        assert_eq!(
-            classify_pmtu_failure(&CarrierError::LocalIo(libc::EAGAIN)),
-            PmtuFailureReason::QueuePressure
-        );
-        assert_eq!(
-            classify_pmtu_failure(&CarrierError::LocalIo(libc::EMSGSIZE)),
-            PmtuFailureReason::LocalOversize
         );
         assert_eq!(
             classify_pmtu_failure(&CarrierError::EndpointClosed),

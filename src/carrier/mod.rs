@@ -12,6 +12,7 @@ mod golden_tests;
 mod handshake;
 mod pmtu;
 mod quicp;
+mod send;
 mod underlay;
 
 pub use counters::LinkMetrics;
@@ -123,26 +124,6 @@ pub(super) fn monotonic_millis() -> u64 {
         .elapsed()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64
-}
-
-fn classify_quic_datagram_error(
-    error: quinn::SendDatagramError,
-    size: usize,
-    limit: Option<usize>,
-) -> CarrierError {
-    match error {
-        quinn::SendDatagramError::TooLarge => CarrierError::DatagramTooLarge {
-            size,
-            limit: limit.unwrap_or_else(|| size.saturating_sub(1)),
-        },
-        quinn::SendDatagramError::ConnectionLost(error) => CarrierError::Quinn(error),
-        quinn::SendDatagramError::UnsupportedByPeer => {
-            CarrierError::Protocol("QUIC DATAGRAM is not supported by the peer".into())
-        }
-        quinn::SendDatagramError::Disabled => {
-            CarrierError::Protocol("QUIC DATAGRAM support is disabled".into())
-        }
-    }
 }
 
 pub struct Link {
@@ -597,48 +578,6 @@ impl Link {
     pub async fn clear_topology_deltas(&self) {
         self.topology_delta_outbox.lock().await.take();
     }
-    fn send_datagram(&self, payload: Vec<u8>) -> Result<(), CarrierError> {
-        let bytes = payload.len() as u64;
-        let size = payload.len();
-        let limit = self.max_datagram_size();
-        if let Some(limit) = limit
-            && size > limit
-        {
-            self.counters.datagram_wire_oversize.inc();
-            return Err(CarrierError::DatagramTooLarge { size, limit });
-        }
-        let result = self
-            .connection
-            .send_datagram(payload.into())
-            .map_err(|error| {
-                classify_quic_datagram_error(error, size, self.max_datagram_size().or(limit))
-            });
-        if matches!(result, Err(CarrierError::DatagramTooLarge { .. })) {
-            self.counters.datagram_wire_oversize.inc();
-        }
-        if let Err(error) = result {
-            self.counters.tx_errors.inc();
-            return Err(error);
-        }
-        self.counters.tx_datagrams.inc();
-        self.counters.tx_bytes.add(bytes);
-        Ok(())
-    }
-
-    /// Returns the carrier-local payload capacity for one sealed Physical
-    /// frame. For full QUIC this is Quinn's application DATAGRAM limit (not
-    /// its DPLPMTUD path-payload limit); for bare UDP it is the Physical-frame
-    /// limit after removing the receive-id header. The caller still adds the
-    /// receive-id when checking bare wire length.
-    pub fn max_datagram_size(&self) -> Option<usize> {
-        match &self.carrier {
-            LinkCarrier::Quic { .. } => self.connection.max_datagram_size(),
-            LinkCarrier::BareUdp { pmtu, .. } => {
-                Some(pmtu.capacity.load(Ordering::Relaxed) as usize)
-            }
-        }
-    }
-
     pub async fn recv_datagram(&self) -> Result<impl AsRef<[u8]>, CarrierError> {
         // Quinn already returns an owned `Bytes`. Keep that ownership through
         // physical AEAD parsing instead of copying every DATAGRAM into a new
@@ -648,148 +587,6 @@ impl Link {
         self.counters.rx_bytes.add(packet.len() as u64);
         Ok(packet)
     }
-    /// Seal and transmit a versioned physical-link payload. All overlay
-    /// DATAGRAM users must use this rather than raw QUIC DATAGRAMs.
-    pub fn send_physical(&self, payload: PhysicalPayload) -> Result<(), CarrierError> {
-        if let PhysicalPayload::Forward(frame) = &payload {
-            return self.send_forward(frame);
-        }
-        if matches!(
-            &payload,
-            PhysicalPayload::FecSource { .. } | PhysicalPayload::FecRepair { .. }
-        ) && !self.fec.enabled
-        {
-            return Err(CarrierError::Protocol(
-                "FEC payload on a Link without negotiated FEC".into(),
-            ));
-        }
-        // Perform a side-effect-free size check before priority admission,
-        // sealing, and PhysicalSession sequence allocation.  The check is
-        // intentionally repeated after sealing below: PMTU can change between
-        // these two operations, and the final carrier check is authoritative.
-        match self.preflight_wire_size(&payload) {
-            Ok(()) => {}
-            Err(error @ CarrierError::DatagramTooLarge { .. }) => {
-                self.counters.datagram_wire_oversize.inc();
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        }
-        let class = match payload {
-            PhysicalPayload::Probe { .. } | PhysicalPayload::ProbeAck { .. } => PriorityClass::D0,
-            PhysicalPayload::Keepalive => PriorityClass::D1,
-            PhysicalPayload::FecSource { .. }
-            | PhysicalPayload::FecRepair { .. }
-            | PhysicalPayload::Forward(_) => PriorityClass::D2,
-        };
-        if !self.priority.try_admit_datagram(class) {
-            self.counters.tx_queue_drops.inc();
-            self.counters.datagram_admission_rejections.inc();
-            return Err(CarrierError::AdmissionRejected);
-        }
-        let frame = self
-            .physical
-            .seal(&payload)
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        match &self.carrier {
-            LinkCarrier::Quic { .. } => self.send_datagram(frame)?,
-            LinkCarrier::BareUdp {
-                socket,
-                remote,
-                destination_receive_id,
-                pmtu,
-                ..
-            } => {
-                let mut wire = Vec::with_capacity(frame.len() + 4);
-                wire.push(frame[0]);
-                wire.extend_from_slice(&destination_receive_id.to_be_bytes());
-                wire.extend_from_slice(&frame[1..]);
-                let wire_limit = match &payload {
-                    PhysicalPayload::Probe { target_len, .. } => {
-                        pmtu.check_probe(*target_len, wire.len())?;
-                        usize::from(pmtu.target_upper)
-                    }
-                    _ => self
-                        .max_datagram_size()
-                        .map(|size| size.saturating_add(4))
-                        .unwrap_or(usize::MAX),
-                };
-                if wire.len() > wire_limit {
-                    self.counters.datagram_wire_oversize.inc();
-                    return Err(CarrierError::DatagramTooLarge {
-                        size: wire.len(),
-                        limit: wire_limit,
-                    });
-                }
-                match socket.send(*remote, &wire) {
-                    Ok(_) => {}
-                    Err(CarrierError::LocalIo(errno)) if is_local_oversize_errno(errno) => {
-                        self.counters.datagram_wire_oversize.inc();
-                        return Err(CarrierError::DatagramTooLarge {
-                            size: wire.len(),
-                            limit: self
-                                .max_datagram_size()
-                                .map(|size| size.saturating_add(4))
-                                .unwrap_or(usize::MAX),
-                        });
-                    }
-                    Err(CarrierError::Protocol(message)) if is_local_oversize_message(&message) => {
-                        self.counters.datagram_wire_oversize.inc();
-                        return Err(CarrierError::DatagramTooLarge {
-                            size: wire.len(),
-                            limit: self
-                                .max_datagram_size()
-                                .map(|size| size.saturating_add(4))
-                                .unwrap_or(usize::MAX),
-                        });
-                    }
-                    Err(CarrierError::LocalIo(errno)) if is_local_backpressure_errno(errno) => {
-                        return Err(CarrierError::AdmissionRejected);
-                    }
-                    Err(error) => return Err(error),
-                }
-
-                self.counters.tx_datagrams.inc();
-                self.counters.tx_bytes.add(wire.len() as u64);
-            }
-        }
-        self.last_tx_millis
-            .store(monotonic_millis(), Ordering::Relaxed);
-        if matches!(&payload, PhysicalPayload::FecRepair { .. }) {
-            self.counters.fec_tx_repairs.inc();
-        }
-        Ok(())
-    }
-
-    fn preflight_wire_size(&self, payload: &PhysicalPayload) -> Result<(), CarrierError> {
-        let physical_len = payload
-            .wire_len()
-            .map_err(|error| CarrierError::Protocol(error.to_string()))?;
-        let wire_limit = match (&self.carrier, payload) {
-            (LinkCarrier::Quic { .. }, _) => self.max_datagram_size().unwrap_or(usize::MAX),
-            (LinkCarrier::BareUdp { pmtu, .. }, PhysicalPayload::Probe { target_len, .. }) => {
-                pmtu.check_probe(*target_len, physical_len.saturating_add(4))?;
-                usize::from(pmtu.target_upper)
-            }
-            (LinkCarrier::BareUdp { .. }, _) => self
-                .max_datagram_size()
-                .map(|size| size.saturating_add(4))
-                .unwrap_or(usize::MAX),
-        };
-        let wire_len = if matches!(self.carrier, LinkCarrier::BareUdp { .. }) {
-            physical_len.saturating_add(4)
-        } else {
-            physical_len
-        };
-        if wire_len > wire_limit {
-            return Err(CarrierError::DatagramTooLarge {
-                size: wire_len,
-                limit: wire_limit,
-            });
-        }
-        Ok(())
-    }
-
     async fn enqueue_fec_frames(&self, frames: impl IntoIterator<Item = Vec<u8>>) {
         let dropped = {
             let mut queue = self.fec_ready.lock().await;
@@ -973,97 +770,6 @@ impl Link {
         }
     }
 
-    /// Seal and transmit an existing end-to-end encrypted forward frame.
-    ///
-    /// The caller retains ownership, which is important for sender retries and
-    /// broadcast subscribers: physical forwarding never needs a separate
-    /// owned copy of the input frame.
-    pub fn send_forward(&self, frame: &[u8]) -> Result<(), CarrierError> {
-        if self.fec.enabled {
-            return self.send_fec_source_batch(frame);
-        }
-        let physical_len = crate::physical::FORWARD_OVERHEAD.saturating_add(frame.len());
-        if frame.len() < crate::crypto::FRAME_OVERHEAD {
-            return Err(CarrierError::Protocol(
-                "physical payload is truncated".into(),
-            ));
-        }
-        let wire_len = if matches!(self.carrier, LinkCarrier::BareUdp { .. }) {
-            physical_len.saturating_add(4)
-        } else {
-            physical_len
-        };
-        let wire_limit = self
-            .max_datagram_size()
-            .map(|size| {
-                if matches!(self.carrier, LinkCarrier::BareUdp { .. }) {
-                    size.saturating_add(4)
-                } else {
-                    size
-                }
-            })
-            .unwrap_or(usize::MAX);
-        if wire_len > wire_limit {
-            self.counters.datagram_wire_oversize.inc();
-            return Err(CarrierError::DatagramTooLarge {
-                size: wire_len,
-                limit: wire_limit,
-            });
-        }
-        if !self.priority.try_admit_datagram(PriorityClass::D2) {
-            self.counters.tx_queue_drops.inc();
-            self.counters.datagram_admission_rejections.inc();
-            return Err(CarrierError::AdmissionRejected);
-        }
-        let frame = self
-            .physical
-            .seal_forward(frame)
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
-        let sent = match &self.carrier {
-            LinkCarrier::Quic { .. } => self.send_datagram(frame),
-            LinkCarrier::BareUdp {
-                socket,
-                remote,
-                destination_receive_id,
-                ..
-            } => {
-                let mut wire = Vec::with_capacity(frame.len() + 4);
-                wire.push(frame[0]);
-                wire.extend_from_slice(&destination_receive_id.to_be_bytes());
-                wire.extend_from_slice(&frame[1..]);
-                match socket.send(*remote, &wire) {
-                    Ok(_) => {
-                        self.counters.tx_datagrams.inc();
-                        self.counters.tx_bytes.add(wire.len() as u64);
-                        Ok(())
-                    }
-                    Err(CarrierError::LocalIo(errno)) if is_local_oversize_errno(errno) => {
-                        self.counters.datagram_wire_oversize.inc();
-                        Err(CarrierError::DatagramTooLarge {
-                            size: wire.len(),
-                            limit: wire_limit,
-                        })
-                    }
-                    Err(CarrierError::Protocol(message)) if is_local_oversize_message(&message) => {
-                        self.counters.datagram_wire_oversize.inc();
-                        Err(CarrierError::DatagramTooLarge {
-                            size: wire.len(),
-                            limit: wire_limit,
-                        })
-                    }
-                    Err(CarrierError::LocalIo(errno)) if is_local_backpressure_errno(errno) => {
-                        Err(CarrierError::AdmissionRejected)
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-        };
-        if sent.is_ok() {
-            self.last_tx_millis
-                .store(monotonic_millis(), Ordering::Relaxed);
-        }
-        sent
-    }
     /// Claim the sole Forward consumer for this Link. The physical receiver
     /// starts immediately after authentication, but data-plane ownership is
     /// explicit and cannot accidentally become a broadcast fanout.
@@ -1287,21 +993,6 @@ impl From<CarrierError> for crate::link::LinkError {
 pub(super) fn next_instance() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-fn is_local_oversize_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("message too long")
-        || message.contains("emsgsize")
-        || message.contains("os error 90")
-}
-
-pub(super) fn is_local_oversize_errno(errno: i32) -> bool {
-    errno == libc::EMSGSIZE
-}
-
-pub(super) fn is_local_backpressure_errno(errno: i32) -> bool {
-    errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::ENOBUFS
 }
 
 #[cfg(target_os = "macos")]
@@ -2298,10 +1989,10 @@ mod tests {
         for _ in 0..100 {
             match socket.send(remote, frame) {
                 Ok(_) => return,
-                Err(CarrierError::Protocol(message)) if message.contains("would block") => {
+                Err(underlay::BareSendError::Backpressure) => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                Err(error) => panic!("unexpected bare send error: {error}"),
+                Err(error) => panic!("unexpected bare send error: {error:?}"),
             }
         }
         panic!("bare socket stayed congested");
@@ -2718,58 +2409,6 @@ mod tests {
     }
 
     #[test]
-    fn quic_too_large_is_a_local_datagram_rejection() {
-        let error =
-            classify_quic_datagram_error(quinn::SendDatagramError::TooLarge, 1_201, Some(1_200));
-        assert!(error.is_local_datagram_rejection());
-        assert!(matches!(
-            error,
-            CarrierError::DatagramTooLarge {
-                size: 1_201,
-                limit: 1_200
-            }
-        ));
-    }
-
-    #[test]
-    fn quic_datagram_disable_is_not_a_local_rejection() {
-        let error =
-            classify_quic_datagram_error(quinn::SendDatagramError::Disabled, 1_201, Some(1_200));
-        assert!(!error.is_local_datagram_rejection());
-        assert!(matches!(error, CarrierError::Protocol(_)));
-    }
-
-    #[test]
-    fn quic_connection_loss_remains_fatal() {
-        let error = classify_quic_datagram_error(
-            quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::TimedOut),
-            1_201,
-            Some(1_200),
-        );
-        assert!(!error.is_local_datagram_rejection());
-        assert!(matches!(error, CarrierError::Quinn(_)));
-    }
-
-    #[test]
-    fn quic_datagram_unsupported_by_peer_is_a_protocol_error() {
-        let error = classify_quic_datagram_error(
-            quinn::SendDatagramError::UnsupportedByPeer,
-            1_201,
-            Some(1_200),
-        );
-        assert!(!error.is_local_datagram_rejection());
-        assert!(matches!(error, CarrierError::Protocol(_)));
-    }
-
-    #[test]
-    fn bare_udp_send_errno_classification_keeps_pmtu_errors_distinct() {
-        assert!(is_local_oversize_errno(libc::EMSGSIZE));
-        assert!(is_local_backpressure_errno(libc::EAGAIN));
-        assert!(is_local_backpressure_errno(libc::ENOBUFS));
-        assert!(!is_local_oversize_errno(libc::EIO));
-    }
-
-    #[test]
     fn carrier_and_link_errors_preserve_local_admission_boundaries() {
         for error in [
             crate::link::LinkError::AdmissionRejected,
@@ -2797,18 +2436,6 @@ mod tests {
         assert!(matches!(
             CarrierError::from(error),
             CarrierError::Protocol(message) if message == "transport failed"
-        ));
-
-        assert!(is_local_oversize_message("MESSAGE TOO LONG"));
-        assert!(is_local_oversize_message("send failed: EMSGSIZE"));
-        assert!(is_local_oversize_message("os error 90"));
-        assert!(!is_local_oversize_message("connection reset"));
-        assert!(matches!(
-            classify_quic_datagram_error(quinn::SendDatagramError::TooLarge, 1400, None,),
-            CarrierError::DatagramTooLarge {
-                size: 1400,
-                limit: 1399
-            }
         ));
     }
 

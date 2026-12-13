@@ -398,16 +398,42 @@ impl BareEndpoint {
     pub(super) fn unregister_receive_id(&self, id: u32) {
         self.receive_ids().unregister(id);
     }
-    pub(super) fn send(&self, remote: SocketAddr, frame: &[u8]) -> Result<usize, CarrierError> {
+    pub(super) fn send(&self, remote: SocketAddr, frame: &[u8]) -> Result<usize, BareSendError> {
         match &self.inner {
             BareEndpointInner::Udp(socket) => socket.send_bare(remote, frame),
             #[cfg(target_os = "linux")]
             BareEndpointInner::FakeTcp(socket) => socket.send_bare(remote, frame),
         }
-        .map_err(|error| match error.raw_os_error() {
-            Some(errno) => CarrierError::LocalIo(errno),
-            None => CarrierError::Protocol(error.to_string()),
-        })
+        .map_err(BareSendError::from)
+    }
+}
+
+/// Why the shared socket refused a bare datagram, classified once at the
+/// socket boundary.
+#[derive(Debug)]
+pub(super) enum BareSendError {
+    /// The datagram exceeds what the local path accepts (`EMSGSIZE`).
+    Oversize,
+    /// The socket cannot take the datagram now; a later send may succeed.
+    Backpressure,
+    Io(io::Error),
+}
+
+impl From<io::Error> for BareSendError {
+    fn from(error: io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(libc::EMSGSIZE) => Self::Oversize,
+            Some(errno)
+                if errno == libc::EAGAIN
+                    || errno == libc::EWOULDBLOCK
+                    || errno == libc::ENOBUFS =>
+            {
+                Self::Backpressure
+            }
+            // Tokio reports an unready nonblocking socket without an errno.
+            None if error.kind() == io::ErrorKind::WouldBlock => Self::Backpressure,
+            _ => Self::Io(error),
+        }
     }
 }
 
@@ -448,8 +474,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::set_path_mtu_discovery;
     use super::{
-        CarrierError, InboundPacketKind, MixedUdpSocket, ReceiveIdRoutes, UnderlayOptions,
-        classify_inbound_packet, open_endpoint,
+        BareSendError, CarrierError, InboundPacketKind, MixedUdpSocket, ReceiveIdRoutes,
+        UnderlayOptions, classify_inbound_packet, open_endpoint,
     };
     use crate::{
         config::CarrierProtocol,
@@ -894,17 +920,44 @@ mod tests {
                     sent = Some(bytes);
                     break;
                 }
-                Err(CarrierError::Protocol(message)) if message.contains("would block") => {
+                Err(BareSendError::Backpressure) => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                Err(error) => panic!("unexpected bare send error: {error}"),
+                Err(error) => panic!("unexpected bare send error: {error:?}"),
             }
         }
         assert_eq!(sent, Some(5));
         // An IPv6 destination on an IPv4 socket fails with the raw errno.
         assert!(matches!(
             bare.send("[::1]:9".parse().unwrap(), &[1, 2, 3, 4, 5]),
-            Err(CarrierError::LocalIo(_))
+            Err(BareSendError::Io(error)) if error.raw_os_error().is_some()
+        ));
+    }
+
+    #[test]
+    fn bare_send_errors_separate_oversize_backpressure_and_io() {
+        let classify = |error: io::Error| BareSendError::from(error);
+        assert!(matches!(
+            classify(io::Error::from_raw_os_error(libc::EMSGSIZE)),
+            BareSendError::Oversize
+        ));
+        for errno in [libc::EAGAIN, libc::EWOULDBLOCK, libc::ENOBUFS] {
+            assert!(matches!(
+                classify(io::Error::from_raw_os_error(errno)),
+                BareSendError::Backpressure
+            ));
+        }
+        assert!(matches!(
+            classify(io::ErrorKind::WouldBlock.into()),
+            BareSendError::Backpressure
+        ));
+        assert!(matches!(
+            classify(io::Error::from_raw_os_error(libc::EIO)),
+            BareSendError::Io(_)
+        ));
+        assert!(matches!(
+            classify(io::Error::other("fake TCP error")),
+            BareSendError::Io(_)
         ));
     }
 

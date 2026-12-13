@@ -524,7 +524,7 @@ mod tests {
         .unwrap();
         assert_eq!(active, desired);
         assert!(has_route_via(&handle, prefix, index).await);
-        assert!(ownership.owns_prefix(&prefix));
+        assert!(ownership.prefixes().contains(&prefix));
 
         sync_managed_overlay_routes(
             &name,
@@ -537,7 +537,7 @@ mod tests {
         .unwrap();
         assert!(active.is_empty());
         assert!(!has_route_via(&handle, prefix, index).await);
-        assert!(!ownership.owns_prefix(&prefix));
+        assert!(!ownership.prefixes().contains(&prefix));
         connection_task.abort();
     }
 

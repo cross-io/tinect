@@ -1348,7 +1348,10 @@ async fn secure_receive_relays_frames_and_reports_unknown_sessions() {
         panic!("expected CircuitBroken feedback, got {message:?}");
     };
     assert_eq!(circuit_id, unknown_circuit);
-    assert_eq!(reason_code, crate::control::CIRCUIT_UNKNOWN_SESSION_REASON);
+    assert_eq!(
+        reason_code,
+        u16::from(crate::control::CircuitBrokenReason::UnknownSession)
+    );
 
     // A Link whose Forward receiver was claimed elsewhere exits immediately.
     let (claimed_client, claimed_server, claimed_client_endpoint, claimed_server_endpoint) =

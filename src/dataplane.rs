@@ -738,7 +738,7 @@ mod rfc8_tests {
                     &verifying_key("wrong"),
                     OpenResult::Rejected {
                         retryable: false,
-                        reason: "wrong signer".into(),
+                        reason_code: crate::control::OpenRejectReason::Generic.into(),
                     },
                 )
                 .await
@@ -751,7 +751,7 @@ mod rfc8_tests {
                     &verifying_key("reject"),
                     OpenResult::Rejected {
                         retryable: true,
-                        reason: "temporary".into(),
+                        reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
                     },
                 )
                 .await
@@ -760,7 +760,7 @@ mod rfc8_tests {
             waiter.await.unwrap(),
             OpenResult::Rejected {
                 retryable: true,
-                reason: "temporary".into()
+                reason_code: crate::control::OpenRejectReason::MissingNextHop.into()
             }
         );
         assert!(!opens.is_authorized(41, circuit_id).await);
@@ -2036,7 +2036,7 @@ pub async fn send_circuit_broken_feedback(
     let message = crate::control::ControlMessage::circuit_broken(
         identity,
         circuit_id,
-        crate::control::CIRCUIT_UNKNOWN_SESSION_REASON,
+        crate::control::CircuitBrokenReason::UnknownSession.into(),
     );
     for attempt in 0..CIRCUIT_BROKEN_FEEDBACK_ATTEMPTS {
         match tokio::time::timeout(
@@ -3641,7 +3641,7 @@ mod tests {
                     &verifying_key("relay-key"),
                     OpenResult::Rejected {
                         retryable: true,
-                        reason: "next hop unavailable".into(),
+                        reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
                     },
                 )
                 .await
@@ -3650,7 +3650,7 @@ mod tests {
             first.await.unwrap(),
             OpenResult::Rejected {
                 retryable: true,
-                reason: "next hop unavailable".into(),
+                reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
             }
         );
         assert!(

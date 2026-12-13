@@ -344,9 +344,18 @@ fn local_admission_errors_and_rejection_reasons_are_classified_precisely() {
     assert!(!is_local_control_admission(
         &carrier::CarrierError::EndpointClosed
     ));
-    assert!(is_local_control_admission_rejection(true, "code:11"));
-    assert!(!is_local_control_admission_rejection(false, "code:11"));
-    assert!(!is_local_control_admission_rejection(true, "code:7"));
+    assert!(is_local_control_admission_rejection(true, 11));
+    assert!(!is_local_control_admission_rejection(false, 11));
+    assert!(!is_local_control_admission_rejection(true, 7));
+    assert!(!is_local_control_admission_rejection(true, 0x0102));
+    assert_eq!(
+        forward_failure_reason(&carrier::CarrierError::ControlStreamTimeout),
+        OpenRejectReason::LocalControlAdmission
+    );
+    assert_eq!(
+        forward_failure_reason(&carrier::CarrierError::EndpointClosed),
+        OpenRejectReason::MissingNextHop
+    );
 }
 
 #[tokio::test]
@@ -395,7 +404,7 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
     };
     assert_eq!(*sent_id, circuit_id);
     assert!(*retryable);
-    assert_eq!(*reason_code, OPEN_REJECT_REASON_MISSING_NEXT_HOP);
+    assert_eq!(*reason_code, u16::from(OpenRejectReason::MissingNextHop));
     assert_eq!(signed_by.public_key, identity.verifying_key());
     assert!(messages[0].verify());
 
@@ -405,7 +414,7 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
         &identity,
         circuit_id,
         false,
-        OPEN_REJECT_REASON_GENERIC,
+        OpenRejectReason::Generic,
     )
     .await;
     assert_eq!(failed.controls().len(), 1);
@@ -781,8 +790,12 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     }
     client_link.send_control(&invalid_ack).await.unwrap();
 
-    let mut invalid_reject =
-        ControlMessage::open_reject(&client_key, invalid_id, false, OPEN_REJECT_REASON_GENERIC);
+    let mut invalid_reject = ControlMessage::open_reject(
+        &client_key,
+        invalid_id,
+        false,
+        OpenRejectReason::Generic.into(),
+    );
     if let ControlMessage::OpenReject { signed_by, .. } = &mut invalid_reject {
         corrupt_signature(&mut signed_by.signature);
     }
@@ -817,7 +830,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
             &client_key,
             invalid_id,
             false,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -910,7 +923,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             &harness.server_key,
             rejected_id,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -920,7 +933,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             &harness.client_key,
             rejected_id,
             true,
-            OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION,
+            OpenRejectReason::LocalControlAdmission.into(),
         ))
         .await
         .unwrap();
@@ -931,7 +944,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .unwrap(),
         dataplane::OpenResult::Rejected {
             retryable: true,
-            reason: format!("code:{OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION}"),
+            reason_code: OpenRejectReason::LocalControlAdmission.into(),
         }
     );
 
@@ -993,7 +1006,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         .send_control(&ControlMessage::circuit_broken(
             &harness.server_key,
             broken_id,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -1012,7 +1025,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         .send_control(&ControlMessage::circuit_broken(
             &harness.client_key,
             broken_id,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -1180,7 +1193,7 @@ async fn control_handler_ignores_stale_renewals_and_tracks_fec_health_transition
             reason_code,
             ..
         } if id == circuit_id
-            && reason_code == crate::control::CIRCUIT_RENEW_REJECTED_REASON
+            && reason_code == u16::from(CircuitBrokenReason::RenewRejected)
     ));
 
     harness.shutdown().await;
@@ -1701,7 +1714,7 @@ async fn control_handler_ignores_forged_signed_messages() {
         &harness.client_key,
         circuit_id,
         false,
-        OPEN_REJECT_REASON_GENERIC,
+        OpenRejectReason::Generic.into(),
     );
     if let ControlMessage::OpenReject { signed_by, .. } = &mut forged_reject {
         corrupt_signature(&mut signed_by.signature);
@@ -1917,7 +1930,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
             &harness.client_key,
             x2,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -1943,7 +1956,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
         .send_control(&ControlMessage::circuit_broken(
             &harness.client_key,
             x3,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -1988,9 +2001,10 @@ async fn control_handler_rejects_relay_open_with_missing_next_hop() {
         ControlMessage::OpenReject {
             circuit_id: id,
             retryable: true,
-            reason_code: OPEN_REJECT_REASON_MISSING_NEXT_HOP,
+            reason_code,
             ..
         } if id == circuit_id
+            && reason_code == u16::from(OpenRejectReason::MissingNextHop)
     ));
     harness.shutdown().await;
 }
@@ -2258,9 +2272,10 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         ControlMessage::OpenReject {
             circuit_id,
             retryable: true,
-            reason_code: OPEN_REJECT_REASON_MISSING_NEXT_HOP,
+            reason_code,
             ..
         } if circuit_id == x4
+            && reason_code == u16::from(OpenRejectReason::MissingNextHop)
     ));
 
     client_link.close("relay rejection test complete");
@@ -2886,7 +2901,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             reason_code,
             ..
         } if id == circuit_id
-            && reason_code == crate::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED
+            && reason_code == u16::from(CircuitBrokenReason::LinkClosed)
     ));
 
     client_link.close("broken notification test complete");
@@ -3730,7 +3745,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
             &harness.downstream_key,
             reject_circuit,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -3756,7 +3771,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
         .send_control(&ControlMessage::circuit_broken(
             &harness.downstream_key,
             broken_circuit,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -3777,7 +3792,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
         &harness.downstream_key,
         circuit_id,
         false,
-        OPEN_REJECT_REASON_GENERIC,
+        OpenRejectReason::Generic.into(),
     );
     if let ControlMessage::OpenReject { signed_by, .. } = &mut forged {
         corrupt_signature(&mut signed_by.signature);
@@ -3791,7 +3806,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
             &unrelated_key,
             circuit_id,
             false,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -3818,7 +3833,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
             &harness.downstream_key,
             circuit_id,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -4496,7 +4511,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
             reason_code,
             ..
         } if received == circuit_id
-            && reason_code == crate::control::CIRCUIT_RENEW_REJECTED_REASON
+            && reason_code == u16::from(CircuitBrokenReason::RenewRejected)
     ));
     client_link
         .send_control(&ControlMessage::open_ack(&server_key, circuit_id))

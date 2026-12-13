@@ -201,8 +201,14 @@ struct DesiredCircuitState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenResult {
     Acknowledged,
-    RenewAcknowledged { counter: u64 },
-    Rejected { retryable: bool, reason: String },
+    RenewAcknowledged {
+        counter: u64,
+    },
+    /// `reason_code` is the raw wire code, so an unknown code is kept.
+    Rejected {
+        retryable: bool,
+        reason_code: u16,
+    },
 }
 
 const CIRCUIT_ID_PREFIX_LEN: usize = 8;

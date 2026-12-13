@@ -641,9 +641,14 @@ pub(crate) async fn open_configured_circuit(
                     .await;
                     tracing::debug!(dst = %destination, "discarded circuit OPEN waiter matched by a RENEW acknowledgement");
                 }
-                Ok(Ok(dataplane::OpenResult::Rejected { retryable, reason })) => {
+                Ok(Ok(dataplane::OpenResult::Rejected {
+                    retryable,
+                    reason_code,
+                })) => {
                     circuit_opens.cancel_attempt(&attempt).await;
-                    let local_admission = is_local_control_admission_rejection(retryable, &reason);
+                    let local_admission =
+                        is_local_control_admission_rejection(retryable, reason_code);
+                    let reason = format!("code:{reason_code}");
                     if !local_admission {
                         record_candidate_failure(
                             &mut candidate_failures,

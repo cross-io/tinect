@@ -18,7 +18,7 @@ use crate::link::LinkHandle;
 use crate::{
     carrier,
     circuit::Router,
-    control::{ControlMessage, SignedBy},
+    control::{CircuitBrokenReason, ControlMessage, OpenRejectReason, SignedBy},
     daemon::runtime::{LinkRegistry, Runtime},
     dataplane,
     task::DaemonSupervisor,
@@ -701,17 +701,12 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                     )
                                     .await;
                                 tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN relay failed");
-                                let reason_code = if is_local_control_admission(&error) {
-                                    OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION
-                                } else {
-                                    OPEN_REJECT_REASON_MISSING_NEXT_HOP
-                                };
                                 send_open_reject(
                                     link.as_ref(),
                                     identity.as_ref(),
                                     circuit_id,
                                     true,
-                                    reason_code,
+                                    forward_failure_reason(&error),
                                 )
                                 .await;
                                 continue;
@@ -781,9 +776,9 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                 circuit_id,
                                 retryable,
                                 if retryable {
-                                    OPEN_REJECT_REASON_MISSING_NEXT_HOP
+                                    OpenRejectReason::MissingNextHop
                                 } else {
-                                    OPEN_REJECT_REASON_GENERIC
+                                    OpenRejectReason::Generic
                                 },
                             )
                             .await;
@@ -809,17 +804,12 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                 .abort_relay_binding_from_outgoing(link.instance(), circuit_id)
                                 .await;
                             tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN acknowledgement relay failed");
-                            let reason_code = if is_local_control_admission(&error) {
-                                OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION
-                            } else {
-                                OPEN_REJECT_REASON_MISSING_NEXT_HOP
-                            };
                             send_open_reject(
                                 previous.as_ref(),
                                 identity.as_ref(),
                                 circuit_id,
                                 true,
-                                reason_code,
+                                forward_failure_reason(&error),
                             )
                             .await;
                         }
@@ -860,17 +850,12 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                         .await
                                 {
                                     tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit OPEN rejection relay failed after local cleanup");
-                                    let reason_code = if is_local_control_admission(&error) {
-                                        OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION
-                                    } else {
-                                        OPEN_REJECT_REASON_MISSING_NEXT_HOP
-                                    };
                                     send_open_reject(
                                         previous.as_ref(),
                                         identity.as_ref(),
                                         circuit_id,
                                         true,
-                                        reason_code,
+                                        forward_failure_reason(&error),
                                     )
                                     .await;
                             }
@@ -884,7 +869,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                     &public_key,
                                     dataplane::OpenResult::Rejected {
                                         retryable,
-                                        reason: format!("code:{reason_code}"),
+                                        reason_code,
                                     },
                                 )
                                 .await
@@ -953,7 +938,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                     let broken = ControlMessage::circuit_broken(
                                         identity.as_ref(),
                                         circuit_id,
-                                        crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+                                        CircuitBrokenReason::RelayFailure.into(),
                                     );
                                     let _ = send_control_with_admission_retry(
                                         previous.as_ref(),
@@ -988,7 +973,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             let broken = ControlMessage::circuit_broken(
                                 identity.as_ref(),
                                 circuit_id,
-                                crate::control::CIRCUIT_RENEW_REJECTED_REASON,
+                                CircuitBrokenReason::RenewRejected.into(),
                             );
                             if let Err(send_error) =
                                 send_control_with_admission_retry(link.as_ref(), &broken).await
@@ -1038,7 +1023,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             let broken = ControlMessage::circuit_broken(
                                 identity.as_ref(),
                                 circuit_id,
-                                crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+                                CircuitBrokenReason::RelayFailure.into(),
                             );
                             let _ = send_control_with_admission_retry(previous.as_ref(), &broken)
                                 .await;
@@ -1066,13 +1051,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     let signer_is_first_hop = public_key == link.peer_key;
                     if !message.verify() || !signer_is_first_hop {
                         tracing::debug!(peer_name = %link.peer, ?circuit_id, "ignored invalid circuit-broken notification");
-                    } else if !matches!(
-                        reason_code,
-                        crate::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED
-                        | crate::control::CIRCUIT_UNKNOWN_SESSION_REASON
-                        | crate::control::CIRCUIT_RENEW_REJECTED_REASON
-                        | crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE
-                    ) {
+                    } else if CircuitBrokenReason::try_from(reason_code).is_err() {
                         // `CircuitBroken` is transitively trusted: any
                         // on-path relay re-signs it, so the source cannot
                         // distinguish the origin. Reject unknown reason codes

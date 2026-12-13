@@ -855,7 +855,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
                     &reject_public,
                     dataplane::OpenResult::Rejected {
                         retryable: *retryable,
-                        reason: format!("code:{reason_code}"),
+                        reason_code: *reason_code,
                     },
                 )
                 .await
@@ -874,7 +874,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
                 &reject_key,
                 request.circuit_id,
                 false,
-                crate::daemon::control_handler::OPEN_REJECT_REASON_GENERIC,
+                crate::control::OpenRejectReason::Generic.into(),
             ))
             .await
             .unwrap();
@@ -1399,11 +1399,8 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
     let resolver_instance = pair.server_link.instance();
     let resolver_public = identity::decode_public(&config.peers["exit"].public_key).unwrap();
     let responder = tokio::spawn(async move {
-        let ControlMessage::CircuitRenew {
-            circuit_id,
-            counter,
-            ..
-        } = resolver_link.recv_control().await.unwrap()
+        let ControlMessage::CircuitRenew { circuit_id, .. } =
+            resolver_link.recv_control().await.unwrap()
         else {
             panic!("expected CircuitRenew");
         };
@@ -1415,7 +1412,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
                     &resolver_public,
                     dataplane::OpenResult::Rejected {
                         retryable: false,
-                        reason: format!("rejected counter {counter}"),
+                        reason_code: crate::control::OpenRejectReason::Generic.into(),
                     },
                 )
                 .await
@@ -1450,11 +1447,8 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
     let resolver_opens = opens.clone();
     let resolver_public = identity::decode_public(&config.peers["exit"].public_key).unwrap();
     let responder = tokio::spawn(async move {
-        let ControlMessage::CircuitRenew {
-            circuit_id,
-            counter,
-            ..
-        } = resolver_link.recv_control().await.unwrap()
+        let ControlMessage::CircuitRenew { circuit_id, .. } =
+            resolver_link.recv_control().await.unwrap()
         else {
             panic!("expected delayed CircuitRenew");
         };
@@ -1467,7 +1461,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
                     &resolver_public,
                     dataplane::OpenResult::Rejected {
                         retryable: false,
-                        reason: format!("delayed rejection {counter}"),
+                        reason_code: crate::control::OpenRejectReason::Generic.into(),
                     },
                 )
                 .await
@@ -2654,9 +2648,9 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
                 dataplane::OpenResult::RenewAcknowledged { counter }
             } else {
                 dataplane::OpenResult::Rejected {
-                        retryable: true,
-                        reason: crate::daemon::control_handler::OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION_TEXT.to_owned(),
-                    }
+                    retryable: true,
+                    reason_code: crate::control::OpenRejectReason::LocalControlAdmission.into(),
+                }
             };
             assert!(
                 resolver_opens
@@ -2885,7 +2879,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
                     &exit_public,
                     dataplane::OpenResult::Rejected {
                         retryable: false,
-                        reason: "retired lease".into(),
+                        reason_code: crate::control::OpenRejectReason::Generic.into(),
                     },
                 )
                 .await
@@ -3429,7 +3423,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
                             &reject_key,
                             request.circuit_id,
                             false,
-                            crate::daemon::control_handler::OPEN_REJECT_REASON_GENERIC,
+                            crate::control::OpenRejectReason::Generic.into(),
                         ))
                         .await
                         .is_err()
@@ -3489,7 +3483,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
                             &resolve_public,
                             dataplane::OpenResult::Rejected {
                                 retryable,
-                                reason: format!("code:{reason_code}"),
+                                reason_code,
                             },
                         )
                         .await;
@@ -3532,7 +3526,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
         Some(
             format!(
                 "code:{}",
-                crate::daemon::control_handler::OPEN_REJECT_REASON_GENERIC
+                u16::from(crate::control::OpenRejectReason::Generic)
             )
             .as_str()
         )
@@ -3680,7 +3674,7 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
                                 &exit_public,
                                 dataplane::OpenResult::Rejected {
                                     retryable: false,
-                                    reason: "retired lease".into(),
+                                    reason_code: crate::control::OpenRejectReason::Generic.into(),
                                 },
                             )
                             .await

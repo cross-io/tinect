@@ -99,8 +99,8 @@ pub(crate) async fn renew_active_circuit_once(
             &result,
             Ok(Ok(dataplane::OpenResult::Rejected {
                 retryable: true,
-                reason,
-            })) if is_local_control_admission_rejection(true, reason)
+                reason_code,
+            })) if is_local_control_admission_rejection(true, *reason_code)
         );
         if matches!(
             &result,

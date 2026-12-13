@@ -1,12 +1,13 @@
 use super::support::{observable_node_names, unix_now};
-use std::{collections::HashMap, sync::Arc};
-use tinect::{
+use crate::{
     config::Config,
+    daemon::runtime::{LinkRegistry, SharedDaemonState, SharedTopology},
     observability::Observability,
-    runtime::{DaemonSupervisor, LinkRegistry, SharedDaemonState, SharedTopology},
     status::DaemonState,
+    task::DaemonSupervisor,
     topology::Topology,
 };
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) async fn refresh_status_snapshot(
     state: &SharedDaemonState,
@@ -55,7 +56,7 @@ pub(crate) async fn refresh_status_snapshot(
 
 pub(crate) async fn start_status_refresh(
     state: Arc<tokio::sync::RwLock<DaemonState>>,
-    links: tinect::runtime::LinkRegistry,
+    links: crate::daemon::runtime::LinkRegistry,
     topology: Arc<tokio::sync::RwLock<Topology>>,
     observability: Arc<Observability>,
     config: Config,
@@ -116,7 +117,7 @@ const STATUS_REFRESH_MIN_INTERVAL: std::time::Duration = std::time::Duration::fr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinect::identity;
+    use crate::identity;
 
     fn minimal_config() -> Config {
         Config {
@@ -137,7 +138,7 @@ mod tests {
             direct: None,
             post_up: None,
             pre_down: None,
-            tun: tinect::config::TunConfig {
+            tun: crate::config::TunConfig {
                 enabled: true,
                 name: "tinea".into(),
                 addresses: vec!["10.64.0.1/32".parse().unwrap()],
@@ -160,7 +161,7 @@ mod tests {
     async fn refresh_request_round_trip_completes_without_deadlock() {
         let config = minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
@@ -231,7 +232,7 @@ mod tests {
     async fn high_frequency_refresh_requests_are_throttled() {
         let config = minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
@@ -314,7 +315,7 @@ mod tests {
         let mut config = minimal_config();
         config.peers.insert(
             "client".into(),
-            tinect::config::Peer {
+            crate::config::Peer {
                 public_key: identity::encode_public(&pair.client_key.verifying_key()),
                 endpoints: Vec::new(),
                 upstream_dns: None,
@@ -327,7 +328,7 @@ mod tests {
             },
         );
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
@@ -363,7 +364,7 @@ mod tests {
     async fn start_status_refresh_throttles_repeated_requests() {
         let config = minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));

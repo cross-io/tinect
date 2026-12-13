@@ -8,7 +8,7 @@ use crate::{
     observability::Observability,
     platform::{ConntrackFlowKey, DirectConntrack, PlatformError, TunDevice},
     policy::Protocol,
-    runtime::DaemonSupervisor,
+    task::DaemonSupervisor,
     topology::Topology,
 };
 use crate::{circuit::CircuitId, crypto, identity::encode_public};
@@ -4597,7 +4597,7 @@ mod path_mtu_tests {
         let (link, peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let (tx, rx) = mpsc::channel(8);
         let cancellation = CancellationToken::new();
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
@@ -4678,7 +4678,7 @@ mod path_mtu_tests {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let (tx, rx) = mpsc::channel(8);
         let cancellation = CancellationToken::new();
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
@@ -4778,7 +4778,7 @@ mod path_mtu_tests {
         assert_ne!(first_link.instance(), second_link.instance());
         let (tx, rx) = mpsc::channel(8);
         let cancellation = CancellationToken::new();
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
@@ -5094,7 +5094,7 @@ mod path_mtu_tests {
         .unwrap();
         let (client_link, server_link, client_endpoint, server_endpoint) =
             connected_full_quic_link().await;
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let dispatch_link = server_link.clone();
         let dispatcher = tokio::spawn(async move {
             loop {
@@ -5578,7 +5578,7 @@ mod path_mtu_tests {
         .unwrap();
         let (client_link, server_link, client_endpoint, server_endpoint) =
             connected_full_quic_link().await;
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let dispatch_link = server_link.clone();
         let dispatcher = tokio::spawn(async move {
             loop {

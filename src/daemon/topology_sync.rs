@@ -4,6 +4,12 @@ use super::support::{
     MAX_TOPOLOGY_ACK_SEND_ATTEMPTS, MAX_TOPOLOGY_SNAPSHOT_CHUNKS, MAX_TOPOLOGY_SYNC_MESSAGE,
     TOPOLOGY_ACK_SEND_TIMEOUT, min_topology_snapshot_request_interval, unix_now,
 };
+use crate::{
+    carrier,
+    control::ControlMessage,
+    daemon::runtime::LinkRegistry,
+    topology::{LinkStateAdvertisement, Topology},
+};
 use anyhow::{Context, Result};
 use std::{
     sync::{
@@ -11,12 +17,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
-};
-use tinect::{
-    carrier,
-    control::ControlMessage,
-    runtime::LinkRegistry,
-    topology::{LinkStateAdvertisement, Topology},
 };
 
 static NEXT_SYNC_ID: AtomicU64 = AtomicU64::new(1);
@@ -55,7 +55,7 @@ pub(crate) fn topology_sync_chunks(
     let mut current_len = TOPOLOGY_SYNC_HEADER_LEN;
     for advertisement in advertisements {
         let lsa_len = lsa_wire_len(&advertisement);
-        if current.len() == tinect::control::MAX_TOPOLOGY_SYNC_CHUNK_LSAS
+        if current.len() == crate::control::MAX_TOPOLOGY_SYNC_CHUNK_LSAS
             || (current_len.saturating_add(lsa_len) > MAX_TOPOLOGY_SYNC_MESSAGE
                 && !current.is_empty())
         {
@@ -87,7 +87,7 @@ pub(crate) async fn send_topology_snapshot(
     tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, link_instance = link.instance(), sync_id, chunk_count, "reliable topology snapshot send started");
     for (chunk_index, advertisements) in chunks.into_iter().enumerate() {
         link.send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id,
             chunk_index: u16::try_from(chunk_index).context("topology snapshot chunk index")?,
             chunk_count,
@@ -108,7 +108,7 @@ pub(crate) async fn send_topology_delta(
 ) -> Result<()> {
     for advertisements in topology_sync_chunks(advertisements)? {
         link.send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Delta,
+            mode: crate::control::TopologySyncMode::Delta,
             sync_id: next_topology_sync_id(),
             chunk_index: 0,
             chunk_count: 1,
@@ -402,7 +402,7 @@ pub(crate) async fn send_current_topology_snapshot(
 pub(crate) fn topology_sync_chunk_bytes(
     advertisements: &[LinkStateAdvertisement],
 ) -> Result<(usize, usize)> {
-    let mut encoded = tinect::wire::Writer::new();
+    let mut encoded = crate::wire::Writer::new();
     let mut neighbors = 0usize;
     for advertisement in advertisements {
         advertisement
@@ -419,8 +419,8 @@ mod tests {
     use super::*;
     use crate::daemon::circuit_resolution::tests::link_pair;
     use crate::daemon::support::RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS;
+    use crate::topology::LinkMetric;
     use std::collections::HashMap;
-    use tinect::topology::LinkMetric;
 
     /// A cheap, valid-looking LSA with no neighbors and an empty signature.
     /// Only chunk accounting and outbox queuing inspect these advertisements.
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn lsa_wire_len_matches_encode_wire() {
         let advertisement = lsa(1, 20);
-        let mut writer = tinect::wire::Writer::new();
+        let mut writer = crate::wire::Writer::new();
         advertisement.encode_wire(&mut writer).unwrap();
         assert_eq!(lsa_wire_len(&advertisement), writer.finish().len());
     }
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(total, 40);
         for chunk in &chunks {
             let encoded = ControlMessage::TopologySync {
-                mode: tinect::control::TopologySyncMode::Snapshot,
+                mode: crate::control::TopologySyncMode::Snapshot,
                 sync_id: 1,
                 chunk_index: 0,
                 chunk_count: 1,
@@ -489,7 +489,7 @@ mod tests {
         assert!(chunks.len() <= MAX_TOPOLOGY_SNAPSHOT_CHUNKS);
         for chunk in &chunks {
             let encoded = ControlMessage::TopologySync {
-                mode: tinect::control::TopologySyncMode::Snapshot,
+                mode: crate::control::TopologySyncMode::Snapshot,
                 sync_id: 1,
                 chunk_index: 0,
                 chunk_count: 1,
@@ -512,7 +512,7 @@ mod tests {
         assert_eq!(topology_sync_chunks(Vec::new()).unwrap(), vec![Vec::new()]);
         let advertisements = vec![lsa(7, 3), lsa(8, 0)];
         let (bytes, neighbors) = topology_sync_chunk_bytes(&advertisements).unwrap();
-        let mut writer = tinect::wire::Writer::new();
+        let mut writer = crate::wire::Writer::new();
         for advertisement in &advertisements {
             advertisement.encode_wire(&mut writer).unwrap();
         }

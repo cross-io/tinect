@@ -4,7 +4,7 @@ use crate::circuit::CircuitId;
 use crate::config::{CarrierProtocol, LinkHealthConfig, Peer, TunConfig};
 use crate::identity;
 use crate::link::{LinkError, LinkFuture, LinkHandle, LinkRef};
-use crate::runtime::DaemonSupervisor;
+use crate::task::DaemonSupervisor;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;

@@ -7,12 +7,12 @@ use super::{
     circuit_resolution::active_path_has_valid_proof,
     path_resolution::{PathEvidence, path_evidence},
 };
-use std::{collections::HashMap, sync::Arc};
-use tinect::{
+use crate::{
     config::Config,
+    daemon::runtime::{LinkRegistry, SharedTopology},
     dataplane, identity,
-    runtime::{LinkRegistry, SharedTopology},
 };
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) async fn build_route_snapshot(
     c: &Config,
@@ -57,7 +57,7 @@ pub(crate) async fn build_route_snapshot(
     let mut evidence_cache = HashMap::<(Vec<String>, u64), PathEvidence>::new();
     // Only domain routing constructs this map. Ordinary IP-only nodes never
     // clone or allocate FakeIP upstream state.
-    let mut domain_upstreams = HashMap::<String, Arc<[tinect::config::DnsServer]>>::new();
+    let mut domain_upstreams = HashMap::<String, Arc<[crate::config::DnsServer]>>::new();
     let destinations = c.circuit_destinations();
     for (domain_site, prefix, candidate) in route_specs {
         if !destinations.contains(&candidate.node) {
@@ -96,8 +96,8 @@ pub(crate) async fn build_route_snapshot(
             let capacity_vector = evidence.capacity_vector;
             let verified_inner_mtu = capacity_vector
                 .capacity()
-                .unwrap_or(tinect::mtu::user_ip_capacity_from_physical(
-                    tinect::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
+                .unwrap_or(crate::mtu::user_ip_capacity_from_physical(
+                    crate::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
                 ) as u16);
             if !circuit_opens
                 .update_active_budget_for_lease(
@@ -168,20 +168,20 @@ pub(crate) async fn build_route_snapshot(
 mod tests {
     use super::*;
     use crate::daemon::circuit_resolution::tests::link_pair_with_client_key;
+    use crate::identity;
+    use crate::topology::Topology;
     use std::{collections::HashMap, sync::Arc};
-    use tinect::identity;
-    use tinect::topology::Topology;
 
     fn config_with_exit_route(
         exit_key: &ed25519_dalek::SigningKey,
-        routes: Vec<tinect::config::PeerRoute>,
+        routes: Vec<crate::config::PeerRoute>,
     ) -> Config {
         let mut config = crate::daemon::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&identity::generate()));
         config.identity_key_path = None;
         config.peers.insert(
             "exit".into(),
-            tinect::config::Peer {
+            crate::config::Peer {
                 public_key: identity::encode_public(&exit_key.verifying_key()),
                 endpoints: Vec::new(),
                 upstream_dns: None,
@@ -196,7 +196,7 @@ mod tests {
         config
     }
 
-    fn ip_route(prefix: &str) -> tinect::config::PeerRoute {
+    fn ip_route(prefix: &str) -> crate::config::PeerRoute {
         // serde fills the crate-private interning fields with their defaults.
         serde_yaml::from_str(&format!("ip_cidr: {prefix}\npriority: 100")).unwrap()
     }
@@ -232,7 +232,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([9; 16]),
+                crate::circuit::CircuitId([9; 16]),
                 chacha20poly1305::Key::from([9; 32]),
                 pair.server_link.instance(),
                 (vec![local, exit.clone()], 1200),
@@ -247,7 +247,7 @@ mod tests {
         assert!(
             bindings
                 .iter()
-                .all(|binding| { binding.circuit_id == tinect::circuit::CircuitId([9; 16]) })
+                .all(|binding| { binding.circuit_id == crate::circuit::CircuitId([9; 16]) })
         );
     }
 
@@ -285,7 +285,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([1; 16]),
+                crate::circuit::CircuitId([1; 16]),
                 chacha20poly1305::Key::from([1; 32]),
                 pair.server_link.instance(),
                 (vec![local.clone()], 1200),
@@ -299,7 +299,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([2; 16]),
+                crate::circuit::CircuitId([2; 16]),
                 chacha20poly1305::Key::from([2; 32]),
                 999,
                 (vec![local, exit], 1200),
@@ -318,7 +318,7 @@ mod tests {
         let mut config = config_with_exit_route(&exit_key, vec![ip_route("198.51.100.0/24")]);
         config.peers.insert(
             "relay".into(),
-            tinect::config::Peer {
+            crate::config::Peer {
                 public_key: identity::encode_public(&relay_key.verifying_key()),
                 endpoints: Vec::new(),
                 upstream_dns: None,
@@ -343,7 +343,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([3; 16]),
+                crate::circuit::CircuitId([3; 16]),
                 chacha20poly1305::Key::from([3; 32]),
                 pair.server_link.instance(),
                 (vec![local, relay, exit], 1200),
@@ -379,7 +379,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([4; 16]),
+                crate::circuit::CircuitId([4; 16]),
                 chacha20poly1305::Key::from([4; 32]),
                 pair.server_link.instance(),
                 (vec![local, exit], 1200),

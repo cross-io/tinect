@@ -11,14 +11,11 @@ use super::route_snapshot::build_route_snapshot;
 #[cfg(target_os = "linux")]
 use super::support::healthy_route_prefixes;
 use super::support::{collect_underlay_endpoints, initial_tun_mtu};
+use crate::{
+    config::Config, daemon::runtime::Runtime, dataplane, platform, status, task::DaemonSupervisor,
+};
 use anyhow::{Context, Result};
 use std::{collections::HashSet, future::Future, path::PathBuf, sync::Arc};
-use tinect::{
-    config::Config,
-    dataplane, platform,
-    runtime::{DaemonSupervisor, Runtime},
-    status,
-};
 
 /// Wait for the platform shutdown signal without starting any network work.
 pub(crate) async fn shutdown_signal() {
@@ -55,7 +52,7 @@ async fn up_loaded(
     let dns = runtime.dns.clone();
     let supervisor = DaemonSupervisor::default();
     let fake_ip = c.fake_ip.clone().map(|config| {
-        Arc::new(tinect::fake_ip::FakeIpRuntime::new(
+        Arc::new(crate::fake_ip::FakeIpRuntime::new(
             config,
             c.route_sets.clone(),
             c.domain_site_ids(),
@@ -312,8 +309,8 @@ async fn up_loaded(
             let mut names = std::collections::HashMap::new();
             for (name, peer) in &c.peers {
                 names.insert(peer.public_key.clone(), name.clone());
-                if let Ok(key) = tinect::identity::decode_public(&peer.public_key) {
-                    names.insert(tinect::identity::node_id(&key), name.clone());
+                if let Ok(key) = crate::identity::decode_public(&peer.public_key) {
+                    names.insert(crate::identity::node_id(&key), name.clone());
                 }
             }
             dataplane::EgressPolicy {
@@ -662,7 +659,7 @@ async fn up_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinect::identity;
+    use crate::identity;
 
     /// Netlink answers follow the *calling thread's* network namespace, while
     /// `/sys/class/net` and `/proc/net` keep showing the test process's
@@ -916,7 +913,7 @@ mod tests {
             Some(directory.path().join("daemon.sock").display().to_string());
         config.peers.insert(
             "relay".into(),
-            tinect::config::Peer {
+            crate::config::Peer {
                 public_key: identity::encode_public(&peer_key.verifying_key()),
                 endpoints: Vec::new(),
                 upstream_dns: None,
@@ -963,7 +960,7 @@ mod tests {
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.managed_routes = true;
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1072,7 +1069,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.enabled = false;
-        config.nft_healthy_set = Some(tinect::config::NftHealthySetConfig {
+        config.nft_healthy_set = Some(crate::config::NftHealthySetConfig {
             prefix: Some("missing-separator".into()),
             ..Default::default()
         });
@@ -1093,7 +1090,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.enabled = false;
-        config.nft_healthy_set = Some(tinect::config::NftHealthySetConfig {
+        config.nft_healthy_set = Some(crate::config::NftHealthySetConfig {
             prefix: Some("tinectcov:healthy".into()),
             destroy_set: true,
             destroy_table: true,
@@ -1126,7 +1123,7 @@ mod tests {
         // node must not claim the TUN data plane at all.
         config.peers.insert(
             "exit".into(),
-            tinect::config::Peer {
+            crate::config::Peer {
                 public_key: identity::encode_public(&peer_key.verifying_key()),
                 endpoints: Vec::new(),
                 upstream_dns: None,
@@ -1135,7 +1132,7 @@ mod tests {
                 allow_relay: None,
                 bind_addresses: Vec::new(),
                 routes: Vec::new(),
-                paths: vec![tinect::config::ConfiguredPath {
+                paths: vec![crate::config::ConfiguredPath {
                     path: vec!["a".into(), "exit".into()],
                     override_routes: Vec::new(),
                     override_upstream_dns: None,
@@ -1164,7 +1161,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvz".into();
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1193,7 +1190,7 @@ mod tests {
         let port = blocker.local_addr().unwrap().port();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvf".into();
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1225,7 +1222,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvh".into();
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1263,10 +1260,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcve".into();
-        config.allowed_routes.push(tinect::config::AllowedRoute {
+        config.allowed_routes.push(crate::config::AllowedRoute {
             allow: vec!["0.0.0.0/0".parse().unwrap()],
             deny: Vec::new(),
-            r#for: tinect::config::RouteSourceSelector::Keyword("any_known".into()),
+            r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
         });
 
         let error = up_loaded(config, false, async {}).await.unwrap_err();
@@ -1294,10 +1291,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvx".into();
-        config.allowed_routes.push(tinect::config::AllowedRoute {
+        config.allowed_routes.push(crate::config::AllowedRoute {
             allow: vec!["0.0.0.0/0".parse().unwrap()],
             deny: Vec::new(),
-            r#for: tinect::config::RouteSourceSelector::Keyword("any_known".into()),
+            r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
         });
         config.post_up = Some(vec!["true".into()].into());
         // A failing pre_down hook at shutdown must only be logged; the
@@ -1360,9 +1357,8 @@ mod tests {
         // With no links there are no route bindings, so the refresh loop's
         // only MTU input is the initial capacity minus the FakeIP envelope
         // reserved for the healthy direct domain route.
-        let expected_mtu = initial_tun_mtu(&config).saturating_sub(
-            u16::try_from(tinect::fake_ip::max_fake_ip_envelope_len(true)).unwrap(),
-        );
+        let expected_mtu = initial_tun_mtu(&config)
+            .saturating_sub(u16::try_from(crate::fake_ip::max_fake_ip_envelope_len(true)).unwrap());
 
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let mut daemons = {
@@ -1709,8 +1705,8 @@ mod tests {
             .port()
     }
 
-    fn peer_entry(public_key: String, endpoints: Vec<String>) -> tinect::config::Peer {
-        tinect::config::Peer {
+    fn peer_entry(public_key: String, endpoints: Vec<String>) -> crate::config::Peer {
+        crate::config::Peer {
             public_key,
             endpoints,
             upstream_dns: None,

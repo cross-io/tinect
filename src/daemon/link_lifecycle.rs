@@ -7,15 +7,12 @@ use super::link_helpers::{
     reconnect_jitter_seed, register_link, remove_link_if_current,
 };
 use super::support::{mark_current_link, mark_unbound_link, resolve_quic_endpoint, wire_paths};
+use crate::{
+    carrier, circuit::Router, config::Config, daemon::runtime::Runtime, identity,
+    task::DaemonSupervisor,
+};
 use anyhow::Result;
 use std::sync::Arc;
-use tinect::{
-    carrier,
-    circuit::Router,
-    config::Config,
-    identity,
-    runtime::{DaemonSupervisor, Runtime},
-};
 
 pub(crate) async fn start_links(
     c: &Config,
@@ -42,13 +39,13 @@ pub(crate) async fn start_links(
     let accept_bare_socket = bare_socket.clone();
     let peers = c.peers.clone();
     let accept_connections = c.accept_connections;
-    let accept_repair_rate = tinect::config::repair_rate_milli(c.repair_rate);
+    let accept_repair_rate = crate::config::repair_rate_milli(c.repair_rate);
     let local_id = c.id.clone();
     let accept_key = key.clone();
     let accept_state = state.clone();
     let accept_links = links.clone();
     let accept_supervisor = supervisor.clone();
-    let transit = tinect::policy::TransitPolicy::new(
+    let transit = crate::policy::TransitPolicy::new(
         c.allow_transit,
         c.peers
             .iter()
@@ -158,7 +155,7 @@ pub(crate) async fn start_links(
         let endpoint_url = &peer.endpoints[0];
         let endpoint_url = endpoint_url.clone();
         let outbound_protocol =
-            tinect::config::CarrierEndpoint::parse(&endpoint_url, "peer endpoint")?.protocol;
+            crate::config::CarrierEndpoint::parse(&endpoint_url, "peer endpoint")?.protocol;
         let public_key = peer.public_key.clone();
         let outbound_key = key.clone();
         let local_id = c.id.clone();
@@ -368,12 +365,12 @@ pub(crate) async fn start_links(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CarrierProtocol;
     use ed25519_dalek::SigningKey;
     use std::time::Duration;
-    use tinect::config::CarrierProtocol;
 
-    fn peer_config(key: &SigningKey, endpoints: Vec<String>) -> tinect::config::Peer {
-        tinect::config::Peer {
+    fn peer_config(key: &SigningKey, endpoints: Vec<String>) -> crate::config::Peer {
+        crate::config::Peer {
             public_key: identity::encode_public(&key.verifying_key()),
             endpoints,
             upstream_dns: None,
@@ -456,14 +453,14 @@ mod tests {
         quinn::Endpoint,
         std::result::Result<carrier::Link, carrier::CarrierError>,
     ) {
-        let health = tinect::config::LinkHealthConfig::default();
+        let health = crate::config::LinkHealthConfig::default();
         let (endpoint, bare) = carrier::endpoint_with_options_and_bare(
             CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
             &health,
             None,
             None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
         )
         .unwrap();
         let result = carrier::connect_with_link_health_and_bare_and_fec(
@@ -568,7 +565,7 @@ mod tests {
         relay_peer.allow_transit = Some(false);
         let dest_key = identity::generate();
         let mut dest_peer = peer_config(&dest_key, Vec::new());
-        dest_peer.paths = vec![tinect::config::ConfiguredPath {
+        dest_peer.paths = vec![crate::config::ConfiguredPath {
             path: vec!["relay".into()],
             override_routes: Vec::new(),
             override_upstream_dns: None,
@@ -600,8 +597,8 @@ mod tests {
             "b".into(),
             peer_config(&peer_key, vec![format!("quic://127.0.0.1:{port}")]),
         );
-        config.connect_to = vec![tinect::config::ConnectTarget::Configured(
-            tinect::config::ConnectTargetConfig {
+        config.connect_to = vec![crate::config::ConnectTarget::Configured(
+            crate::config::ConnectTargetConfig {
                 peer: "b".into(),
                 repair_rate: 0.1,
             },

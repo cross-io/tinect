@@ -1,13 +1,13 @@
 use super::support::mark_current_link;
+use crate::{
+    carrier,
+    config::LinkHealthConfig,
+    daemon::runtime::{LinkRegistry, SharedDaemonState},
+    dataplane,
+};
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-};
-use tinect::{
-    carrier,
-    config::LinkHealthConfig,
-    dataplane,
-    runtime::{LinkRegistry, SharedDaemonState},
 };
 
 pub(crate) fn outbound_bind_address(listener: SocketAddr, remote: SocketAddr) -> SocketAddr {

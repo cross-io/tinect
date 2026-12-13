@@ -5,6 +5,12 @@
 //! the functions only translate validated configuration and current Link
 //! state into values needed by workers.
 
+#[cfg(target_os = "linux")]
+use crate::dataplane::RouteSnapshot;
+use crate::{
+    carrier::Link, config::Config, daemon::runtime::LinkRegistry, dataplane, dns::DnsResolver,
+    status::DaemonState,
+};
 use anyhow::Result;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
@@ -12,16 +18,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     time::Duration,
 };
-#[cfg(target_os = "linux")]
-use tinect::dataplane::RouteSnapshot;
-use tinect::{
-    carrier::Link, config::Config, dataplane, dns::DnsResolver, runtime::LinkRegistry,
-    status::DaemonState,
-};
 
 pub(crate) const MAX_TOPOLOGY_SYNC_MESSAGE: usize = u16::MAX as usize + 3;
 pub(crate) const MAX_TOPOLOGY_SNAPSHOT_CHUNKS: usize = 256;
-pub(crate) const MAX_TOPOLOGY_SNAPSHOT_BYTES: usize = tinect::topology::MAX_TOPOLOGY_SNAPSHOT_BYTES;
+pub(crate) const MAX_TOPOLOGY_SNAPSHOT_BYTES: usize = crate::topology::MAX_TOPOLOGY_SNAPSHOT_BYTES;
 pub(crate) const MAX_TOPOLOGY_SNAPSHOT_LSAS: usize = 65_536;
 pub(crate) const MAX_TOPOLOGY_SNAPSHOT_NEIGHBORS: usize = 262_144;
 pub(crate) const TOPOLOGY_ACK_SEND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -31,15 +31,15 @@ pub(crate) const RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS: usize = 16;
 pub(crate) const RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS: usize = 16;
 
 pub(crate) fn topology_snapshot_reassembly_timeout() -> Duration {
-    tinect::timing::active().topology_snapshot_reassembly_timeout
+    crate::timing::active().topology_snapshot_reassembly_timeout
 }
 
 pub(crate) fn topology_snapshot_ack_timeout() -> Duration {
-    tinect::timing::active().topology_snapshot_ack_timeout
+    crate::timing::active().topology_snapshot_ack_timeout
 }
 
 pub(crate) fn min_topology_snapshot_request_interval() -> Duration {
-    tinect::timing::active().min_topology_snapshot_request_interval
+    crate::timing::active().min_topology_snapshot_request_interval
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -52,7 +52,7 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(target_os = "linux")]
 pub(crate) fn healthy_route_prefixes(
     snapshot: &RouteSnapshot,
-    fake_ip: Option<&tinect::fake_ip::FakeIpRuntime>,
+    fake_ip: Option<&crate::fake_ip::FakeIpRuntime>,
 ) -> HashSet<ipnet::IpNet> {
     let mut prefixes = snapshot.healthy_prefixes().collect::<HashSet<_>>();
     if snapshot.has_healthy_domain_binding()
@@ -80,8 +80,8 @@ pub(crate) fn physical_idle_deadline(idle_timeout: Duration, keepalive: Duration
 pub(crate) fn link_inner_mtu(link: &Link) -> u16 {
     link.confirmed_user_ip_capacity()
         .map(|(mtu, _)| mtu)
-        .unwrap_or(tinect::mtu::user_ip_capacity_from_physical_with_fec(
-            tinect::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
+        .unwrap_or(crate::mtu::user_ip_capacity_from_physical_with_fec(
+            crate::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
             link.fec_enabled(),
         ) as u16)
 }
@@ -108,12 +108,12 @@ pub(crate) fn initial_user_ip_limit_with_fec(
     has_full_quic_carrier: bool,
     fec_enabled: bool,
 ) -> u16 {
-    let bare_limit = tinect::mtu::user_ip_capacity_from_physical_with_fec(
-        tinect::mtu::INITIAL_BARE_PHYSICAL_SIZE,
+    let bare_limit = crate::mtu::user_ip_capacity_from_physical_with_fec(
+        crate::mtu::INITIAL_BARE_PHYSICAL_SIZE,
         fec_enabled,
     );
-    let full_quic_limit = tinect::mtu::user_ip_capacity_from_physical_with_fec(
-        tinect::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
+    let full_quic_limit = crate::mtu::user_ip_capacity_from_physical_with_fec(
+        crate::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
         fec_enabled,
     );
     (match (has_bare_carrier, has_full_quic_carrier) {
@@ -192,7 +192,7 @@ pub(crate) async fn resolve_quic_endpoint(
     url: &str,
     dns: &DnsResolver,
 ) -> Result<Vec<std::net::SocketAddr>> {
-    let endpoint = tinect::config::CarrierEndpoint::parse(url, "endpoint")?;
+    let endpoint = crate::config::CarrierEndpoint::parse(url, "endpoint")?;
     dns.resolve_socket_addrs(&endpoint.address).await
 }
 

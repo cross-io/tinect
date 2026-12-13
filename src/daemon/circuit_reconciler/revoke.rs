@@ -7,7 +7,7 @@ use super::*;
 pub(crate) async fn hard_revoke_active_circuit(
     circuit_opens: &dataplane::CircuitOpenManager,
     sessions: &dataplane::SessionManager,
-    return_flows: &tinect::return_path::ReturnFlowTable,
+    return_flows: &crate::return_path::ReturnFlowTable,
     circuit_dns: &dataplane::CircuitDnsClient,
     destination: &str,
     active: &dataplane::ActiveCircuit,

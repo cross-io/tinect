@@ -13,8 +13,8 @@ pub(crate) fn circuit_open_retry_delay(destination: &str, attempt: u32) -> std::
 }
 
 pub(crate) fn nonretryable_rejection_wait(
-    rejection: &mut Option<(tinect::reconcile::CircuitIdentity, Instant)>,
-    preferred: Option<&tinect::reconcile::CircuitIdentity>,
+    rejection: &mut Option<(crate::reconcile::CircuitIdentity, Instant)>,
+    preferred: Option<&crate::reconcile::CircuitIdentity>,
     now: Instant,
 ) -> Option<std::time::Duration> {
     let (identity, retry_at) = rejection.as_ref()?;

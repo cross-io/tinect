@@ -1,13 +1,11 @@
 //! Runtime-only daemon subsystems.
 //!
-//! The binary remains responsible for CLI dispatch and top-level lifecycle;
-//! long-lived workers live here so their dependencies and tests do not accrete
-//! in the entry point.
+//! `application::up` is the composition root: it assembles the [`runtime`]
+//! state and starts the long-lived workers defined in the sibling modules.
 
 pub(crate) mod application;
 pub(crate) mod circuit_reconciler;
 pub(crate) mod circuit_resolution;
-pub(crate) mod cli_support;
 pub(crate) mod control_handler;
 pub(crate) mod link_helpers;
 pub(crate) mod link_lifecycle;
@@ -15,10 +13,14 @@ pub(crate) mod network_lifecycle;
 pub(crate) mod path_resolution;
 pub(crate) mod physical_dispatch;
 pub(crate) mod route_snapshot;
+pub(crate) mod runtime;
 mod status_refresh;
 pub(crate) mod support;
 mod topology_advertisements;
 pub(crate) mod topology_sync;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) use status_refresh::start_status_refresh;
 pub(super) use topology_advertisements::start_topology_advertisements;
@@ -26,11 +28,10 @@ pub(super) use topology_advertisements::start_topology_advertisements;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 pub(crate) mod test_support {
-    use tinect::config::Config;
+    use crate::config::Config;
 
     pub(crate) fn backdate_monotonic_epoch() {
-        #[cfg(debug_assertions)]
-        tinect::circuit::backdate_monotonic_epoch();
+        crate::circuit::backdate_monotonic_epoch();
     }
 
     pub(crate) fn minimal_config() -> Config {
@@ -52,7 +53,7 @@ pub(crate) mod test_support {
             direct: None,
             post_up: None,
             pre_down: None,
-            tun: tinect::config::TunConfig {
+            tun: crate::config::TunConfig {
                 enabled: true,
                 name: "tinea".into(),
                 addresses: vec!["10.64.0.1/32".parse().unwrap()],

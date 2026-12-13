@@ -4,9 +4,11 @@
 //! deliberately separate from these deterministic, testable decisions.
 pub mod carrier;
 pub mod circuit;
+pub mod cli;
 pub mod config;
 pub mod control;
 pub mod crypto;
+mod daemon;
 pub mod dataplane;
 pub mod dns;
 pub mod fake_ip;
@@ -24,8 +26,8 @@ pub mod reconcile;
 pub mod return_path;
 pub mod route_sets;
 pub mod routing;
-pub mod runtime;
 pub mod status;
+pub mod task;
 pub mod timing;
 pub mod topology;
 pub mod wire;

@@ -1,19 +1,19 @@
 use super::support::{link_inner_mtu, physical_idle_deadline, unix_now};
-use std::sync::Arc;
-use tinect::{
+use crate::{
     config::Config,
     control::ControlMessage,
     identity,
     physical::PhysicalPayload,
-    runtime::DaemonSupervisor,
     status::DaemonState,
+    task::DaemonSupervisor,
     topology::{LinkMetric, LinkStateAdvertisement, Topology},
 };
+use std::sync::Arc;
 
 pub(crate) async fn start_topology_advertisements(
     config: &Config,
     key: &Arc<ed25519_dalek::SigningKey>,
-    links: tinect::runtime::LinkRegistry,
+    links: crate::daemon::runtime::LinkRegistry,
     topology: Arc<tokio::sync::RwLock<Topology>>,
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     supervisor: DaemonSupervisor,
@@ -39,7 +39,7 @@ pub(crate) async fn start_topology_advertisements(
                     node_identity.clone(),
                     &key,
                     sequence,
-                    unix_now() + tinect::timing::active().topology_advertisement_ttl_secs,
+                    unix_now() + crate::timing::active().topology_advertisement_ttl_secs,
                     peers
                         .iter()
                         .map(|link| LinkMetric {
@@ -100,8 +100,8 @@ pub(crate) async fn start_topology_advertisements(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observability::Observability;
     use std::collections::HashMap;
-    use tinect::observability::Observability;
 
     #[tokio::test]
     async fn advertisement_worker_publishes_an_empty_local_snapshot() {
@@ -110,7 +110,7 @@ mod tests {
         let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let supervisor = DaemonSupervisor::default();
 
@@ -140,19 +140,19 @@ mod tests {
         let client_key = identity::generate();
         let server_key = identity::generate();
         let server_public = identity::encode_public(&server_key.verifying_key());
-        let (server, server_bare) = tinect::carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
+        let (server, server_bare) = crate::carrier::endpoint_with_options_and_bare(
+            crate::config::CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             None,
             None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
         )
         .unwrap();
         let server_addr = server.local_addr().unwrap();
         let peers = std::collections::BTreeMap::from([(
             "client".to_owned(),
-            tinect::config::Peer {
+            crate::config::Peer {
                 public_key: identity::encode_public(&client_key.verifying_key()),
                 endpoints: Vec::new(),
                 upstream_dns: None,
@@ -165,10 +165,10 @@ mod tests {
             },
         )]);
         let server_task = tokio::spawn(async move {
-            tinect::carrier::accept_with_bare(
+            crate::carrier::accept_with_bare(
                 &server,
                 server_bare.as_ref(),
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
                 "server",
@@ -177,26 +177,26 @@ mod tests {
             .await
             .unwrap()
         });
-        let (client, client_bare) = tinect::carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
+        let (client, client_bare) = crate::carrier::endpoint_with_options_and_bare(
+            crate::config::CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             None,
             None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
         )
         .unwrap();
         let link = Arc::new(
-            tinect::carrier::connect_with_link_health_and_bare(
+            crate::carrier::connect_with_link_health_and_bare(
                 &client,
                 client_bare.as_ref(),
                 server_addr,
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 "server",
                 &server_public,
                 "client",
                 &client_key,
-                &tinect::config::LinkHealthConfig::default(),
+                &crate::config::LinkHealthConfig::default(),
             )
             .await
             .unwrap(),
@@ -213,7 +213,7 @@ mod tests {
         )])));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let supervisor = DaemonSupervisor::default();
         start_topology_advertisements(

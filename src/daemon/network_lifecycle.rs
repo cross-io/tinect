@@ -3,8 +3,8 @@
 //! Keeping ownership and rollback here makes the composition root responsible
 //! for wiring components, not for reproducing platform cleanup sequencing.
 
+use crate::{config::Config, platform, task::DaemonSupervisor};
 use std::{collections::HashSet, sync::Arc};
-use tinect::{config::Config, platform, runtime::DaemonSupervisor};
 
 /// Detached platform work whose result must join the resource ledger even if
 /// the logical route worker is cancelled before it can await the result.
@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn managed_overlay_prefixes_are_sorted_and_deduplicated() {
         let mut config = crate::daemon::test_support::minimal_config();
-        config.fake_ip = Some(tinect::config::FakeIpConfig {
+        config.fake_ip = Some(crate::config::FakeIpConfig {
             listen: "127.0.0.1:5354".parse().unwrap(),
             upstream_dns: vec![serde_yaml::from_str("1.1.1.1").unwrap()],
             disable_ipv6: false,
@@ -403,7 +403,7 @@ mod tests {
             return;
         }
         let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctown0".into(),
             addresses: vec!["10.69.0.1/32".parse().unwrap()],
@@ -490,7 +490,7 @@ mod tests {
             return;
         }
         let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tinectcvnet".into(),
             addresses: vec!["10.64.0.1/32".parse().unwrap()],
@@ -557,7 +557,7 @@ mod tests {
             return;
         }
         let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctcnc0".into(),
             addresses: vec!["10.92.0.1/32".parse().unwrap()],
@@ -615,7 +615,7 @@ mod tests {
             return;
         }
         let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctrecl0".into(),
             addresses: vec!["10.91.0.1/32".parse().unwrap()],

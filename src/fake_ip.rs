@@ -5,7 +5,7 @@ use crate::{
     observability::Observability,
     packet::{Direction, TransportIds},
     route_sets::{RouteSetRegistry, SetId},
-    runtime::TaskGroup,
+    task::TaskGroup,
 };
 use anyhow::{Context, Result, anyhow};
 use hickory_proto::{

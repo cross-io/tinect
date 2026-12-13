@@ -962,36 +962,72 @@ pub fn user_packet_fits_current_budget(packet_len: usize, user_ip_capacity: usiz
     packet_len <= user_ip_capacity
 }
 
-fn secure_sender_rejection(
+/// Why the secure send path refused a packet. A closed lease gate is a
+/// lifecycle condition, not an MTU violation; keeping the reasons apart
+/// prevents route churn from being misdiagnosed as PMTU failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendRejection {
+    /// The route's lease has not committed yet.
+    LeaseNotReady,
+    /// The lease a queued packet was routed with has since been replaced.
+    StaleEpoch,
+    /// The packet exceeds the live path budget.
+    ExceedsPathMtu,
+}
+
+impl SendRejection {
+    /// The rejection metric label.
+    pub(crate) fn metric(self) -> &'static str {
+        match self {
+            Self::LeaseNotReady => "lease:not_ready",
+            Self::StaleEpoch => "lease:stale_epoch",
+            Self::ExceedsPathMtu => "packet:exceeds_path_mtu",
+        }
+    }
+}
+
+fn send_rejection(
+    closed_gate: SendRejection,
     send_gate_open: bool,
     packet_len: usize,
     user_ip_capacity: usize,
-) -> Option<&'static str> {
+) -> Option<SendRejection> {
     if !send_gate_open {
-        Some("lease:stale_epoch")
+        Some(closed_gate)
     } else if !user_packet_fits_current_budget(packet_len, user_ip_capacity) {
-        Some("packet:exceeds_path_mtu")
+        Some(SendRejection::ExceedsPathMtu)
     } else {
         None
     }
 }
 
+/// Re-checks a queued packet immediately before every carrier attempt.
+fn secure_sender_rejection(
+    send_gate_open: bool,
+    packet_len: usize,
+    user_ip_capacity: usize,
+) -> Option<SendRejection> {
+    send_rejection(
+        SendRejection::StaleEpoch,
+        send_gate_open,
+        packet_len,
+        user_ip_capacity,
+    )
+}
+
 /// Classifies the source-side send gate before a packet enters the secure
-/// sender queue.  A closed lease gate is a lifecycle condition, not an MTU
-/// violation; keeping the two reasons separate prevents route churn from
-/// being misdiagnosed as PMTU failure.
+/// sender queue.
 pub(crate) fn source_send_rejection(
     send_gate_open: bool,
     packet_len: usize,
     user_ip_capacity: usize,
-) -> Option<&'static str> {
-    if !send_gate_open {
-        Some("lease:not_ready")
-    } else if !user_packet_fits_current_budget(packet_len, user_ip_capacity) {
-        Some("packet:exceeds_path_mtu")
-    } else {
-        None
-    }
+) -> Option<SendRejection> {
+    send_rejection(
+        SendRejection::LeaseNotReady,
+        send_gate_open,
+        packet_len,
+        user_ip_capacity,
+    )
 }
 
 /// Apply origin-signed advertisements, then fan accepted deltas out across
@@ -1176,7 +1212,7 @@ async fn run_secure_sender_worker(
             packet.len(),
             send_budget.load(Ordering::Acquire),
         ) {
-            metrics.reject(reason);
+            metrics.reject(reason.metric());
             continue;
         }
         // A successful rebuild changes both the lease epoch and circuit id.
@@ -1226,7 +1262,7 @@ async fn run_secure_sender_worker(
                 packet.len(),
                 send_budget.load(Ordering::Acquire),
             ) {
-                metrics.reject(reason);
+                metrics.reject(reason.metric());
                 break;
             }
             match link.send_forward(frame) {
@@ -1836,7 +1872,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                 size + envelope_overhead,
                 current_budget,
             ) {
-                if reason == "packet:exceeds_path_mtu" {
+                if reason == SendRejection::ExceedsPathMtu {
                     // A TCP super-packet (for example a GSO coalesced write
                     // such as a multi-KB hybrid-KEX reply) can exceed the live
                     // budget while each MSS-sized piece would fit. Split it
@@ -1893,7 +1929,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                         }
                         continue;
                     }
-                    tx_metrics.reject(reason);
+                    tx_metrics.reject(reason.metric());
                     tracing::warn!(exit = %binding.exit, packet_bytes = size, user_ip_capacity = current_budget, "packet exceeds current send budget");
                     // Tell the local stack to shrink its segments instead of
                     // silently dropping every full-size retransmit. This is what
@@ -1922,7 +1958,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
                         }
                     }
                 } else {
-                    tx_metrics.reject(reason);
+                    tx_metrics.reject(reason.metric());
                     tracing::debug!(exit = %binding.exit, packet_bytes = size, user_ip_capacity = current_budget, "packet deferred until circuit lease is ready");
                 }
                 continue;
@@ -4344,8 +4380,8 @@ mod tests {
 mod path_mtu_tests {
     use super::FakeIpMode;
     use super::{
-        CircuitDnsClient, DirectEgress, QueuedSecurePacket, RouteSnapshot, SecureRoute, TunRouter,
-        apply_topology, apply_topology_snapshot, encode_dns_response,
+        CircuitDnsClient, DirectEgress, QueuedSecurePacket, RouteSnapshot, SecureRoute,
+        SendRejection, TunRouter, apply_topology, apply_topology_snapshot, encode_dns_response,
         is_transient_datagram_backpressure, resolve_overlay_dns, run_secure_sender_worker,
         secure_sender_rejection, send_circuit_broken_feedback, source_send_rejection,
         user_packet_fits_current_budget,
@@ -4558,12 +4594,12 @@ mod path_mtu_tests {
     fn source_gate_failure_is_not_reported_as_mtu_failure() {
         assert_eq!(
             source_send_rejection(false, 84, 1460),
-            Some("lease:not_ready")
+            Some(SendRejection::LeaseNotReady)
         );
         assert_eq!(source_send_rejection(true, 84, 1460), None);
         assert_eq!(
             source_send_rejection(true, 1400, 1399),
-            Some("packet:exceeds_path_mtu")
+            Some(SendRejection::ExceedsPathMtu)
         );
     }
 
@@ -4577,11 +4613,11 @@ mod path_mtu_tests {
         budget.store(1399, Ordering::Release);
         assert_eq!(
             secure_sender_rejection(true, 1400, budget.load(Ordering::Acquire)),
-            Some("packet:exceeds_path_mtu")
+            Some(SendRejection::ExceedsPathMtu)
         );
         assert_eq!(
             secure_sender_rejection(false, 1400, budget.load(Ordering::Acquire)),
-            Some("lease:stale_epoch")
+            Some(SendRejection::StaleEpoch)
         );
     }
 

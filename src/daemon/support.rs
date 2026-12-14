@@ -15,7 +15,6 @@ use crate::{
     identity::{NodeDirectory, NodeId},
     status::DaemonState,
 };
-use anyhow::Result;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::{collections::BTreeMap, time::Duration};
@@ -135,14 +134,6 @@ pub(crate) fn wire_paths(
         .collect()
 }
 
-pub(crate) async fn resolve_quic_endpoint(
-    url: &str,
-    dns: &DnsResolver,
-) -> Result<Vec<std::net::SocketAddr>> {
-    let endpoint = crate::config::CarrierEndpoint::parse(url, "endpoint")?;
-    dns.resolve_socket_addrs(&endpoint.address).await
-}
-
 pub(crate) async fn collect_underlay_endpoints(
     c: &Config,
     dns: &DnsResolver,
@@ -150,12 +141,16 @@ pub(crate) async fn collect_underlay_endpoints(
     let endpoints = c
         .peers
         .values()
-        .flat_map(|peer| peer.endpoints.iter().cloned())
+        .flat_map(|peer| {
+            peer.endpoints
+                .iter()
+                .map(|endpoint| endpoint.address.clone())
+        })
         .collect::<Vec<_>>();
     let mut tasks = tokio::task::JoinSet::new();
-    for endpoint in endpoints {
+    for address in endpoints {
         let dns = dns.clone();
-        tasks.spawn(async move { resolve_quic_endpoint(&endpoint, &dns).await });
+        tasks.spawn(async move { dns.resolve_socket_addrs(&address).await });
     }
     let mut result = Vec::new();
     while let Some(resolved) = tasks.join_next().await {
@@ -343,14 +338,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endpoint_resolution_rejects_invalid_schemes_before_dns() {
+    async fn underlay_endpoints_are_empty_without_peers() {
         let config = crate::test_support::minimal_config();
         let runtime = Runtime::new(config.clone()).unwrap();
-        assert!(
-            resolve_quic_endpoint("not-a-carrier://127.0.0.1:1", &runtime.dns)
-                .await
-                .is_err()
-        );
         assert!(
             collect_underlay_endpoints(&config, &runtime.dns)
                 .await

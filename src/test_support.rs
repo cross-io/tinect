@@ -5,7 +5,7 @@ mod netns;
 
 use crate::{
     carrier::{Link, LinkEndpoint, UnderlayOptions},
-    config::{CarrierProtocol, Config, LinkHealthConfig, Peer, TunConfig},
+    config::{CarrierProtocol, Config, LinkHealthConfig, Peer},
     control::ControlMessage,
     identity::{self, NodeDirectory, NodeId},
     link::{LinkError, LinkFuture, LinkHandle},
@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -33,47 +34,22 @@ pub(crate) fn directory(config: &Config) -> Arc<NodeDirectory> {
 
 /// A minimal valid configuration: node `a` with a TUN and no peers.
 pub(crate) fn minimal_config() -> Config {
-    Config {
-        id: "a".into(),
-        accept_connections: true,
-        allow_transit: true,
-        identity_key: None,
-        identity_key_path: Some("unused".into()),
-        listen: "quic://127.0.0.1:1".into(),
-        fake_tcp_reset_key: Default::default(),
-        fwmark: None,
-        managed_routes: true,
-        carrier_interface: None,
-        dns_servers: Default::default(),
-        fake_ip: None,
-        route_sets: Default::default(),
-        nft_healthy_set: None,
-        direct: None,
-        post_up: None,
-        pre_down: None,
-        tun: TunConfig {
-            enabled: true,
-            name: "tinea".into(),
-            addresses: vec!["10.64.0.1/32".parse().unwrap()],
-            mtu: 1280,
-            clamp_mss: true,
-        },
-        runtime: Default::default(),
-        link_health: Default::default(),
-        path_migration: Default::default(),
-        peers: Default::default(),
-        connect_to: Default::default(),
-        repair_rate: 0.0,
-        path_policies: Default::default(),
-        allowed_routes: Default::default(),
-        allowed_local_ports: Default::default(),
-    }
+    config_with("")
 }
 
-/// A peer with `public_key` and every optional setting omitted.
-pub(crate) fn peer(public_key: impl Into<String>) -> Peer {
+/// [`minimal_config`] extended with the top-level YAML `sections`.
+pub(crate) fn config_with(sections: &str) -> Config {
+    let yaml = format!(
+        "id: a\nallow_transit: true\nidentity_key_path: unused\nlisten: quic://127.0.0.1:1\n\
+         tun: {{name: tinea, addresses: [10.64.0.1/32]}}\n{sections}"
+    );
+    Config::parse(&yaml, Path::new(".")).expect("valid test configuration")
+}
+
+/// A peer with the encoded `public_key` and every optional setting omitted.
+pub(crate) fn peer(public_key: impl AsRef<str>) -> Peer {
     Peer {
-        public_key: public_key.into(),
+        public_key: identity::decode_public(public_key.as_ref()).expect("test peer public key"),
         endpoints: Vec::new(),
         upstream_dns: None,
         accept_connections: None,

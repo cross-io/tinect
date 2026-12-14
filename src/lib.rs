@@ -28,6 +28,7 @@ mod priority;
 mod reconcile;
 mod return_path;
 mod route_sets;
+mod secret;
 mod status;
 mod task;
 mod timing;

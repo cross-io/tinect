@@ -109,21 +109,16 @@ async fn up_loaded(
         })
         .await;
     #[cfg(target_os = "linux")]
-    // Contexts keep the `nft_healthy_set` keyword: startup tests assert the
-    // Display contains it, so the inner error text is preserved inline.
-    let mut healthy_set_manager = match c
-        .nft_healthy_set_targets()
-        .map_err(|error| anyhow::anyhow!("resolving nft_healthy_set targets: {error}"))
-        .and_then(|targets| {
-            platform::HealthyRouteSetManager::open(targets)
-                .map_err(|error| anyhow::anyhow!("opening nft_healthy_set manager: {error}"))
-        }) {
-        Ok(manager) => manager,
-        Err(error) => {
-            network_resources.rollback(&supervisor, &c).await;
-            return Err(error);
-        }
-    };
+    let mut healthy_set_manager =
+        match platform::HealthyRouteSetManager::open(c.nft_healthy_set.clone().unwrap_or_default())
+            .map_err(|error| anyhow::anyhow!("opening nft_healthy_set manager: {error}"))
+        {
+            Ok(manager) => manager,
+            Err(error) => {
+                network_resources.rollback(&supervisor, &c).await;
+                return Err(error);
+            }
+        };
     if let Some(bind) = c.runtime.metrics_listen {
         let metrics_state = state.clone();
         let metrics_cancellation = supervisor.token();
@@ -625,7 +620,7 @@ async fn up_loaded(
         }
         tracing::info!(tun = %c.tun.name, "TUN attached; waiting peers and routes reconcile dynamically");
     }
-    tracing::info!(node = %c.id, status_socket = %socket, listen = %c.listen, "daemon started");
+    tracing::info!(node = %c.id, status_socket = %socket, listen = c.listen.map(tracing::field::display), "daemon started");
     shutdown.await;
     // Shutdown must retain cleanup ownership until recovery completes.
     {
@@ -783,7 +778,7 @@ mod tests {
         let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         config.runtime.status_socket = Some(socket_path.display().to_string());
         config
     }
@@ -795,7 +790,7 @@ mod tests {
         let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         config.tun.enabled = false;
         config.runtime.status_socket =
             Some(directory.path().join("daemon.sock").display().to_string());
@@ -810,7 +805,7 @@ mod tests {
         let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         config.tun.enabled = false;
         config.runtime.status_socket =
             Some(directory.path().join("daemon.sock").display().to_string());
@@ -832,7 +827,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_reports_identity_and_listener_errors_before_network_setup() {
+    async fn startup_reports_identity_errors_before_network_setup() {
         let directory = tempfile::tempdir().unwrap();
         let mut invalid_identity = crate::test_support::minimal_config();
         invalid_identity.identity_key = Some("not-a-private-key".into());
@@ -844,18 +839,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(identity_error.to_string().contains("identity"));
-
-        let mut invalid_listener = crate::test_support::minimal_config();
-        invalid_listener.identity_key = Some(identity::encode_secret(&identity::generate()));
-        invalid_listener.identity_key_path = None;
-        invalid_listener.listen = "not-a-carrier://127.0.0.1:1".into();
-        invalid_listener.tun.enabled = false;
-        invalid_listener.runtime.status_socket =
-            Some(directory.path().join("listener.sock").display().to_string());
-        let listener_error = up_loaded(invalid_listener, false, async {})
-            .await
-            .unwrap_err();
-        assert!(listener_error.to_string().contains("not-a-carrier"));
     }
 
     #[tokio::test]
@@ -883,7 +866,7 @@ mod tests {
         let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         config.tun.addresses.clear();
         config.runtime.status_socket =
             Some(directory.path().join("tun.sock").display().to_string());
@@ -911,7 +894,7 @@ mod tests {
         let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
-        config.listen = "quic://127.0.0.1:0".into();
+        config.listen = Some("quic://127.0.0.1:0".parse().unwrap());
         config.managed_routes = false;
         config.tun.name = "tinectcov".into();
         config.runtime.status_socket =
@@ -1060,21 +1043,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn invalid_nft_healthy_set_config_fails_before_network_setup() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut config = identity_config(&directory.path().join("daemon.sock"));
-        config.tun.enabled = false;
-        config.nft_healthy_set = Some(crate::config::NftHealthySetConfig {
-            prefix: Some("missing-separator".into()),
-            ..Default::default()
-        });
-
-        let error = up_loaded(config, false, async {}).await.unwrap_err();
-        assert!(error.to_string().contains("nft_healthy_set"), "{error}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
     async fn privileged_nft_healthy_set_opens_and_releases_with_disabled_tun() {
         let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
@@ -1082,12 +1050,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.enabled = false;
-        config.nft_healthy_set = Some(crate::config::NftHealthySetConfig {
-            prefix: Some("tinectcov:healthy".into()),
-            destroy_set: true,
-            destroy_table: true,
-            ..Default::default()
-        });
+        config.nft_healthy_set = Some(
+            crate::config::NftHealthySetConfig {
+                prefix: Some("tinectcov:healthy".into()),
+                destroy_set: true,
+                destroy_table: true,
+                ..Default::default()
+            }
+            .targets()
+            .unwrap(),
+        );
 
         up_loaded(
             config,
@@ -1520,7 +1492,7 @@ mod tests {
         config_b.id = "b".into();
         config_b.allow_transit = false;
         config_b.identity_key = Some(identity::encode_secret(&key_b));
-        config_b.listen = format!("quic://127.0.0.1:{port_b}");
+        config_b.listen = Some(format!("quic://127.0.0.1:{port_b}").parse().unwrap());
         config_b.tun.name = "tincovlb".into();
         config_b.tun.addresses = vec!["10.64.66.2/32".parse().unwrap()];
         config_b.peers.insert(
@@ -1659,7 +1631,10 @@ mod tests {
 
     fn peer_entry(public_key: String, endpoints: Vec<String>) -> crate::config::Peer {
         crate::config::Peer {
-            endpoints,
+            endpoints: endpoints
+                .iter()
+                .map(|url| crate::config::CarrierEndpoint::parse(url, "endpoint").unwrap())
+                .collect(),
             ..crate::test_support::peer(public_key)
         }
     }
@@ -1769,7 +1744,7 @@ mod tests {
         config_b.id = "b".into();
         config_b.identity_key = Some(identity::encode_secret(&key_b));
         config_b.tun.enabled = false;
-        config_b.listen = format!("quic://127.0.0.1:{port_b}");
+        config_b.listen = Some(format!("quic://127.0.0.1:{port_b}").parse().unwrap());
         config_b.peers.insert(
             "a".into(),
             peer_entry(identity::encode_public(&key_a.verifying_key()), Vec::new()),

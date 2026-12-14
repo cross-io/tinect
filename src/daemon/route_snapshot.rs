@@ -163,26 +163,19 @@ mod tests {
     use crate::topology::Topology;
     use std::{collections::HashMap, sync::Arc};
 
-    fn config_with_exit_route(
-        exit_key: &ed25519_dalek::SigningKey,
-        routes: Vec<crate::config::PeerRoute>,
-    ) -> Config {
-        let mut config = crate::test_support::minimal_config();
+    fn config_with_exit_route(exit_key: &ed25519_dalek::SigningKey, prefixes: &[&str]) -> Config {
+        let routes = prefixes
+            .iter()
+            .map(|prefix| format!("{{ip_cidr: {prefix}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut config = crate::test_support::config_with(&format!(
+            "peers:\n  exit:\n    public_key: {}\n    endpoints: []\n    routes: [{routes}]\n",
+            identity::encode_public(&exit_key.verifying_key())
+        ));
         config.identity_key = Some(identity::encode_secret(&identity::generate()));
         config.identity_key_path = None;
-        config.peers.insert(
-            "exit".into(),
-            crate::config::Peer {
-                routes,
-                ..crate::test_support::peer(identity::encode_public(&exit_key.verifying_key()))
-            },
-        );
         config
-    }
-
-    fn ip_route(prefix: &str) -> crate::config::PeerRoute {
-        // serde fills the crate-private interning fields with their defaults.
-        serde_yaml::from_str(&format!("ip_cidr: {prefix}\npriority: 100")).unwrap()
     }
 
     #[tokio::test]
@@ -202,10 +195,8 @@ mod tests {
     #[tokio::test]
     async fn active_ip_routes_are_bound_with_capacity_evidence_cached_per_link() {
         let pair = link_pair().await;
-        let config = config_with_exit_route(
-            &pair.client_key,
-            vec![ip_route("198.51.100.0/24"), ip_route("198.51.101.0/24")],
-        );
+        let config =
+            config_with_exit_route(&pair.client_key, &["198.51.100.0/24", "198.51.101.0/24"]);
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
@@ -236,22 +227,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_snapshot_skips_bad_peer_keys_and_leases_without_active_circuits() {
+    async fn route_snapshot_skips_route_imports_without_active_circuits() {
         let pair = link_pair().await;
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
 
-        // An undeciperable peer public key cannot name the destination key.
-        let mut bad_key =
-            config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
-        bad_key.peers.get_mut("exit").unwrap().public_key = "not-a-key".into();
-        let snapshot =
-            build_route_snapshot(&bad_key, &directory(&bad_key), &links, &topology, &opens).await;
-        assert_eq!(snapshot.all_bindings().count(), 0);
-
-        // A valid route import with no active lease for the exit is skipped.
-        let config = config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
+        let config = config_with_exit_route(&pair.client_key, &["198.51.100.0/24"]);
         let snapshot =
             build_route_snapshot(&config, &directory(&config), &links, &topology, &opens).await;
         assert_eq!(snapshot.all_bindings().count(), 0);
@@ -260,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn route_snapshot_skips_leases_without_next_hop_or_matching_link() {
         let pair = link_pair().await;
-        let config = config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
+        let config = config_with_exit_route(&pair.client_key, &["198.51.100.0/24"]);
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -304,7 +286,7 @@ mod tests {
         .await;
         let relay = identity::NodeId::of(&relay_key.verifying_key());
         let exit_key = identity::generate();
-        let mut config = config_with_exit_route(&exit_key, vec![ip_route("198.51.100.0/24")]);
+        let mut config = config_with_exit_route(&exit_key, &["198.51.100.0/24"]);
         config.peers.insert(
             "relay".into(),
             crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),

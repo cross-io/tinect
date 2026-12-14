@@ -1,10 +1,9 @@
 use ipnet::IpNet;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use std::net::SocketAddr;
 
 /// A literal IP address of an upstream DNS server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsServer(SocketAddr);
 
 impl DnsServer {
@@ -59,7 +58,7 @@ impl<'de> Deserialize<'de> for DnsServer {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FakeIpConfig {
     pub listen: SocketAddr,

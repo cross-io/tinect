@@ -3,7 +3,7 @@
 use super::{CarrierError, read_bytes, write_bytes};
 use crate::{
     config::Peer,
-    identity::{self, NodeId, encode_public},
+    identity::{self, NodeId},
     physical::PhysicalSession,
     priority::{self, PriorityClass},
     wire::{Reader, Writer},
@@ -95,8 +95,9 @@ pub(super) async fn respond(
     let (hello, nonce) =
         HandshakeFrame::decode_hello(&read_bytes(&mut recv, usize::from(u16::MAX)).await?)
             .map_err(inbound_failure(remote, "reading identity hello"))?;
-    let public_key = encode_public(&hello.public_key);
-    let Some((peer_name, peer)) = peers.iter().find(|(_, peer)| peer.public_key == public_key)
+    let Some((peer_name, peer)) = peers
+        .iter()
+        .find(|(_, peer)| peer.public_key == hello.public_key)
     else {
         return Err(CarrierError::Identity(
             "unknown peer cannot establish a link".into(),

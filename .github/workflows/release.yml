@@ -66,8 +66,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y build-essential bzip2 curl linux-libc-dev musl-tools xz-utils
+          scripts/ci-apt-install.sh build-essential bzip2 curl linux-libc-dev musl-tools xz-utils
 
           workdir="$RUNNER_TEMP/tinect-static-libs"
           prefix="$workdir/native"

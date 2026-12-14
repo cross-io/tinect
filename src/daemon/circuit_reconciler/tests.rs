@@ -444,7 +444,7 @@ async fn removed_destination_worker_exits_before_path_resolution() {
 #[tokio::test]
 async fn renewal_rejects_missing_active_state_peer_and_link() {
     let mut config = crate::test_support::minimal_config();
-    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let links = LinkRegistry::default();
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     let key = identity::generate();
     assert!(!renew_active_circuit_once(&directory(&config), "exit", &links, &opens, &key).await);
@@ -510,8 +510,6 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
             .unwrap(),
     );
     let destination_link = Arc::new(server_task.await.unwrap());
-    source_link.mark_topology_snapshot_received();
-    source_link.mark_topology_snapshot_acknowledged();
 
     let mut config = crate::test_support::minimal_config();
     config.id = "source".into();
@@ -531,8 +529,9 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("destination".into(), source_link.clone());
+        .insert(source_link.clone())
+        .sync
+        .mark_synchronized();
     let circuit_id = crate::circuit::CircuitId([31; 16]);
     runtime.circuits.opens.activate(
         "destination".into(),
@@ -645,8 +644,6 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
             .unwrap(),
     );
     let destination_link = Arc::new(server_task.await.unwrap());
-    source_link.mark_topology_snapshot_received();
-    source_link.mark_topology_snapshot_acknowledged();
 
     let mut config = crate::test_support::minimal_config();
     config.id = "source".into();
@@ -670,8 +667,9 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("destination".into(), source_link.clone());
+        .insert(source_link.clone())
+        .sync
+        .mark_synchronized();
     let resolve_link = source_link.clone();
     let resolve_opens = runtime.circuits.opens.clone();
     let resolve_public = destination_public;
@@ -1067,10 +1065,7 @@ async fn migration_failure_logging_requires_a_started_migration() {
 async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
     let pair = crate::test_support::link_pair().await;
     let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+    runtime.links.insert(pair.server_link.clone());
     let circuit_id = crate::circuit::CircuitId([41; 16]);
     let circuit_key = chacha20poly1305::Key::from([41; 32]);
     runtime.circuits.opens.activate(
@@ -1153,7 +1148,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
 #[tokio::test]
 async fn renewal_without_a_configured_peer_keeps_the_lease() {
     let config = crate::test_support::minimal_config();
-    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let links = LinkRegistry::default();
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     opens.activate(
         "ghost".into(),
@@ -1184,10 +1179,8 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
         &pair.client_key,
         Vec::new(),
     );
-    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-        "client".to_owned(),
-        pair.server_link.clone(),
-    )])));
+    let links = LinkRegistry::default();
+    links.insert(pair.server_link.clone());
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     let circuit_id = crate::circuit::CircuitId([42; 16]);
     opens.activate(
@@ -1226,10 +1219,8 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         directory(&config).local(),
         config.peer_identity("exit").unwrap(),
     ];
-    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-        "client".to_owned(),
-        pair.server_link.clone(),
-    )])));
+    let links = LinkRegistry::default();
+    links.insert(pair.server_link.clone());
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     let base_runtime = Runtime::new(config.clone()).unwrap();
     let supervisor = DaemonSupervisor::default();
@@ -1398,10 +1389,7 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
     );
     let client_public = pair.client_key.verifying_key();
     let runtime = Runtime::new(config).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+    runtime.links.insert(pair.server_link.clone());
     runtime.circuits.opens.activate(
         "exit".into(),
         crate::circuit::CircuitId([45; 16]),
@@ -1529,13 +1517,12 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
     );
     let local = directory(&config).local();
     let exit = config.peer_identity("exit").unwrap();
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     runtime.circuits.opens.activate(
         "exit".into(),
         crate::circuit::CircuitId([13; 16]),
@@ -1593,6 +1580,7 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
     let active_pair = crate::test_support::link_pair().await;
     let candidate_pair = crate::test_support::LinkPairSpec {
         client_key: active_pair.client_key.clone(),
+        client_name: "candidate",
         ..Default::default()
     }
     .connect()
@@ -1603,16 +1591,13 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
     );
     let local = directory(&config).local();
     let exit = config.peer_identity("exit").unwrap();
-    candidate_pair.server_link.mark_topology_snapshot_received();
-    candidate_pair
-        .server_link
-        .mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
-    {
-        let mut links = runtime.links.lock();
-        links.insert("active".into(), active_pair.server_link.clone());
-        links.insert("candidate".into(), candidate_pair.server_link.clone());
-    }
+    runtime.links.insert(active_pair.server_link.clone());
+    runtime
+        .links
+        .insert(candidate_pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     runtime.circuits.opens.activate(
         "exit".into(),
         crate::circuit::CircuitId([14; 16]),
@@ -1658,7 +1643,12 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
 #[tokio::test]
 async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease() {
     let active_pair = crate::test_support::link_pair().await;
-    let candidate_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::LinkPairSpec {
+        client_name: "relay",
+        ..Default::default()
+    }
+    .connect()
+    .await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
         vec![vec!["a", "exit"]],
@@ -1681,20 +1671,17 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
     config.path_migration.deadline_secs = 3;
     config.path_migration.drain_timeout_secs = 1;
 
-    active_pair.server_link.mark_topology_snapshot_received();
-    active_pair
-        .server_link
-        .mark_topology_snapshot_acknowledged();
-    candidate_pair.server_link.mark_topology_snapshot_received();
-    candidate_pair
-        .server_link
-        .mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
-    {
-        let mut links = runtime.links.lock();
-        links.insert("active".into(), active_pair.server_link.clone());
-        links.insert("candidate".into(), candidate_pair.server_link.clone());
-    }
+    runtime
+        .links
+        .insert(active_pair.server_link.clone())
+        .sync
+        .mark_synchronized();
+    runtime
+        .links
+        .insert(candidate_pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     runtime
         .topology
         .write()
@@ -1727,12 +1714,14 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .opens
         .active_for_destination("exit")
         .unwrap();
-    let resolution = resolve_destination(
-        runtime.config.as_ref(),
-        &directory(runtime.config.as_ref()),
+    let resolution = ResolutionView {
+        config: runtime.config.as_ref(),
+        directory: &directory(runtime.config.as_ref()),
+        links: &runtime.links,
+        topology: &runtime.topology,
+    }
+    .resolve_destination(
         "exit",
-        &runtime.links,
-        &runtime.topology,
         Some(&active),
         runtime.circuits.opens.config_generation(),
         runtime.topology.read().await.generation(),
@@ -1857,8 +1846,7 @@ async fn reconciler_worker_reconciles_on_active_generation_changes() {
         Arc::new(identity::generate()),
         crate::test_support::directory(&runtime.config),
         supervisor.clone(),
-    )
-    .await;
+    );
     // A Link/lease lifecycle event must wake the idle reconciler, which
     // then spawns the per-destination OPEN worker. Keep poking until the
     // worker observes a generation change: a notify_waiters that lands
@@ -1887,13 +1875,12 @@ async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -1922,13 +1909,12 @@ async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -1973,13 +1959,12 @@ async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
     let context = reconcile_context(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -2194,7 +2179,12 @@ async fn migration_harness(
     drain_timeout_secs: u64,
 ) -> MigrationHarness {
     let active_pair = crate::test_support::link_pair().await;
-    let candidate_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::LinkPairSpec {
+        client_name: "relay",
+        ..Default::default()
+    }
+    .connect()
+    .await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
         exit_paths,
@@ -2208,24 +2198,21 @@ async fn migration_harness(
     config.path_migration.readiness_stability_secs = readiness_stability_secs;
     config.path_migration.deadline_secs = deadline_secs;
     config.path_migration.drain_timeout_secs = drain_timeout_secs;
-    active_pair.server_link.mark_topology_snapshot_received();
-    active_pair
-        .server_link
-        .mark_topology_snapshot_acknowledged();
-    candidate_pair.server_link.mark_topology_snapshot_received();
-    candidate_pair
-        .server_link
-        .mark_topology_snapshot_acknowledged();
     let relay_identity = identity::NodeId::of(&candidate_pair.client_key.verifying_key());
     let exit_identity = config.peer_identity("exit").unwrap();
     let exit_public = config.peers["exit"].public_key;
     let local_identity = directory(&config).local();
     let runtime = Runtime::new(config).unwrap();
-    {
-        let mut links = runtime.links.lock();
-        links.insert("active".into(), active_pair.server_link.clone());
-        links.insert("candidate".into(), candidate_pair.server_link.clone());
-    }
+    runtime
+        .links
+        .insert(active_pair.server_link.clone())
+        .sync
+        .mark_synchronized();
+    runtime
+        .links
+        .insert(candidate_pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     MigrationHarness {
         active_pair,
         candidate_pair,
@@ -2287,12 +2274,14 @@ async fn begin_relay_migration(
     marker: u8,
 ) -> crate::circuit::lease::ActiveCircuit {
     let active = activate_direct_circuit(harness, marker);
-    let resolution = resolve_destination(
-        harness.runtime.config.as_ref(),
-        &directory(harness.runtime.config.as_ref()),
+    let resolution = ResolutionView {
+        config: harness.runtime.config.as_ref(),
+        directory: &directory(harness.runtime.config.as_ref()),
+        links: &harness.runtime.links,
+        topology: &harness.runtime.topology,
+    }
+    .resolve_destination(
         "exit",
-        &harness.runtime.links,
-        &harness.runtime.topology,
         Some(&active),
         harness.runtime.circuits.opens.config_generation(),
         harness.runtime.topology.read().await.generation(),
@@ -2340,10 +2329,7 @@ async fn shutdown_harness(harness: &MigrationHarness, supervisor: &DaemonSupervi
 async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
     let pair = crate::test_support::link_pair().await;
     let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+    runtime.links.insert(pair.server_link.clone());
     let circuit_id = crate::circuit::CircuitId([51; 16]);
     runtime.circuits.opens.activate(
         "exit".into(),
@@ -2399,10 +2385,8 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
         directory(&config).local(),
         config.peer_identity("exit").unwrap(),
     ];
-    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-        "client".to_owned(),
-        pair.server_link.clone(),
-    )])));
+    let links = LinkRegistry::default();
+    links.insert(pair.server_link.clone());
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     opens.activate(
         "exit".into(),
@@ -2485,10 +2469,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         config.peer_identity("exit").unwrap(),
     ];
     let runtime = Runtime::new(config).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+    runtime.links.insert(pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key;
     let server_instance = pair.server_link.instance();
     runtime.circuits.opens.activate(
@@ -2593,10 +2574,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         config.peer_identity("exit").unwrap(),
     ];
     let runtime = Runtime::new(config).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+    runtime.links.insert(pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key;
     let server_instance = pair.server_link.instance();
     runtime.circuits.opens.activate(
@@ -2673,13 +2651,12 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
         vec![vec!["a", "exit"]],
     );
     config.path_migration.drain_timeout_secs = 0;
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let exit_public = runtime.config.peers["exit"].public_key;
     let opens = runtime.circuits.opens.clone();
     let client_driver = spawn_client_ack_driver(&pair);
@@ -2737,13 +2714,12 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let exit_public = runtime.config.peers["exit"].public_key;
     let opens = runtime.circuits.opens.clone();
     let client_driver = spawn_client_ack_driver(&pair);
@@ -2822,13 +2798,12 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let exit_public = runtime.config.peers["exit"].public_key;
     let opens = runtime.circuits.opens.clone();
     // Hold a pending attempt so the worker cannot publish its own OPEN.
@@ -3292,13 +3267,12 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let exit_public = runtime.config.peers["exit"].public_key;
     let opens = runtime.circuits.opens.clone();
     let client_driver = spawn_client_ack_driver(&pair);
@@ -3311,7 +3285,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
     // Removing the first hop from the registry leaves no ready candidate;
     // the committed worker resets its migration readiness tracking and the
     // next renewal withdraws the unprovable lease.
-    runtime.links.lock().remove("client");
+    runtime.links.remove(&pair.server_link);
     opens.request_reconcile();
     let mut revoked = false;
     for _ in 0..60 {
@@ -3344,13 +3318,12 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
         &pair.client_key,
         vec![vec!["a", "exit"]],
     );
-    pair.server_link.mark_topology_snapshot_received();
-    pair.server_link.mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
-        .lock()
-        .insert("client".into(), pair.server_link.clone());
+        .insert(pair.server_link.clone())
+        .sync
+        .mark_synchronized();
     let exit_public = runtime.config.peers["exit"].public_key;
     let replacement_path = vec![
         directory(&runtime.config).local(),
@@ -3671,7 +3644,7 @@ async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
         .opens
         .active_for_destination("exit")
         .unwrap();
-    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let links = LinkRegistry::default();
     let supervisor = DaemonSupervisor::default();
     hard_revoke_active_circuit(
         &runtime.circuits,
@@ -3767,18 +3740,15 @@ async fn migration_status_and_failure_logging_update_the_local_snapshot() {
 #[tokio::test]
 async fn candidate_resolution_without_a_candidate_preserves_unavailable_state() {
     let config = crate::test_support::minimal_config();
-    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let links = LinkRegistry::default();
     let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-    let resolution = resolve_destination(
-        &config,
-        &directory(&config),
-        "missing",
-        &links,
-        &topology,
-        None,
-        0,
-        0,
-    )
+    let resolution = ResolutionView {
+        config: &config,
+        directory: &directory(&config),
+        links: &links,
+        topology: &topology,
+    }
+    .resolve_destination("missing", None, 0, 0)
     .await;
     let desired = desired_resolution_for_candidate(&resolution, None);
     assert!(matches!(

@@ -22,9 +22,8 @@ pub(crate) async fn active_path_proof_valid_until(
 ) -> Option<u64> {
     let first_hop = active.path.get(1)?;
     let first_link_valid = links
-        .lock()
-        .values()
-        .any(|link| link.instance() == active.link_instance && link.peer_identity == *first_hop);
+        .by_instance(active.link_instance)
+        .is_some_and(|link| link.peer_identity == *first_hop);
     if !first_link_valid {
         return None;
     }
@@ -77,120 +76,123 @@ pub(crate) struct DestinationResolution {
     pub desired: crate::reconcile::DesiredResolution,
 }
 
-/// Resolve every ready candidate once, including the exact Link instance,
-/// proof expiry and capacity vector used by OPEN and route publication.
-/// Consumers must not independently reconstruct these facts from raw paths.
-async fn resolve_candidates(
-    c: &Config,
-    directory: &NodeDirectory,
-    destination: &str,
-    links: &LinkRegistry,
-    topology: &SharedTopology,
-) -> Vec<ResolvedCandidate> {
-    let paths = resolve_paths(c, directory, destination, topology).await;
-    let connected = links.lock().values().cloned().collect::<Vec<_>>();
-    let mut candidates = Vec::new();
-    for (candidate_rank, path) in paths.into_iter().enumerate() {
-        let Some(next_hop) = path.get(1) else {
-            continue;
-        };
-        let Some(link) = connected
-            .iter()
-            .find(|link| link.peer_identity == *next_hop && link.topology_ready())
-            .cloned()
-        else {
-            continue;
-        };
-        let Some(evidence) = path_evidence(&path, &link, topology).await else {
-            continue;
-        };
-        let Some(proof_valid_until) = evidence.proof_valid_until else {
-            continue;
-        };
-        let capacity_vector = evidence.capacity_vector;
-        let Some(verified_inner_mtu) = capacity_vector.capacity() else {
-            continue;
-        };
-        if verified_inner_mtu > 0 {
-            candidates.push(ResolvedCandidate {
-                path: crate::reconcile::ResolvedPath {
-                    destination: destination.to_owned(),
-                    ordered_path: path,
-                    first_hop_link_instance: link.instance(),
-                    candidate_rank,
-                    verified_inner_mtu,
-                    capacity_vector,
-                    proof_valid_until,
-                },
-                link,
-            });
-        }
-    }
-    candidates
+/// The point-in-time configuration, Link and topology view one resolution
+/// observes.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolutionView<'a> {
+    pub config: &'a Config,
+    pub directory: &'a NodeDirectory,
+    pub links: &'a LinkRegistry,
+    pub topology: &'a SharedTopology,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_destination(
-    c: &Config,
-    directory: &NodeDirectory,
-    destination: &str,
-    links: &LinkRegistry,
-    topology: &SharedTopology,
-    active: Option<&crate::circuit::lease::ActiveCircuit>,
-    config_generation: u64,
-    resolution_generation: u64,
-) -> DestinationResolution {
-    let candidates = resolve_candidates(c, directory, destination, links, topology).await;
-    let preferred = candidates.first().cloned();
-    let desired = if let Some(candidate) = preferred.as_ref() {
-        crate::reconcile::DesiredResolution {
-            generation: resolution_generation,
-            config_generation,
-            path: Some(candidate.path.clone()),
-            availability: crate::reconcile::Availability::Ready,
-            resolved_at: std::time::SystemTime::now(),
+impl ResolutionView<'_> {
+    /// Resolve every ready candidate once, including the exact Link instance,
+    /// proof expiry and capacity vector used by OPEN and route publication.
+    /// Consumers must not independently reconstruct these facts from raw
+    /// paths.
+    async fn resolve_candidates(&self, destination: &str) -> Vec<ResolvedCandidate> {
+        let paths = resolve_paths(self.config, self.directory, destination, self.topology).await;
+        let connected = self.links.entries();
+        let mut candidates = Vec::new();
+        for (candidate_rank, path) in paths.into_iter().enumerate() {
+            let Some(next_hop) = path.get(1) else {
+                continue;
+            };
+            let Some(link) = connected
+                .iter()
+                .find(|entry| entry.link.peer_identity == *next_hop && entry.sync.is_ready())
+                .map(|entry| entry.link.clone())
+            else {
+                continue;
+            };
+            let Some(evidence) = path_evidence(&path, &link, self.topology).await else {
+                continue;
+            };
+            let Some(proof_valid_until) = evidence.proof_valid_until else {
+                continue;
+            };
+            let capacity_vector = evidence.capacity_vector;
+            let Some(verified_inner_mtu) = capacity_vector.capacity() else {
+                continue;
+            };
+            if verified_inner_mtu > 0 {
+                candidates.push(ResolvedCandidate {
+                    path: crate::reconcile::ResolvedPath {
+                        destination: destination.to_owned(),
+                        ordered_path: path,
+                        first_hop_link_instance: link.instance(),
+                        candidate_rank,
+                        verified_inner_mtu,
+                        capacity_vector,
+                        proof_valid_until,
+                    },
+                    link,
+                });
+            }
         }
-    } else if let Some(active) = active {
-        if let Some(proof_valid_until) =
-            active_path_proof_valid_until(active, links, topology).await
-        {
+        candidates
+    }
+
+    pub(crate) async fn resolve_destination(
+        &self,
+        destination: &str,
+        active: Option<&crate::circuit::lease::ActiveCircuit>,
+        config_generation: u64,
+        resolution_generation: u64,
+    ) -> DestinationResolution {
+        let candidates = self.resolve_candidates(destination).await;
+        let preferred = candidates.first().cloned();
+        let desired = if let Some(candidate) = preferred.as_ref() {
             crate::reconcile::DesiredResolution {
                 generation: resolution_generation,
                 config_generation,
-                path: Some(resolved_active_path(destination, active, proof_valid_until)),
-                availability: crate::reconcile::Availability::ProofStale {
-                    valid_until: proof_valid_until,
-                },
+                path: Some(candidate.path.clone()),
+                availability: crate::reconcile::Availability::Ready,
                 resolved_at: std::time::SystemTime::now(),
+            }
+        } else if let Some(active) = active {
+            if let Some(proof_valid_until) =
+                active_path_proof_valid_until(active, self.links, self.topology).await
+            {
+                crate::reconcile::DesiredResolution {
+                    generation: resolution_generation,
+                    config_generation,
+                    path: Some(resolved_active_path(destination, active, proof_valid_until)),
+                    availability: crate::reconcile::Availability::ProofStale {
+                        valid_until: proof_valid_until,
+                    },
+                    resolved_at: std::time::SystemTime::now(),
+                }
+            } else {
+                crate::reconcile::DesiredResolution {
+                    generation: resolution_generation,
+                    config_generation,
+                    path: None,
+                    availability: crate::reconcile::Availability::HardRevoked {
+                        generation: resolution_generation,
+                        reason: "active path proof expired or was removed".into(),
+                    },
+                    resolved_at: std::time::SystemTime::now(),
+                }
             }
         } else {
             crate::reconcile::DesiredResolution {
                 generation: resolution_generation,
                 config_generation,
                 path: None,
-                availability: crate::reconcile::Availability::HardRevoked {
-                    generation: resolution_generation,
-                    reason: "active path proof expired or was removed".into(),
+                availability: crate::reconcile::Availability::TemporarilyUnavailable {
+                    reason: "no ready candidate".into(),
+                    retry_at: unix_now().saturating_add(1),
                 },
                 resolved_at: std::time::SystemTime::now(),
             }
+        };
+        DestinationResolution {
+            candidates,
+            preferred,
+            desired,
         }
-    } else {
-        crate::reconcile::DesiredResolution {
-            generation: resolution_generation,
-            config_generation,
-            path: None,
-            availability: crate::reconcile::Availability::TemporarilyUnavailable {
-                reason: "no ready candidate".into(),
-                retry_at: unix_now().saturating_add(1),
-            },
-            resolved_at: std::time::SystemTime::now(),
-        }
-    };
-    DestinationResolution {
-        candidates,
-        preferred,
-        desired,
     }
 }
 
@@ -202,7 +204,6 @@ pub(crate) mod tests {
     use crate::test_support::{directory, link_pair, node};
     use crate::topology::Topology;
     use ed25519_dalek::SigningKey;
-    use std::collections::HashMap;
 
     pub(crate) fn active_circuit(
         path: Vec<NodeId>,
@@ -286,18 +287,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn empty_resolution_is_temporarily_unavailable_without_an_active_lease() {
         let config = crate::test_support::minimal_config();
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let result = resolve_destination(
-            &config,
-            &directory(&config),
-            "missing",
-            &links,
-            &topology,
-            None,
-            4,
-            9,
-        )
+        let result = ResolutionView {
+            config: &config,
+            directory: &directory(&config),
+            links: &links,
+            topology: &topology,
+        }
+        .resolve_destination("missing", None, 4, 9)
         .await;
         assert!(result.candidates.is_empty());
         assert!(result.preferred.is_none());
@@ -313,10 +311,8 @@ pub(crate) mod tests {
         let config = config_with_client_peer(&pair.client_key, Vec::new());
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
 
         let active = active_circuit(vec![local, exit], pair.server_link.instance());
@@ -364,18 +360,15 @@ pub(crate) mod tests {
             "relay".into(),
             crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),
         );
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let result = resolve_destination(
-            &config,
-            &directory(&config),
-            "exit",
-            &links,
-            &topology,
-            None,
-            1,
-            1,
-        )
+        let result = ResolutionView {
+            config: &config,
+            directory: &directory(&config),
+            links: &links,
+            topology: &topology,
+        }
+        .resolve_destination("exit", None, 1, 1)
         .await;
         // The manual path resolves to [local, relay, exit], but no registered
         // Link serves the relay first hop, so no candidate can be built.
@@ -406,23 +399,19 @@ pub(crate) mod tests {
         // topology carries no relay -> exit advertisement, so path_evidence
         // fails and the candidate is skipped.
         assert_eq!(pair.server_link.peer_identity, relay);
-        pair.server_link.mark_topology_snapshot_received();
-        pair.server_link.mark_topology_snapshot_acknowledged();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links
+            .insert(pair.server_link.clone())
+            .sync
+            .mark_synchronized();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let result = resolve_destination(
-            &config,
-            &directory(&config),
-            "exit",
-            &links,
-            &topology,
-            None,
-            1,
-            1,
-        )
+        let result = ResolutionView {
+            config: &config,
+            directory: &directory(&config),
+            links: &links,
+            topology: &topology,
+        }
+        .resolve_destination("exit", None, 1, 1)
         .await;
         assert!(result.candidates.is_empty());
     }
@@ -433,22 +422,17 @@ pub(crate) mod tests {
         let config = config_with_client_peer(&pair.client_key, Vec::new());
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let active = active_circuit(vec![local, exit], pair.server_link.instance());
-        let resolution = resolve_destination(
-            &config,
-            &directory(&config),
-            "exit",
-            &links,
-            &topology,
-            Some(&active),
-            3,
-            7,
-        )
+        let resolution = ResolutionView {
+            config: &config,
+            directory: &directory(&config),
+            links: &links,
+            topology: &topology,
+        }
+        .resolve_destination("exit", Some(&active), 3, 7)
         .await;
         assert!(resolution.candidates.is_empty());
         assert!(matches!(

@@ -27,7 +27,7 @@ pub(crate) fn spawn_capacity_event_listener(
     supervisor: DaemonSupervisor,
 ) {
     let mut events = link.subscribe_capacity_changed();
-    supervisor.spawn_background(async move {
+    supervisor.spawn_until_cancelled(async move {
         loop {
             match events.recv().await {
                 Ok(event) => {
@@ -59,9 +59,9 @@ pub(crate) fn spawn_capacity_event_listener(
 /// bounded single-consumer queue.
 pub(crate) fn spawn_physical_dispatcher(link: Arc<carrier::Link>, supervisor: DaemonSupervisor) {
     for worker in link.take_workers() {
-        supervisor.spawn_background(worker);
+        supervisor.spawn_until_cancelled(worker);
     }
-    supervisor.spawn_background(async move {
+    supervisor.spawn_until_cancelled(async move {
         loop {
             match link.recv_physical().await {
                 Ok(payload) => {
@@ -85,7 +85,7 @@ pub(crate) fn spawn_relay_worker(
     supervisor: DaemonSupervisor,
 ) {
     let feedback_supervisor = supervisor.clone();
-    supervisor.spawn_background(async move {
+    supervisor.spawn_until_cancelled(async move {
         let Some(mut receiver) = link.take_forward_receiver().await else {
             tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, "relay Forward receiver was already claimed");
             return;

@@ -55,7 +55,7 @@ pub(crate) async fn renew_active_circuit_once(
     let Some(destination_key) = directory.peer_key(destination) else {
         return false;
     };
-    let Some(link) = registered_link_by_instance(links, active.link_instance) else {
+    let Some(link) = links.by_instance(active.link_instance) else {
         circuit_opens.deactivate(destination, active.circuit_id);
         return false;
     };
@@ -77,7 +77,7 @@ pub(crate) async fn renew_active_circuit_once(
             link.lifecycle_token(),
         );
         let renew = ControlMessage::circuit_renew(key, active.circuit_id, counter);
-        let send_result = send_control_with_admission_retry(link.as_ref(), &renew).await;
+        let send_result = send_control_retrying(link.as_ref(), &renew, &ADMISSION_RETRY).await;
         let result = match send_result {
             Ok(()) => tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await,
             Err(error) => {
@@ -85,8 +85,7 @@ pub(crate) async fn renew_active_circuit_once(
                 if is_local_control_admission(&error)
                     && attempt + 1 < CONTROL_ADMISSION_RETRY_ATTEMPTS
                 {
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)))
-                        .await;
+                    tokio::time::sleep(admission_backoff(attempt)).await;
                     continue;
                 }
                 break;
@@ -109,7 +108,7 @@ pub(crate) async fn renew_active_circuit_once(
         }
         circuit_opens.clear(active.link_instance, active.circuit_id);
         if retryable_local_admission && attempt + 1 < CONTROL_ADMISSION_RETRY_ATTEMPTS {
-            tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1))).await;
+            tokio::time::sleep(admission_backoff(attempt)).await;
             continue;
         }
         break;

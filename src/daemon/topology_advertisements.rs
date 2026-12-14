@@ -2,6 +2,7 @@ use super::support::{link_inner_mtu, physical_idle_deadline, unix_now};
 use crate::{
     config::Config,
     control::ControlMessage,
+    daemon::runtime::{LinkRegistry, RegisteredLink},
     identity::NodeId,
     physical::PhysicalPayload,
     status::DaemonState,
@@ -10,10 +11,10 @@ use crate::{
 };
 use std::sync::Arc;
 
-pub(crate) async fn start_topology_advertisements(
+pub(crate) fn start_topology_advertisements(
     config: &Config,
     key: &Arc<ed25519_dalek::SigningKey>,
-    links: crate::daemon::runtime::LinkRegistry,
+    links: LinkRegistry,
     topology: Arc<tokio::sync::RwLock<Topology>>,
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     supervisor: DaemonSupervisor,
@@ -22,19 +23,14 @@ pub(crate) async fn start_topology_advertisements(
     let key = key.clone();
     let node = config.clone();
     let keepalive_supervisor = supervisor.clone();
-    supervisor
-        .spawn(async move {
+    supervisor.spawn_until_cancelled(async move {
             let mut sequence = 0_u64;
             let keepalive = std::time::Duration::from_secs(node.link_health.keepalive_secs);
             let mut interval = tokio::time::interval(keepalive);
             loop {
                 interval.tick().await;
                 sequence = sequence.wrapping_add(1);
-                let peers = links
-                    .lock()
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let peers = links.entries();
                 let advertisement = LinkStateAdvertisement::new(
                     node_identity,
                     &key,
@@ -42,7 +38,7 @@ pub(crate) async fn start_topology_advertisements(
                     unix_now() + crate::timing::active().topology_advertisement_ttl_secs,
                     peers
                         .iter()
-                        .map(|link| LinkMetric {
+                        .map(|RegisteredLink { link, .. }| LinkMetric {
                             node: link.peer_identity,
                             cost: 1,
                             inner_mtu: link_inner_mtu(link),
@@ -58,16 +54,15 @@ pub(crate) async fn start_topology_advertisements(
                 };
                 if let Some(error) = admission_error {
                     tracing::error!(%error, "local topology advertisement exceeded database capacity");
-                    for link in &peers {
-                        link.mark_topology_unsynchronized();
+                    for RegisteredLink { link, sync } in &peers {
+                        sync.mark_unsynchronized();
                         link.close("local topology capacity exhausted");
                     }
                     continue;
                 }
                 let idle_timeout =
                     std::time::Duration::from_secs(node.link_health.idle_timeout_secs);
-                for link in &peers {
-                    let link = link.clone();
+                for RegisteredLink { link, sync } in peers {
                     let advertisement = advertisement.clone();
                     keepalive_supervisor.spawn_background(async move {
                         if link.tx_idle_for() >= keepalive
@@ -81,9 +76,9 @@ pub(crate) async fn start_topology_advertisements(
                             link.close("physical payload idle timeout");
                             return;
                         }
-                        if !link.queue_topology_deltas(vec![advertisement]).await {
+                        if !sync.queue_deltas(vec![advertisement]).await {
                             tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, "reliable topology Delta outbox is full");
-                            link.mark_topology_unsynchronized();
+                            sync.mark_unsynchronized();
                             link.close("reliable topology Delta outbox full");
                         }
                     });
@@ -92,8 +87,7 @@ pub(crate) async fn start_topology_advertisements(
                 status.status.topology_nodes = nodes;
                 status.status.topology_generation = generation;
             }
-        })
-        .await;
+        });
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -101,13 +95,12 @@ pub(crate) async fn start_topology_advertisements(
 mod tests {
     use super::*;
     use crate::{identity, observability::Observability};
-    use std::collections::HashMap;
 
     #[tokio::test]
     async fn advertisement_worker_publishes_an_empty_local_snapshot() {
         let config = crate::test_support::minimal_config();
         let key = Arc::new(identity::generate());
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
@@ -121,8 +114,7 @@ mod tests {
             topology,
             state.clone(),
             supervisor.clone(),
-        )
-        .await;
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         let state = state.read().await;
@@ -144,10 +136,8 @@ mod tests {
         config.link_health.keepalive_secs = 1;
         config.link_health.idle_timeout_secs = 5;
         let key = Arc::new(identity::generate());
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".into(),
-            link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        let sync = links.insert(link.clone()).sync;
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
@@ -160,11 +150,10 @@ mod tests {
             topology,
             state.clone(),
             supervisor.clone(),
-        )
-        .await;
+        );
         tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
         assert_eq!(state.read().await.status.topology_nodes, 1);
-        assert_eq!(link.take_topology_deltas().await.len(), 1);
+        assert_eq!(sync.take_deltas().await.len(), 1);
 
         link.close("test complete");
         pair.client_endpoint.close(0u32.into(), b"test complete");

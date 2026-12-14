@@ -8,6 +8,7 @@ pub(crate) async fn open_configured_circuit(
     let directory = context.directory.as_ref();
     let links = &context.links;
     let topology = &context.topology;
+    let resolution_view = context.resolution_view();
     let state = &context.state;
     let circuit_opens = &context.circuits.opens;
     let sessions = &context.circuits.sessions;
@@ -56,17 +57,14 @@ pub(crate) async fn open_configured_circuit(
             last_topology_generation = Some(resolution_generation);
         }
         candidate_failures.retain(|_, failure| failure.retry_at > Instant::now());
-        let resolution = resolve_destination(
-            c,
-            directory,
-            destination,
-            links,
-            topology,
-            active.as_ref(),
-            circuit_opens.config_generation(),
-            resolution_generation,
-        )
-        .await;
+        let resolution = resolution_view
+            .resolve_destination(
+                destination,
+                active.as_ref(),
+                circuit_opens.config_generation(),
+                resolution_generation,
+            )
+            .await;
         // A ready topology proof does not guarantee that OPEN can traverse
         // the complete path. During initial establishment, try the next
         // candidate after a runtime failure. Once an active lease exists, the
@@ -213,7 +211,7 @@ pub(crate) async fn open_configured_circuit(
             );
             let open_message = ControlMessage::Open(request.clone());
             if let Err(error) =
-                send_control_with_admission_retry(link.as_ref(), &open_message).await
+                send_control_retrying(link.as_ref(), &open_message, &ADMISSION_RETRY).await
             {
                 circuit_opens.clear(link.instance(), request.circuit_id);
                 circuit_opens.cancel_attempt(&attempt);
@@ -328,7 +326,7 @@ pub(crate) async fn open_configured_circuit(
                             c.path_migration.drain_timeout_secs,
                         ))
                         .await;
-                        let old_link = registered_link_by_instance(links, old.link_instance);
+                        let old_link = links.by_instance(old.link_instance);
                         if let Some(old_link) = old_link {
                             let close = ControlMessage::circuit_close(&key, old.circuit_id, 1, 1);
                             match tokio::time::timeout(
@@ -432,17 +430,14 @@ pub(crate) async fn open_configured_circuit(
                         topology_notified.as_mut().enable();
                         let active = circuit_opens.active_for_destination(destination);
                         let resolution_generation = topology.read().await.generation();
-                        let resolution = resolve_destination(
-                            c,
-                            directory,
-                            destination,
-                            links,
-                            topology,
-                            active.as_ref(),
-                            circuit_opens.config_generation(),
-                            resolution_generation,
-                        )
-                        .await;
+                        let resolution = resolution_view
+                            .resolve_destination(
+                                destination,
+                                active.as_ref(),
+                                circuit_opens.config_generation(),
+                                resolution_generation,
+                            )
+                            .await;
                         if last_topology_generation != Some(resolution_generation) {
                             candidate_failures.clear();
                             last_topology_generation = Some(resolution_generation);

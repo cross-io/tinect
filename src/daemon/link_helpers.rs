@@ -1,13 +1,5 @@
-use super::support::mark_current_link;
-use crate::{
-    carrier,
-    config::LinkHealthConfig,
-    daemon::runtime::{LinkRegistry, SharedDaemonState},
-};
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-};
+use crate::config::LinkHealthConfig;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub(crate) fn outbound_bind_address(listener: SocketAddr, remote: SocketAddr) -> SocketAddr {
     if remote.is_ipv4() {
@@ -97,71 +89,11 @@ pub(crate) fn outbound_attempt_timeout(_health: &LinkHealthConfig) -> std::time:
     std::time::Duration::from_secs(5)
 }
 
-/// Install one authenticated QUIC Link per peer. A newly authenticated Link
-/// always supersedes the registered instance. This is deliberate: after a
-/// peer crash its old QUIC connection can remain idle until its timeout, and
-/// retaining it merely because its random LinkId sorts first would reject the
-/// peer's recovery connection. The displaced connection is closed after
-/// releasing the registry lock; its instance-scoped cleanup cannot affect the
-/// replacement.
-pub(crate) async fn register_link(links: &LinkRegistry, candidate: Arc<carrier::Link>) -> bool {
-    let replaced = {
-        let mut registered = links.lock();
-        match registered.get(&candidate.peer) {
-            Some(current) => {
-                let previous = current.clone();
-                registered.insert(candidate.peer.clone(), candidate);
-                Some(previous)
-            }
-            None => {
-                registered.insert(candidate.peer.clone(), candidate);
-                None
-            }
-        }
-    };
-    if let Some(link) = replaced {
-        link.close("superseded QUIC link");
-    }
-    true
-}
-
-pub(crate) async fn remove_link_if_current(
-    links: &LinkRegistry,
-    state: &SharedDaemonState,
-    peer: &str,
-    instance: u64,
-    opens: &crate::circuit::lease::CircuitOpenManager,
-) {
-    let removed = {
-        let mut registered = links.lock();
-        if registered
-            .get(peer)
-            .is_some_and(|current| current.instance() == instance)
-        {
-            registered.remove(peer);
-            true
-        } else {
-            false
-        }
-    };
-    if removed {
-        mark_current_link(
-            state,
-            links,
-            peer,
-            instance,
-            false,
-            Some("QUIC connection closed".into()),
-            opens,
-        )
-        .await;
-    }
-}
-
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::carrier;
 
     #[test]
     fn reconnect_delay_is_bounded_exponential_backoff() {

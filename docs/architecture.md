@@ -81,22 +81,30 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   configuration checks, and read-only management-socket queries, and hands `up` to the daemon.
   `main.rs` only calls `cli::run`.
 - `task`: Low-level task ownership shared by every layer. `DaemonSupervisor` cancels, joins, and
-  enforces shutdown deadlines for top-level tasks.
+  enforces shutdown deadlines for top-level tasks. A loop without cleanup is registered with
+  `spawn_until_cancelled` and stops at cancellation; a cooperative worker observes the token itself
+  and gets a short cleanup grace.
   `TaskGroup` is used only by services with multiple long-lived subtasks; it currently
   manages the FakeIP DNS listener. Services that already use a `JoinSet` are not wrapped again.
 - `daemon`: Composes and supervises the application. `daemon::runtime::Runtime` owns
   configuration, the DNS resolver, Link registry, topology, status and observation handles, and
   `CircuitRuntime`. `CircuitRuntime` is a facade; it does not merge internal managers, locks, or
   packet-processing paths.
+  `LinkRegistry` holds the current Link of each peer; a newly authenticated Link supersedes and
+  closes the registered one. Each entry carries the Link epoch's `TopologySyncSession`, the
+  RFC-0016 readiness flags and Delta outbox, so a replacement Link always starts unsynchronized and
+  the carrier keeps no topology state. Each Link's control handler owns its teardown: once the
+  control stream stops it releases the Link's circuit state through `CircuitRuntime::release_link`
+  and removes the Link from the registry only while it is still current.
   `NetworkResources` retains the TUN handle until all workers stop, tracks residual route deletion
   and predecessor-restoration work, and collects detached operation results when the logical worker
   is cancelled. Partial route operations update the shared token before logical reconciliation
   commits, preserving kernel route flags and never replaying completed rollback debt. Failed cleanup
   retains its owner and TUN and retries with bounded backoff until recovery succeeds, rather than
   dropping the ledger on daemon exit. The status listener binds before network setup, uses a
-  nonblocking liveness probe, and uses a device/inode ownership guard. The application still holds Router,
-  FakeIP runtime, and network resources separately after startup, so runtime ownership is not yet
-  fully unified.
+  nonblocking liveness probe, and uses a device/inode ownership guard. `application::RunningDaemon`
+  owns the supervisor, the runtime and the `NetworkResources` ledger; startup records each
+  resource there as it is acquired, so a startup failure and a normal stop share one teardown.
 - `status`, `observability`: Provide bounded PCAP capture, status snapshots, the Unix management
   socket, loopback metrics, and counters. They do not make routing or admission decisions.
 - `crates/tinect-fake-tcp`: Implements Fake-TCP packet encapsulation without I/O. It provides a
@@ -165,9 +173,10 @@ to cover the situation. Instantaneous Renew failure will not interrupt the activ
    configuration authorization change, `CircuitBroken` or lease expiry must revoke local sending
    qualifications, and renewal/lease will take care of the situation when feedback is lost.
 5. The stopping sequence is to close the registered Link, cancel and wait for the daemon
-   top-level task, and then clean up the network resources and status socket according to the
-   actual ownership of `NetworkResources`; the remote CLOSE is a best-effort transmission and
-   cannot be a precondition for local recycling.
+   top-level task, run `pre_down` if `post_up` was attempted, and then clean up the network
+   resources according to the actual ownership of `NetworkResources`; the remote CLOSE is a
+   best-effort transmission and cannot be a precondition for local recycling. A startup failure
+   releases whatever it acquired through the same sequence.
 
 ## Safety and Invariants
 

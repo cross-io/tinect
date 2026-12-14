@@ -1,20 +1,25 @@
-//! Process-level daemon lifecycle helpers.
+//! Process-level daemon lifecycle.
+//!
+//! [`RunningDaemon`] owns everything a started daemon acquires. A startup
+//! failure and a normal stop release it through the same
+//! [`RunningDaemon::stop`], so the two paths cannot disagree.
 
 use super::circuit_reconciler::{
-    CircuitReconcileContext, open_configured_circuit, start as start_circuit_reconciler,
+    CircuitReconcileContext, serve_ensure_requests, start as start_circuit_reconciler,
 };
 use super::control_handler::wait_for_any_link;
 use super::link_lifecycle::start_links;
-use super::network_lifecycle::NetworkResources;
-use super::network_lifecycle::{managed_overlay_prefixes, sync_managed_overlay_routes};
+use super::network_lifecycle::{NetworkResources, managed_overlay_prefixes};
+use super::route_refresh::RouteRefresh;
 use super::route_snapshot::build_route_snapshot;
 #[cfg(target_os = "linux")]
 use super::support::healthy_route_prefixes;
 use super::support::{collect_underlay_endpoints, initial_tun_mtu};
 use crate::{
-    config::Config, daemon::runtime::Runtime, dataplane, platform, status, task::DaemonSupervisor,
+    circuit::Router, config::Config, daemon::runtime::Runtime, dataplane, identity::NodeDirectory,
+    platform, status, task::DaemonSupervisor,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::{collections::HashSet, future::Future, path::PathBuf, sync::Arc};
 
 /// Wait for the platform shutdown signal without starting any network work.
@@ -47,37 +52,16 @@ async fn up_loaded(
     dry_run: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    let mut c = config;
-    let runtime = Runtime::new(c.clone())?;
-    let dns = runtime.dns.clone();
-    let supervisor = DaemonSupervisor::default();
-    let fake_ip = c.fake_ip.clone().map(|config| {
-        Arc::new(crate::fake_ip::FakeIpRuntime::new(
-            config,
-            c.route_sets.clone(),
-            c.domain_site_ids(),
-            c.tun
-                .addresses
-                .iter()
-                .map(|address| address.addr())
-                .collect(),
-            runtime.observability.clone(),
-        ))
-    });
-    // Circuit workers use the immutable configuration snapshot owned by the
-    // Runtime. Platform-resolved values such as an allocated TUN name belong
-    // to NetworkResources and are intentionally not written back into this
-    // snapshot.
-    let runtime_config = runtime.config.clone();
-    let has_egress_acl = !c.allowed_routes.is_empty() || !c.allowed_local_ports.is_empty();
+    let runtime = Runtime::new(config.clone())?;
     let plan = platform::network_plan(
-        &c.tun,
-        c.managed_routes,
-        !c.allowed_routes.is_empty(),
-        c.direct
+        &config.tun,
+        config.managed_routes,
+        !config.allowed_routes.is_empty(),
+        config
+            .direct
             .as_ref()
-            .map(|config| (config.fwmark, config.conntrack_zone)),
-        c.post_up.as_ref().map(|commands| commands.as_slice()),
+            .map(|direct| (direct.fwmark, direct.conntrack_zone)),
+        config.post_up.as_ref().map(|commands| commands.as_slice()),
         !dry_run,
     )?;
     if dry_run {
@@ -87,16 +71,71 @@ async fn up_loaded(
         }
         return Ok(());
     }
-    let mut network_resources = NetworkResources::default();
-    let socket = c.status_socket();
-    let observability = runtime.observability.clone();
-    let source_policy = dataplane::SourceAddressPolicy::from_config(&c, observability.clone());
-    let state = runtime.state.clone();
-    let status_listener = status::bind_status_socket(&socket).context("binding status socket")?;
-    let status_state = state.clone();
-    let status_cancellation = supervisor.token();
-    supervisor
-        .spawn(async move {
+    let daemon = RunningDaemon::start(config, runtime).await?;
+    shutdown.await;
+    daemon.stop().await;
+    Ok(())
+}
+
+/// A started daemon and every resource it acquired.
+///
+/// Startup records each resource here as soon as it is acquired: supervised
+/// workers in the supervisor, Links in the runtime registry, and host-network
+/// state in the [`NetworkResources`] ledger. [`Self::stop`] releases them in a
+/// fixed order whether startup failed part way or the daemon ran to shutdown.
+struct RunningDaemon {
+    /// The validated configuration plus platform-resolved values (the
+    /// allocated TUN name) that hooks, firewalls and cleanup must target.
+    /// Workers use the immutable [`Runtime::config`] snapshot instead.
+    config: Config,
+    runtime: Runtime,
+    supervisor: DaemonSupervisor,
+    network: NetworkResources,
+    /// The healthy-route set until the route refresher takes it over. One
+    /// still held here is released after network cleanup.
+    #[cfg(target_os = "linux")]
+    healthy_set: Option<platform::HealthyRouteSetManager>,
+}
+
+/// Values established by startup before the TUN data plane starts.
+struct Services {
+    /// The node identity, loaded once and shared with every worker. Workers
+    /// must never re-read the key file at runtime: if the file disappears or
+    /// is corrupted mid-flight, a worker would fail (or panic) and leave the
+    /// destination or LSA advertisement permanently unrecoverable.
+    identity: Arc<ed25519_dalek::SigningKey>,
+    /// Every runtime name <-> identity lookup goes through this directory, so
+    /// no worker needs the key file or re-parses a configured peer key.
+    directory: Arc<NodeDirectory>,
+    router: Arc<Router>,
+}
+
+impl RunningDaemon {
+    async fn start(config: Config, runtime: Runtime) -> Result<Self> {
+        let mut daemon = Self {
+            config,
+            runtime,
+            supervisor: DaemonSupervisor::default(),
+            network: NetworkResources::default(),
+            #[cfg(target_os = "linux")]
+            healthy_set: None,
+        };
+        match daemon.start_services().await {
+            Ok(()) => Ok(daemon),
+            Err(error) => {
+                daemon.stop().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn start_services(&mut self) -> Result<()> {
+        let socket = self.config.status_socket();
+        let status_listener =
+            status::bind_status_socket(&socket).context("binding status socket")?;
+        let status_state = self.runtime.state.clone();
+        let status_cancellation = self.supervisor.token();
+        self.supervisor.spawn_background(async move {
             if let Err(error) = status::serve_bound_until_cancelled(
                 status_listener,
                 status_state,
@@ -106,468 +145,195 @@ async fn up_loaded(
             {
                 tracing::warn!(error = %error, "status socket stopped");
             }
-        })
-        .await;
-    #[cfg(target_os = "linux")]
-    let mut healthy_set_manager =
-        match platform::HealthyRouteSetManager::open(c.nft_healthy_set.clone().unwrap_or_default())
-            .map_err(|error| anyhow::anyhow!("opening nft_healthy_set manager: {error}"))
+        });
+        #[cfg(target_os = "linux")]
         {
-            Ok(manager) => manager,
-            Err(error) => {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(error);
-            }
-        };
-    if let Some(bind) = c.runtime.metrics_listen {
-        let metrics_state = state.clone();
-        let metrics_cancellation = supervisor.token();
-        supervisor
-            .spawn(async move {
+            self.healthy_set = platform::HealthyRouteSetManager::open(
+                self.config.nft_healthy_set.clone().unwrap_or_default(),
+            )
+            .map_err(|error| anyhow!("opening nft_healthy_set manager: {error}"))?;
+        }
+        if let Some(bind) = self.config.runtime.metrics_listen {
+            let metrics_state = self.runtime.state.clone();
+            let metrics_cancellation = self.supervisor.token();
+            self.supervisor.spawn_background(async move {
                 if let Err(error) =
                     status::serve_metrics_until_cancelled(bind, metrics_state, metrics_cancellation)
                         .await
                 {
                     tracing::warn!(error = %error, "metrics listener stopped");
                 }
+            });
+        }
+        let identity = Arc::new(
+            self.config
+                .load_identity()
+                .context("loading node identity key")?,
+        );
+        let directory = Arc::new(self.config.node_directory(&identity.verifying_key()));
+        let (router, _listen_addr) = start_links(
+            &self.config,
+            &self.runtime,
+            self.supervisor.clone(),
+            &identity,
+            &directory,
+        )?;
+        let circuits = self.runtime.circuits.clone();
+        let lease_router = router.clone();
+        let lease_cancellation = self.supervisor.token();
+        self.supervisor.spawn_background(async move {
+            circuits
+                .expire_leases(&lease_router, lease_cancellation)
+                .await;
+        });
+        self.runtime.state.write().await.status.node_identity = Some(directory.local().to_string());
+        super::start_status_refresh(
+            self.runtime.state.clone(),
+            self.runtime.links.clone(),
+            self.runtime.topology.clone(),
+            self.runtime.observability.clone(),
+            directory.clone(),
+            self.supervisor.clone(),
+        );
+        super::start_topology_advertisements(
+            &self.config,
+            &identity,
+            self.runtime.links.clone(),
+            self.runtime.topology.clone(),
+            self.runtime.state.clone(),
+            self.supervisor.clone(),
+        );
+        start_circuit_reconciler(
+            &self.runtime,
+            identity.clone(),
+            directory.clone(),
+            self.supervisor.clone(),
+        );
+        if owns_tun(&self.config) {
+            self.start_tun(&Services {
+                identity,
+                directory,
+                router,
             })
-            .await;
+            .await?;
+        }
+        tracing::info!(node = %self.config.id, status_socket = %socket, listen = self.config.listen.map(tracing::field::display), "daemon started");
+        Ok(())
     }
-    let topology = runtime.topology.clone();
-    let control_plane = runtime.circuits.clone();
-    let links = runtime.links.clone();
-    // Load the node identity once and share it with every worker.  Workers
-    // must never re-read the key file at runtime: if the file disappears or
-    // is corrupted mid-flight, a worker would fail (or panic) and leave the
-    // destination or LSA advertisement permanently unrecoverable.
-    let daemon_key = match c.load_identity().context("loading node identity key") {
-        Ok(key) => Arc::new(key),
-        Err(error) => {
-            network_resources.rollback(&supervisor, &c).await;
-            return Err(error);
-        }
-    };
-    // Every runtime name <-> identity lookup goes through this directory, so
-    // no worker needs the key file or re-parses a configured peer key.
-    let directory = Arc::new(c.node_directory(&daemon_key.verifying_key()));
-    let circuit_router =
-        match start_links(&c, &runtime, supervisor.clone(), &daemon_key, &directory).await {
-            Ok((router, _listen_addr)) => router,
-            Err(error) => {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(error);
-            }
-        };
-    // Exact event-driven lease cleanup: the heap always sleeps only until
-    // its nearest binding deadline (or a new earlier deadline notification),
-    // never by periodically scanning all circuits.
-    let lease_router = circuit_router.clone();
-    let lease_circuits = control_plane.clone();
-    let lease_cancel = supervisor.token();
-    supervisor
-        .spawn(async move {
-            loop {
-                let Some(deadline) = lease_router.next_lease_deadline() else {
-                    tokio::select! {
-                        _ = lease_cancel.cancelled() => return,
-                        _ = lease_router.wait_for_lease_change() => continue,
-                    }
-                };
-                tokio::select! {
-                    _ = lease_cancel.cancelled() => return,
-                    _ = lease_router.wait_for_lease_change() => continue,
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        for key in lease_router.expire_due_bindings(std::time::Instant::now()) {
-                            lease_circuits.release_circuit(key.incoming, key.circuit);
-                            tracing::info!(circuit_id = ?key.circuit, link_instance = key.incoming, "circuit lease expired and state was reclaimed");
-                        }
-                    }
-                }
-            }
-        })
-        .await;
-    state.write().await.status.node_identity = Some(directory.local().to_string());
-    super::start_status_refresh(
-        state.clone(),
-        links.clone(),
-        topology.clone(),
-        observability.clone(),
-        directory.clone(),
-        supervisor.clone(),
-    )
-    .await;
-    super::start_topology_advertisements(
-        &c,
-        &daemon_key,
-        links.clone(),
-        topology.clone(),
-        state.clone(),
-        supervisor.clone(),
-    )
-    .await;
-    start_circuit_reconciler(
-        &runtime,
-        daemon_key.clone(),
-        directory.clone(),
-        supervisor.clone(),
-    )
-    .await;
-    let has_routes = !c.route_imports().is_empty()
-        || !c.domain_site_ids().is_empty()
-        || !c.override_route_prefixes().is_empty()
-        || c.direct
-            .as_ref()
-            .is_some_and(|direct| !direct.routes.is_empty());
-    let accepts_transit = c
-        .peers
-        .values()
-        .any(|peer| peer.allows_transit(c.allow_transit));
-    // A transit-only relay must not create a competing TUN DATAGRAM reader.
-    // A manually-pathed source still owns a TUN when it is an active dialer,
-    // while route imports and exits always imply a local data plane.
-    let owns_tun = c.tun.enabled
-        && (has_routes
-            || has_egress_acl
-            || c.direct.is_some()
-            || (!c.connect_to.is_empty() && c.peers.values().any(|peer| !peer.paths.is_empty()))
-            || c.peers.values().all(|peer| peer.paths.is_empty()));
-    let managed_route_ownership = network_resources.managed_overlay_routes();
-    let overlay_route_ownership = network_resources.overlay_routes();
-    if owns_tun {
-        // TUN lifetime belongs to the node, not to the first authenticated
-        // peer.  A peer-to-peer node always listens; it may be started before
-        // its neighbours and must become usable when they connect later.
-        let mut tun_config = c.tun.clone();
+
+    /// TUN lifetime belongs to the node, not to the first authenticated
+    /// peer. A peer-to-peer node always listens; it may be started before its
+    /// neighbours and must become usable when they connect later.
+    async fn start_tun(&mut self, services: &Services) -> Result<()> {
+        let has_routes = has_routes(&self.config);
+        let mut tun_config = self.config.tun.clone();
         if has_routes {
-            tun_config.mtu = initial_tun_mtu(&c);
+            tun_config.mtu = initial_tun_mtu(&self.config);
         }
-        let device = match platform::create_tun(&tun_config) {
-            Ok(device) => device,
-            Err(error) => {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(anyhow::anyhow!("creating TUN device: {error}"));
-            }
-        };
-        network_resources.tun_device = Some(device.clone());
-        let tun_name = match device.name() {
-            Ok(name) => name,
-            Err(error) => {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(anyhow::anyhow!("resolving TUN device name: {error}"));
-            }
-        };
-        tun_config.name = tun_name.clone();
-        if let Err(error) =
-            platform::configure_tun_addresses(&tun_name, &tun_config.addresses).await
-        {
-            network_resources.rollback(&supervisor, &c).await;
-            return Err(anyhow::anyhow!("configuring TUN addresses: {error}"));
-        }
+        let device = platform::create_tun(&tun_config)
+            .map_err(|error| anyhow!("creating TUN device: {error}"))?;
+        self.network.tun_device = Some(device.clone());
+        let tun_name = device
+            .name()
+            .map_err(|error| anyhow!("resolving TUN device name: {error}"))?;
+        platform::configure_tun_addresses(&tun_name, &tun_config.addresses)
+            .await
+            .map_err(|error| anyhow!("configuring TUN addresses: {error}"))?;
         // An empty name asks the TUN backend to allocate one. Persist the
         // actual kernel name before any route, firewall, hook, or shutdown
         // path uses the configuration, otherwise those operations target "".
-        if c.tun.name != tun_name {
-            c.tun.name = tun_name.clone();
+        self.config.tun.name = tun_name.clone();
+        self.network.tun_name = Some(tun_name);
+        let mut active_managed_routes = HashSet::new();
+        if has_routes && self.config.managed_routes {
+            let underlay = collect_underlay_endpoints(&self.config, &self.runtime.dns).await;
+            active_managed_routes = self
+                .network
+                .install_managed_routes(
+                    &self.config.tun.name,
+                    managed_overlay_prefixes(&self.config),
+                    &underlay,
+                )
+                .await
+                .map_err(|error| anyhow!("installing overlay routes: {error}"))?;
         }
-        network_resources.tun_name = Some(tun_name);
-        network_resources.lifecycle_hooks_active = true;
-        let mut active_managed_overlay_routes = HashSet::new();
-        if has_routes && c.managed_routes {
-            let underlay = collect_underlay_endpoints(&c, &dns).await;
-            let prefixes = managed_overlay_prefixes(&c);
-            let (installed_routes, result) = network_resources
-                .route_operations()
-                .install(&c.tun.name, &prefixes, &underlay)
-                .wait()
-                .await;
-            network_resources.underlay_routes = Some(installed_routes.underlay);
-            *overlay_route_ownership.write().await = installed_routes.overlay;
-            if let Err(error) = result {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(anyhow::anyhow!("installing overlay routes: {error}"));
-            }
-            active_managed_overlay_routes = prefixes.into_iter().collect();
-            *managed_route_ownership.write().await = active_managed_overlay_routes.clone();
-        }
-        let direct_egress = match c.direct.as_ref() {
-            Some(config) => {
-                match dataplane::DirectEgress::open(
-                    config.dscp,
-                    config.conntrack_zone,
-                    config.fallback,
-                ) {
-                    Ok(egress) => Some(egress),
-                    Err(error) => {
-                        network_resources.rollback(&supervisor, &c).await;
-                        return Err(anyhow::anyhow!("opening direct egress: {error}"));
-                    }
-                }
-            }
-            None => None,
+        let direct_egress = self
+            .config
+            .direct
+            .as_ref()
+            .map(|config| {
+                dataplane::DirectEgress::open(config.dscp, config.conntrack_zone, config.fallback)
+            })
+            .transpose()
+            .map_err(|error| anyhow!("opening direct egress: {error}"))?;
+        let egress = dataplane::EgressPolicy {
+            names: Arc::new(
+                services
+                    .directory
+                    .peers()
+                    .map(|(name, _, key)| (key, name.to_owned()))
+                    .collect(),
+            ),
+            allowed_routes: Arc::new(self.config.allowed_routes.clone()),
+            allowed_local_ports: Arc::new(self.config.allowed_local_ports.clone()),
+            local_addresses: Arc::new(self.config.tun.addresses.clone()),
+            metrics: self.runtime.observability.clone(),
         };
-        let local_identity = daemon_key.clone();
-        let egress = {
-            let names = directory
-                .peers()
-                .map(|(name, _, key)| (key, name.to_owned()))
-                .collect();
-            dataplane::EgressPolicy {
-                names: Arc::new(names),
-                allowed_routes: Arc::new(c.allowed_routes.clone()),
-                allowed_local_ports: Arc::new(c.allowed_local_ports.clone()),
-                local_addresses: Arc::new(c.tun.addresses.clone()),
-                metrics: observability.clone(),
-            }
-        };
-        if has_routes || has_egress_acl || c.direct.is_some() {
-            let route_snapshot =
-                build_route_snapshot(&c, &directory, &links, &topology, &control_plane.opens).await;
-            #[cfg(target_os = "linux")]
-            if let Some(manager) = healthy_set_manager.as_mut()
-                && let Err(error) =
-                    manager.reconcile(&healthy_route_prefixes(&route_snapshot, fake_ip.as_deref()))
-            {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(anyhow::anyhow!(
-                    "reconciling nft healthy-route set: {error}"
-                ));
-            }
-            let router = dataplane::spawn_tun_router_secure(
+        let source_policy = dataplane::SourceAddressPolicy::from_config(
+            &self.config,
+            self.runtime.observability.clone(),
+        );
+        let accepts_transit = self
+            .config
+            .peers
+            .values()
+            .any(|peer| peer.allows_transit(self.config.allow_transit));
+        if has_routes || has_egress_acl(&self.config) || self.config.direct.is_some() {
+            let fake_ip = self.config.fake_ip.clone().map(|config| {
+                Arc::new(crate::fake_ip::FakeIpRuntime::new(
+                    config,
+                    self.config.route_sets.clone(),
+                    self.config.domain_site_ids(),
+                    self.config
+                        .tun
+                        .addresses
+                        .iter()
+                        .map(|address| address.addr())
+                        .collect(),
+                    self.runtime.observability.clone(),
+                ))
+            });
+            self.start_route_dataplane(
+                services,
                 device,
-                route_snapshot,
-                links.lock().values().cloned().collect::<Vec<_>>(),
-                local_identity.clone(),
                 dataplane::RouterEgress {
-                    remote: egress.clone(),
-                    source_policy: source_policy.clone(),
+                    remote: egress,
+                    source_policy,
                     direct: direct_egress.clone(),
-                    clamp_mss: c.tun.clamp_mss,
-                    fake_ip: fake_ip.clone(),
-                    return_flows: control_plane.return_flows.clone(),
+                    clamp_mss: self.config.tun.clamp_mss,
+                    fake_ip,
+                    return_flows: self.runtime.circuits.return_flows.clone(),
                 },
-                observability.clone(),
-                dataplane::InboundDispatch {
-                    identity: local_identity.clone(),
-                    sessions: control_plane.sessions.clone(),
-                    cancellation: supervisor.token(),
-                    circuit_opens: control_plane.opens.clone(),
-                    circuit_router: circuit_router.clone(),
-                    circuit_dns: control_plane.circuit_dns.clone(),
-                },
-                supervisor.clone(),
-            );
-            if let Some(service) = fake_ip.clone() {
-                let (udp, tcp) = match service.bind().await {
-                    Ok(listeners) => listeners,
-                    Err(error) => {
-                        network_resources.rollback(&supervisor, &c).await;
-                        return Err(error.context("binding FakeIP DNS listener"));
-                    }
-                };
-                let cancellation = supervisor.token();
-                supervisor
-                    .spawn(async move {
-                        if let Err(error) = service.serve_bound(udp, tcp, cancellation).await {
-                            tracing::error!(error = %error, "FakeIP DNS service stopped");
-                        }
-                    })
-                    .await;
-            }
-            let ensure_context = CircuitReconcileContext::new(
-                &runtime,
-                daemon_key.clone(),
-                directory.clone(),
-                supervisor.clone(),
-            );
-            let ensure_opens = ensure_context.circuits.opens.clone();
-            let ensure_cancel = supervisor.token();
-            let ensure_supervisor = supervisor.clone();
-            supervisor
-                .spawn(async move {
-                    loop {
-                        let destinations = tokio::select! {
-                            _ = ensure_cancel.cancelled() => return,
-                            destinations = ensure_opens.wait_for_ensure_requests() => destinations,
-                        };
-                        for destination in destinations {
-                            let Some(worker_claim) = ensure_opens.claim_worker(&destination) else {
-                                continue;
-                            };
-                            // Run each destination's ensure independently.
-                            // open_configured_circuit is a long-lived worker
-                            // (it only returns once the circuit is live or
-                            // the destination is withdrawn), so a serial loop
-                            // would let one unreachable destination starve
-                            // every later recovery request.
-                            let ensure_context = ensure_context.clone();
-                            ensure_supervisor.spawn_background(async move {
-                                if let Err(error) =
-                                    open_configured_circuit(&ensure_context, &destination).await
-                                {
-                                    tracing::warn!(%destination, %error, "Circuit ensure request failed");
-                                }
-                                drop(worker_claim);
-                            });
-                        }
-                    }
-                })
-                .await;
-            let refresh_config = runtime_config.clone();
-            let refresh_directory = directory.clone();
-            let refresh_links = links.clone();
-            let refresh_topology = topology.clone();
-            let refresh_circuit_opens = control_plane.opens.clone();
-            #[cfg(target_os = "linux")]
-            let refresh_fake_ip = fake_ip.clone();
-            let managed_route_tun = c.tun.name.clone();
-            let managed_routes_enabled = c.managed_routes && has_routes;
-            let managed_route_operations = network_resources.route_operations();
-            let managed_route_ownership = managed_route_ownership.clone();
-            let mut active_overlay_ownership = overlay_route_ownership.read().await.clone();
-            let initial_tun_mtu = initial_tun_mtu(&c);
-            // Start at the conservative initial capacity, then allow the
-            // route refresher to raise the interface as soon as every hop
-            // reports its usable DATAGRAM limit.  The configured MTU remains
-            // the user-supplied upper bound; clamping it to `initial_tun_mtu`
-            // would permanently strand relay routes at 1097 bytes even when
-            // QUICP can safely carry the larger configured packets.
-            let configured_tun_mtu = c.tun.mtu;
-            let fallback_tun = c.tun.name.clone();
-            let refresh_cancel = supervisor.token();
-            #[cfg(target_os = "linux")]
-            let mut healthy_set_manager = healthy_set_manager.take();
-            supervisor
-                .spawn(async move {
-                    // This set is the ownership ledger for the startup route
-                    // snapshot; stale prefixes are deleted before additions.
-                    let mut active_managed_overlay_routes = active_managed_overlay_routes;
-                    let mut applied_tun_mtu = initial_tun_mtu;
-                    loop {
-                        let config = refresh_config.as_ref();
-                        let snapshot = build_route_snapshot(
-                            config,
-                            &refresh_directory,
-                            &refresh_links,
-                            &refresh_topology,
-                            &refresh_circuit_opens,
-                        )
-                        .await;
-                        #[cfg(target_os = "linux")]
-                        if let Some(manager) = healthy_set_manager.as_mut()
-                            && let Err(error) = manager.reconcile(&healthy_route_prefixes(&snapshot, refresh_fake_ip.as_deref()))
-                        {
-                            tracing::warn!(error = %error, "failed to synchronize healthy route nft set");
-                        }
-                        if managed_routes_enabled {
-                            let desired_managed_routes = managed_overlay_prefixes(config)
-                                .into_iter()
-                                .collect::<HashSet<_>>();
-                            if desired_managed_routes != active_managed_overlay_routes
-                                || active_overlay_ownership.has_uncommitted(&active_managed_overlay_routes) {
-                                let sync_result = sync_managed_overlay_routes(
-                                    &managed_route_tun,
-                                    &managed_route_operations,
-                                    &mut active_managed_overlay_routes,
-                                    &mut active_overlay_ownership,
-                                    desired_managed_routes,
-                                )
-                                .await;
-                                *managed_route_ownership.write().await =
-                                    active_managed_overlay_routes.clone();
-                                *overlay_route_ownership.write().await =
-                                    active_overlay_ownership.clone();
-                                if let Err(error) = &sync_result {
-                                    tracing::warn!(error = %error, "failed to synchronize managed overlay routes");
-                                }
-                            }
-                        }
-                        // Use live send budgets for the TUN MTU, not the
-                        // snapshot-time `route.mtu` copies. A first-hop PMTU
-                        // drop tightens `send_budget` immediately (and wakes
-                        // this loop via the active generation); the snapshot
-                        // copies only catch up after `build_route_snapshot`
-                        // above. Using the live values keeps the kernel from
-                        // emitting packets the new budget must drop, which is
-                        // exactly the window where a fresh SYN would otherwise
-                        // negotiate an MSS that no longer fits.
-                        let route_mtu = snapshot.all_bindings().map(|route| {
-                            u16::try_from(
-                                route
-                                    .send_budget
-                                    .load(std::sync::atomic::Ordering::Acquire),
-                            )
-                            .unwrap_or(u16::MAX)
-                        }).min();
-                        // Keep the relay-safe MTU while topology is still
-                        // converging. Raising back to the configured MTU when
-                        // routes are temporarily absent would allow oversized
-                        // GSO packets during reconnect and collapse QUIC cwnd.
-                        let desired_tun_mtu = route_mtu
-                            .map_or(initial_tun_mtu, |mtu| mtu.min(configured_tun_mtu));
-                        #[cfg(target_os = "linux")]
-                        let fake_ip_overhead = if snapshot.has_healthy_domain_binding() {
-                            refresh_fake_ip
-                                .as_ref()
-                                .map_or(0, |runtime| runtime.max_envelope_len())
-                        } else {
-                            0
-                        };
-                        #[cfg(not(target_os = "linux"))]
-                        let fake_ip_overhead = 0;
-                        let desired_tun_mtu = desired_tun_mtu.saturating_sub(
-                            u16::try_from(fake_ip_overhead).expect("FakeIP envelope fits in MTU"),
-                        );
-                        if desired_tun_mtu != applied_tun_mtu {
-                            match platform::set_tun_mtu(&fallback_tun, desired_tun_mtu).await {
-                                Ok(()) => applied_tun_mtu = desired_tun_mtu,
-                                Err(error) => tracing::warn!(
-                                    tun = %fallback_tun,
-                                    mtu = desired_tun_mtu,
-                                    error = %error,
-                                    "failed to synchronize TUN MTU"
-                                ),
-                            }
-                        }
-                        router.replace_routes(snapshot).await;
-                        let connected = refresh_links
-                            .lock()
-                            .values()
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for link in connected {
-                            router.attach_link(link);
-                        }
-                        let generation = refresh_circuit_opens.active_generation();
-                        tokio::select! {
-                            _ = refresh_cancel.cancelled() => return,
-                            _ = refresh_circuit_opens.wait_active_change(generation) => {}
-                        }
-                    }
-                })
-                .await;
-        // A Link has exactly one QUIC DATAGRAM receiver.  A transit node's
+                active_managed_routes,
+            )
+            .await?;
+        // A Link has exactly one QUIC DATAGRAM receiver. A transit node's
         // relay worker owns that receiver once a circuit is installed, so it
-        // must never also start the legacy plain TUN bridge.  Keep the TUN
+        // must never also start the legacy plain TUN bridge. Keep the TUN
         // itself for local addressing and diagnostics, but do not feed
         // circuit traffic through it.
         } else if !accepts_transit
             && let Some(link) = wait_for_any_link(
-                &links,
-                &control_plane.opens,
+                &self.runtime.links,
+                &self.runtime.circuits.opens,
                 std::time::Duration::from_secs(10),
             )
             .await
         {
-            dataplane::spawn_tun_link(
-                device,
-                link,
-                egress,
-                source_policy.clone(),
-                supervisor.clone(),
-            );
+            dataplane::spawn_tun_link(device, link, egress, source_policy, self.supervisor.clone());
         } else if accepts_transit {
             tracing::info!(
-                tun = %c.tun.name,
+                tun = %self.config.tun.name,
                 "transit-capable node TUN is local-only; encrypted circuit traffic bypasses it"
             );
         } else {
@@ -575,86 +341,211 @@ async fn up_loaded(
                 "TUN is ready but no authenticated peer is available for the un-routed data plane"
             );
         }
-        if !c.allowed_routes.is_empty() {
-            match platform::apply_exit_network(&c.tun) {
-                Ok(network) => network_resources.exit_network = Some(network),
-                Err(error) => {
-                    network_resources.rollback(&supervisor, &c).await;
-                    return Err(anyhow::anyhow!("applying exit network: {error}"));
-                }
-            }
-        }
-        match platform::apply_tun_input_firewall(&c.tun) {
-            Ok(firewall) => network_resources.tun_input_firewall = Some(firewall),
-            Err(error) => {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(anyhow::anyhow!("applying TUN input firewall: {error}"));
-            }
-        }
-        match platform::apply_direct_firewall(&c.tun, c.direct.as_ref()) {
-            Ok(firewall) => network_resources.direct_firewall = Some(firewall),
-            Err(error) => {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(anyhow::anyhow!("applying direct firewall: {error}"));
-            }
-        }
-        match platform::apply_direct_nat(&c.tun, c.direct.as_ref(), c.managed_routes) {
-            Ok(nat) => network_resources.direct_nat = Some(nat),
-            Err(error) => {
-                network_resources.rollback(&supervisor, &c).await;
-                return Err(anyhow::anyhow!("applying direct NAT: {error}"));
-            }
-        }
+        self.apply_host_firewall()?;
         if let Some(direct) = &direct_egress {
             direct.activate();
         }
-        if let Some(commands) = &c.post_up
-            && let Err(error) =
-                platform::run_lifecycle_hooks(commands.as_slice(), &c.tun.name, "post_up")
-        {
-            if let Some(commands) = &c.pre_down {
-                let _ = platform::run_lifecycle_hooks(commands.as_slice(), &c.tun.name, "pre_down");
-            }
-            network_resources.rollback(&supervisor, &c).await;
-            return Err(anyhow::anyhow!("running post_up lifecycle hooks: {error}"));
+        self.run_post_up()?;
+        tracing::info!(tun = %self.config.tun.name, "TUN attached; waiting peers and routes reconcile dynamically");
+        Ok(())
+    }
+
+    /// Start the secure TUN router together with the FakeIP DNS service and
+    /// the workers that keep its circuits and route bindings current.
+    async fn start_route_dataplane(
+        &mut self,
+        services: &Services,
+        device: platform::TunDevice,
+        egress: dataplane::RouterEgress,
+        active_managed_routes: HashSet<ipnet::IpNet>,
+    ) -> Result<()> {
+        let runtime = &self.runtime;
+        let circuits = &runtime.circuits;
+        let fake_ip = egress.fake_ip.clone();
+        let route_snapshot = build_route_snapshot(
+            &self.config,
+            &services.directory,
+            &runtime.links,
+            &runtime.topology,
+            &circuits.opens,
+        )
+        .await;
+        #[cfg(target_os = "linux")]
+        if let Some(manager) = self.healthy_set.as_mut() {
+            manager
+                .reconcile(&healthy_route_prefixes(&route_snapshot, fake_ip.as_deref()))
+                .map_err(|error| anyhow!("reconciling nft healthy-route set: {error}"))?;
         }
-        tracing::info!(tun = %c.tun.name, "TUN attached; waiting peers and routes reconcile dynamically");
+        let router = dataplane::spawn_tun_router_secure(
+            device,
+            route_snapshot,
+            runtime.links.snapshot(),
+            services.identity.clone(),
+            egress,
+            runtime.observability.clone(),
+            dataplane::InboundDispatch {
+                identity: services.identity.clone(),
+                sessions: circuits.sessions.clone(),
+                cancellation: self.supervisor.token(),
+                circuit_opens: circuits.opens.clone(),
+                circuit_router: services.router.clone(),
+                circuit_dns: circuits.circuit_dns.clone(),
+            },
+            self.supervisor.clone(),
+        );
+        if let Some(service) = fake_ip.clone() {
+            let (udp, tcp) = service
+                .bind()
+                .await
+                .map_err(|error| error.context("binding FakeIP DNS listener"))?;
+            let cancellation = self.supervisor.token();
+            self.supervisor.spawn_background(async move {
+                if let Err(error) = service.serve_bound(udp, tcp, cancellation).await {
+                    tracing::error!(error = %error, "FakeIP DNS service stopped");
+                }
+            });
+        }
+        self.supervisor
+            .spawn_background(serve_ensure_requests(CircuitReconcileContext::new(
+                runtime,
+                services.identity.clone(),
+                services.directory.clone(),
+                self.supervisor.clone(),
+            )));
+        let managed_routes = if self.config.managed_routes && has_routes(&self.config) {
+            Some(
+                self.network
+                    .managed_overlay_routes(active_managed_routes)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let refresh = RouteRefresh {
+            config: runtime.config.clone(),
+            directory: services.directory.clone(),
+            links: runtime.links.clone(),
+            topology: runtime.topology.clone(),
+            opens: circuits.opens.clone(),
+            router,
+            tun_name: self.config.tun.name.clone(),
+            managed_routes,
+            initial_tun_mtu: initial_tun_mtu(&self.config),
+            #[cfg(target_os = "linux")]
+            fake_ip,
+            #[cfg(target_os = "linux")]
+            healthy_set: self.healthy_set.take(),
+        };
+        self.supervisor
+            .spawn_background(refresh.run(self.supervisor.token()));
+        Ok(())
     }
-    tracing::info!(node = %c.id, status_socket = %socket, listen = c.listen.map(tracing::field::display), "daemon started");
-    shutdown.await;
-    // Shutdown must retain cleanup ownership until recovery completes.
-    {
-        let mut daemon = state.write().await;
-        daemon.status.shutting_down = true;
-        daemon.status.supervised_tasks = supervisor.task_count();
+
+    fn apply_host_firewall(&mut self) -> Result<()> {
+        let c = &self.config;
+        let network = &mut self.network;
+        if !c.allowed_routes.is_empty() {
+            network.exit_network = Some(
+                platform::apply_exit_network(&c.tun)
+                    .map_err(|error| anyhow!("applying exit network: {error}"))?,
+            );
+        }
+        network.tun_input_firewall = Some(
+            platform::apply_tun_input_firewall(&c.tun)
+                .map_err(|error| anyhow!("applying TUN input firewall: {error}"))?,
+        );
+        network.direct_firewall = Some(
+            platform::apply_direct_firewall(&c.tun, c.direct.as_ref())
+                .map_err(|error| anyhow!("applying direct firewall: {error}"))?,
+        );
+        network.direct_nat = Some(
+            platform::apply_direct_nat(&c.tun, c.direct.as_ref(), c.managed_routes)
+                .map_err(|error| anyhow!("applying direct NAT: {error}"))?,
+        );
+        Ok(())
     }
-    // Closing Links first wakes protocol readers and prevents a still-open
-    // connection from outliving the network resources that shutdown releases.
-    let registered_links = links.lock().values().cloned().collect::<Vec<_>>();
-    for link in registered_links {
-        link.close("daemon shutdown");
+
+    fn run_post_up(&mut self) -> Result<()> {
+        // `pre_down` undoes `post_up`, so shutdown owes it from the moment
+        // `post_up` is attempted, including when it fails part way.
+        self.network.lifecycle_hooks_active = true;
+        if let Some(commands) = &self.config.post_up {
+            platform::run_lifecycle_hooks(commands.as_slice(), &self.config.tun.name, "post_up")
+                .map_err(|error| anyhow!("running post_up lifecycle hooks: {error}"))?;
+        }
+        Ok(())
     }
-    if let Err(error) = supervisor
-        .shutdown(std::time::Duration::from_secs(
-            c.runtime.shutdown_timeout_secs,
-        ))
-        .await
-    {
-        tracing::warn!(error = %error, "daemon shutdown timed out");
-        state.write().await.status.last_shutdown_error = Some(error);
+
+    /// The single teardown path, for a normal stop and a failed startup
+    /// alike: close Links, stop supervised workers, run `pre_down` if
+    /// `post_up` was attempted, then release the host-network ledger.
+    async fn stop(mut self) {
+        let state = &self.runtime.state;
+        // Shutdown must retain cleanup ownership until recovery completes.
+        {
+            let mut daemon = state.write().await;
+            daemon.status.shutting_down = true;
+            daemon.status.supervised_tasks = self.supervisor.task_count();
+        }
+        // Closing Links first wakes protocol readers and prevents a
+        // still-open connection from outliving the network resources that
+        // shutdown releases.
+        for link in self.runtime.links.snapshot() {
+            link.close("daemon shutdown");
+        }
+        if let Err(error) = self
+            .supervisor
+            .shutdown(std::time::Duration::from_secs(
+                self.config.runtime.shutdown_timeout_secs,
+            ))
+            .await
+        {
+            tracing::warn!(error = %error, "daemon shutdown timed out");
+            state.write().await.status.last_shutdown_error = Some(error);
+        }
+        if self.network.lifecycle_hooks_active
+            && let Some(commands) = &self.config.pre_down
+            && let Err(error) = platform::run_lifecycle_hooks(
+                commands.as_slice(),
+                &self.config.tun.name,
+                "pre_down",
+            )
+        {
+            tracing::warn!(error = %error, "pre_down hook failed");
+        }
+        self.network.cleanup_until_complete().await;
+        if let Some(error) = self.network.last_cleanup_error() {
+            state.write().await.status.last_shutdown_error = Some(error.to_owned());
+        }
+        #[cfg(target_os = "linux")]
+        drop(self.healthy_set.take());
     }
-    if network_resources.lifecycle_hooks_active
-        && let Some(commands) = &c.pre_down
-        && let Err(error) =
-            platform::run_lifecycle_hooks(commands.as_slice(), &c.tun.name, "pre_down")
-    {
-        tracing::warn!(error = %error, "pre_down hook failed");
-    }
-    network_resources.cleanup_until_complete().await;
-    if let Some(error) = network_resources.last_cleanup_error() {
-        state.write().await.status.last_shutdown_error = Some(error.to_owned());
-    }
-    Ok(())
+}
+
+/// Whether the node imports routes, which implies the secure route data plane.
+fn has_routes(c: &Config) -> bool {
+    !c.route_imports().is_empty()
+        || !c.domain_site_ids().is_empty()
+        || !c.override_route_prefixes().is_empty()
+        || c.direct
+            .as_ref()
+            .is_some_and(|direct| !direct.routes.is_empty())
+}
+
+fn has_egress_acl(c: &Config) -> bool {
+    !c.allowed_routes.is_empty() || !c.allowed_local_ports.is_empty()
+}
+
+/// A transit-only relay must not create a competing TUN DATAGRAM reader. A
+/// manually-pathed source still owns a TUN when it is an active dialer, while
+/// route imports and exits always imply a local data plane.
+fn owns_tun(c: &Config) -> bool {
+    c.tun.enabled
+        && (has_routes(c)
+            || has_egress_acl(c)
+            || c.direct.is_some()
+            || (!c.connect_to.is_empty() && c.peers.values().any(|peer| !peer.paths.is_empty()))
+            || c.peers.values().all(|peer| peer.paths.is_empty()))
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -783,6 +674,19 @@ mod tests {
         config
     }
 
+    /// A `pre_down` hook that records which daemon-owned resources still
+    /// exist when it runs: the status socket (owned by a supervised worker)
+    /// and the TUN (owned by the network resource ledger).
+    #[cfg(target_os = "linux")]
+    fn pre_down_probe(socket: &std::path::Path, record: &std::path::Path) -> String {
+        format!(
+            "{{ test -S {socket} && echo status-socket=present || echo status-socket=absent; \
+             grep -q \"$TINECT_TUN:\" /proc/net/dev && echo tun=present || echo tun=absent; }} > {record}",
+            socket = socket.display(),
+            record = record.display(),
+        )
+    }
+
     #[tokio::test]
     async fn disabled_tun_runs_startup_and_shutdown_without_network_devices() {
         let directory = tempfile::tempdir().unwrap();
@@ -794,8 +698,16 @@ mod tests {
         config.tun.enabled = false;
         config.runtime.status_socket =
             Some(directory.path().join("daemon.sock").display().to_string());
+        // Lifecycle hooks belong to an owned TUN; a node without one never
+        // runs them.
+        let post_up = directory.path().join("post-up-ran");
+        let pre_down = directory.path().join("pre-down-ran");
+        config.post_up = Some(vec![format!("touch {}", post_up.display())].into());
+        config.pre_down = Some(vec![format!("touch {}", pre_down.display())].into());
 
         up_loaded(config, false, async {}).await.unwrap();
+        assert!(!post_up.exists());
+        assert!(!pre_down.exists());
     }
 
     #[tokio::test]
@@ -1175,20 +1087,67 @@ mod tests {
             routes: Vec::new(),
         });
         // A failing post_up hook must attempt pre_down and then roll back
-        // every network resource installed so far.
+        // every network resource installed so far. The rollback is the normal
+        // stop path, so pre_down runs at the same point as at shutdown: after
+        // supervised workers stop and before network resources are released.
         config.post_up = Some(vec!["false".into()].into());
+        let record = directory.path().join("pre-down");
         config.pre_down = Some(
-            vec![format!(
-                "test -n \"$TINECT_TUN\" && touch {} && false",
-                directory.path().join("pre-down-ran").display()
-            )]
+            vec![
+                pre_down_probe(&directory.path().join("daemon.sock"), &record),
+                "false".into(),
+            ]
             .into(),
         );
 
         let error = up_loaded(config, false, async {}).await.unwrap_err();
         assert!(error.to_string().contains("post_up"), "{error}");
-        assert!(directory.path().join("pre-down-ran").exists());
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "status-socket=absent\ntun=present\n"
+        );
         assert_interface_absent("tinectcvh").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn privileged_shutdown_runs_pre_down_after_workers_and_before_network_release() {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let mut config = identity_config(&socket);
+        config.tun.name = "tinectcvd".into();
+        // A transit-capable peer keeps the TUN local-only, so startup does
+        // not wait for an authenticated Link.
+        config.peers.insert(
+            "relay".into(),
+            crate::config::Peer {
+                allow_transit: Some(true),
+                ..crate::test_support::peer(identity::encode_public(
+                    &identity::generate().verifying_key(),
+                ))
+            },
+        );
+        config.post_up = Some(vec!["true".into()].into());
+        let record = directory.path().join("pre-down");
+        config.pre_down = Some(vec![pre_down_probe(&socket, &record)].into());
+
+        up_loaded(
+            config,
+            false,
+            tokio::time::sleep(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+        // Supervised workers (here the status socket server) have stopped,
+        // while the TUN is still owned until network cleanup.
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "status-socket=absent\ntun=present\n"
+        );
+        assert_interface_absent("tinectcvd").await;
     }
 
     #[cfg(target_os = "linux")]
@@ -1207,6 +1166,11 @@ mod tests {
             deny: Vec::new(),
             r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
         });
+        // Startup fails before the hook stage, so neither hook runs.
+        let post_up = directory.path().join("post-up-ran");
+        let pre_down = directory.path().join("pre-down-ran");
+        config.post_up = Some(vec![format!("touch {}", post_up.display())].into());
+        config.pre_down = Some(vec![format!("touch {}", pre_down.display())].into());
 
         let error = up_loaded(config, false, async {}).await.unwrap_err();
         assert!(
@@ -1214,6 +1178,8 @@ mod tests {
                 || error.to_string().contains("net.ipv6.conf.all.forwarding"),
             "{error}"
         );
+        assert!(!post_up.exists());
+        assert!(!pre_down.exists());
         assert_interface_absent("tinectcve").await;
     }
 

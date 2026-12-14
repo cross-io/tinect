@@ -74,15 +74,22 @@ impl DaemonSupervisor {
         self.inner.shutting_down.load(Ordering::Acquire)
     }
 
-    pub async fn spawn<F>(&self, task: F)
+    /// Registers a task that owns no cleanup. It stops at its next await
+    /// point once the daemon is cancelled instead of waiting out the cleanup
+    /// grace that [`Self::spawn_background`] gives a cooperative worker.
+    pub fn spawn_until_cancelled<F>(&self, task: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.spawn_background(task);
+        let cancellation = self.token();
+        self.spawn_background(async move {
+            cancellation.run_until_cancelled(task).await;
+        });
     }
 
-    /// Registers a long-lived daemon task from synchronous composition code.
-    /// It has the same cancellation and join guarantee as [`Self::spawn`].
+    /// Registers a cooperative task that observes [`Self::token`] itself to
+    /// finish its cleanup. One that misses the token is stopped after a short
+    /// cleanup grace.
     pub fn spawn_background<F>(&self, task: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -175,12 +182,7 @@ mod tests {
     #[tokio::test]
     async fn supervisor_cancels_and_joins_registered_tasks() {
         let supervisor = DaemonSupervisor::default();
-        let token = supervisor.token();
-        supervisor
-            .spawn(async move {
-                token.cancelled().await;
-            })
-            .await;
+        supervisor.spawn_until_cancelled(std::future::pending());
         let token = supervisor.token();
         supervisor.spawn_background(async move {
             token.cancelled().await;
@@ -241,6 +243,21 @@ mod tests {
         )
         .await
         .expect("uncooperative worker must not consume the shutdown deadline")
+        .unwrap();
+        assert_eq!(supervisor.task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn supervisor_stops_a_task_without_cleanup_at_cancellation() {
+        let supervisor = DaemonSupervisor::default();
+        supervisor.spawn_until_cancelled(std::future::pending());
+
+        tokio::time::timeout(
+            CANCELLATION_CLEANUP_GRACE / 2,
+            supervisor.shutdown(Duration::from_secs(1)),
+        )
+        .await
+        .expect("a task without cleanup must not wait out the cleanup grace")
         .unwrap();
         assert_eq!(supervisor.task_count(), 0);
     }

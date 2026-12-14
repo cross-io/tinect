@@ -994,7 +994,6 @@ impl CircuitBinding {
 mod tests {
     use super::*;
     use crate::test_support::{node, verifying_key};
-    use parking_lot::Mutex;
 
     fn test_link(peer: impl Into<String>, identity: NodeId, instance: u64) -> LinkRef {
         Arc::new(crate::test_support::TestLink::new(peer, identity, instance))
@@ -1067,7 +1066,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([7; 16]);
         let source = verifying_key("source-key");
@@ -1085,7 +1084,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([9; 16]);
         install_test_binding(&router, 11, id, Instant::now() + circuit_lease(), 1);
@@ -1116,7 +1115,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([11; 16]);
         install_test_binding(&router, 13, id, Instant::now() + circuit_lease(), 1);
@@ -1132,7 +1131,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([12; 16]);
         install_test_binding(&router, 14, id, Instant::now() + circuit_lease(), 1);
@@ -1171,7 +1170,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let removed_id = CircuitId([13; 16]);
         let retained_id = CircuitId([14; 16]);
@@ -1212,7 +1211,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([10; 16]);
         let now = Instant::now();
@@ -1235,7 +1234,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([16; 16]);
         let now = Instant::now();
@@ -1912,7 +1911,7 @@ mod tests {
         let router = Arc::new(Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         ));
         backdate_monotonic_epoch();
         let id = CircuitId([22; 16]);
@@ -1942,7 +1941,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([17; 16]);
         install_test_binding(&router, 18, id, Instant::now() + circuit_lease(), 1);
@@ -1970,7 +1969,7 @@ mod tests {
         let router = Router::new(
             node("exit"),
             RouterPolicy::default(),
-            Arc::new(Mutex::new(HashMap::new())),
+            TestDirectory { links: Vec::new() },
         );
         let id = CircuitId([18; 16]);
         install_test_binding(&router, 19, id, Instant::now() + circuit_lease(), 1);

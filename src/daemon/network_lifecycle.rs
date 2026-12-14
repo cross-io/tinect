@@ -3,7 +3,7 @@
 //! Keeping ownership and rollback here makes the composition root responsible
 //! for wiring components, not for reproducing platform cleanup sequencing.
 
-use crate::{config::Config, platform, task::DaemonSupervisor};
+use crate::{config::Config, platform};
 use std::{collections::HashSet, sync::Arc};
 
 /// Detached platform work whose result must join the resource ledger even if
@@ -122,6 +122,7 @@ pub(crate) struct NetworkResources {
     pub(crate) direct_firewall: Option<platform::DirectFirewallState>,
     pub(crate) direct_nat: Option<platform::DirectNatState>,
     pub(crate) tun_name: Option<String>,
+    /// Set once `post_up` is attempted: from then on shutdown owes `pre_down`.
     pub(crate) lifecycle_hooks_active: bool,
     pub(crate) underlay_routes: Option<platform::UnderlayRouteOwnership>,
     route_operations: RouteOperations,
@@ -155,18 +156,40 @@ impl Default for NetworkResources {
 }
 
 impl NetworkResources {
-    pub(crate) fn route_operations(&self) -> RouteOperations {
-        self.route_operations.clone()
+    /// Install the startup managed overlay routes. Whatever was installed is
+    /// owned even when the install fails part way, so cleanup releases it.
+    pub(crate) async fn install_managed_routes(
+        &mut self,
+        tun_name: &str,
+        prefixes: Vec<ipnet::IpNet>,
+        underlay: &[std::net::IpAddr],
+    ) -> Result<HashSet<ipnet::IpNet>, platform::PlatformError> {
+        let (installed, result) = self
+            .route_operations
+            .install(tun_name, &prefixes, underlay)
+            .wait()
+            .await;
+        self.underlay_routes = Some(installed.underlay);
+        *self.overlay_routes.write().await = installed.overlay;
+        result?;
+        let active = prefixes.into_iter().collect::<HashSet<_>>();
+        *self.managed_overlay_routes.write().await = active.clone();
+        Ok(active)
     }
 
-    pub(crate) fn managed_overlay_routes(&self) -> Arc<tokio::sync::RwLock<HashSet<ipnet::IpNet>>> {
-        self.managed_overlay_routes.clone()
-    }
-
-    pub(crate) fn overlay_routes(
+    /// Hand the managed overlay routes active after startup to the worker
+    /// that keeps them in step with the configuration.
+    pub(crate) async fn managed_overlay_routes(
         &self,
-    ) -> Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>> {
-        self.overlay_routes.clone()
+        active: HashSet<ipnet::IpNet>,
+    ) -> ManagedOverlayRoutes {
+        ManagedOverlayRoutes {
+            operations: self.route_operations.clone(),
+            active,
+            ownership: self.overlay_routes.read().await.clone(),
+            published_active: self.managed_overlay_routes.clone(),
+            published_ownership: self.overlay_routes.clone(),
+        }
     }
 
     pub(crate) fn last_cleanup_error(&self) -> Option<&str> {
@@ -281,20 +304,37 @@ impl NetworkResources {
             Err(failures.join("; "))
         }
     }
+}
 
-    pub(crate) async fn rollback(&mut self, supervisor: &DaemonSupervisor, config: &Config) {
-        let mut failures = Vec::new();
-        if let Err(error) = supervisor
-            .shutdown(std::time::Duration::from_secs(
-                config.runtime.shutdown_timeout_secs,
-            ))
-            .await
-        {
-            failures.push(error);
+/// The managed overlay routes a route refresher keeps in step with the
+/// configuration. Every change is published to the resource ledger, so
+/// network cleanup always releases what is actually installed.
+pub(crate) struct ManagedOverlayRoutes {
+    operations: RouteOperations,
+    /// The logically active prefixes, the refresher's ownership ledger.
+    active: HashSet<ipnet::IpNet>,
+    ownership: platform::OverlayRouteOwnership,
+    published_active: Arc<tokio::sync::RwLock<HashSet<ipnet::IpNet>>>,
+    published_ownership: Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>>,
+}
+
+impl ManagedOverlayRoutes {
+    pub(crate) async fn sync(&mut self, tun_name: &str, desired: HashSet<ipnet::IpNet>) {
+        if desired == self.active && !self.ownership.has_uncommitted(&self.active) {
+            return;
         }
-        self.cleanup_until_complete().await;
-        if !failures.is_empty() {
-            tracing::error!(error = %failures.join("; "), "startup rollback completed after supervision errors");
+        let result = sync_managed_overlay_routes(
+            tun_name,
+            &self.operations,
+            &mut self.active,
+            &mut self.ownership,
+            desired,
+        )
+        .await;
+        *self.published_active.write().await = self.active.clone();
+        *self.published_ownership.write().await = self.ownership.clone();
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "failed to synchronize managed overlay routes");
         }
     }
 }
@@ -384,14 +424,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_and_rollback_without_owned_resources_are_safe() {
-        let config = crate::test_support::minimal_config();
+    async fn cleanup_without_owned_resources_is_safe() {
         let mut resources = NetworkResources::default();
         resources.cleanup().await.unwrap();
-
-        let supervisor = DaemonSupervisor::default();
-        resources.rollback(&supervisor, &config).await;
-        assert!(supervisor.is_shutting_down());
+        resources.cleanup_until_complete().await;
+        assert!(resources.last_cleanup_error().is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -587,7 +624,7 @@ mod tests {
             tun_name: Some(name.clone()),
             ..Default::default()
         };
-        let operation = resources.route_operations().install(&name, &[prefix], &[]);
+        let operation = resources.route_operations.install(&name, &[prefix], &[]);
         // Do not await the receipt: the worker can be cancelled here, while
         // the detached platform operation and resource-owned result finish.
         drop(operation);
@@ -643,7 +680,7 @@ mod tests {
             ..Default::default()
         };
         let (_, result) = resources
-            .route_operations()
+            .route_operations
             .install(&name, &[prefix], &[])
             .wait()
             .await;

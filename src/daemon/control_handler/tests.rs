@@ -1,10 +1,21 @@
 use super::*;
+use crate::control::CircuitBrokenReason;
 use crate::daemon::circuit_reconciler::open_configured_circuit;
+use crate::daemon::runtime::{LinkRegistry, RegisteredLink};
+use crate::daemon::support::{
+    MAX_TOPOLOGY_SNAPSHOT_RECOVERY_ATTEMPTS, RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS,
+    RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS, topology_snapshot_ack_timeout,
+    topology_snapshot_reassembly_timeout,
+};
+use crate::daemon::topology_sync::TopologySyncSession;
+use crate::daemon::topology_sync::{SnapshotAssembly, TopologyRxState};
+use crate::dataplane;
 use crate::identity::{self, NodeId};
 use crate::link::LinkError;
 use crate::test_support::{LinkPair, LinkPairSpec, TestLink, link_pair};
 use crate::topology::LinkStateAdvertisement;
 use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 
 struct LiveControlHarness {
     client_key: ed25519_dalek::SigningKey,
@@ -13,6 +24,7 @@ struct LiveControlHarness {
     server_identity: NodeId,
     client_link: Arc<carrier::Link>,
     server_link: Arc<carrier::Link>,
+    server_sync: Arc<TopologySyncSession>,
     client_endpoint: carrier::LinkEndpoint,
     runtime: Runtime,
     supervisor: crate::task::DaemonSupervisor,
@@ -66,10 +78,7 @@ impl LiveControlHarness {
             },
         );
         let runtime = Runtime::new(config).unwrap();
-        runtime
-            .links
-            .lock()
-            .insert("client".into(), server_link.clone());
+        let server_sync = runtime.links.insert(server_link.clone()).sync;
         let policy = if relay {
             crate::circuit::RouterPolicy {
                 relay_permissions: HashMap::from([(client_identity, true)]),
@@ -82,31 +91,38 @@ impl LiveControlHarness {
             }
         };
         let router = Arc::new(Router::new(server_identity, policy, runtime.links.clone()));
-        let supervisor = crate::task::DaemonSupervisor::default();
-        if spawn_handler {
-            spawn_control_handler(
-                server_link.clone(),
-                ControlHandlerContext {
-                    router: router.clone(),
-                    runtime: runtime.clone(),
-                    identity: Arc::new(server_key.clone()),
-                    supervisor: supervisor.clone(),
-                },
-            );
-        }
-
-        Self {
+        let harness = Self {
             client_key,
             server_key,
             client_identity,
             server_identity,
             client_link,
             server_link,
+            server_sync,
             client_endpoint,
             runtime,
-            supervisor,
+            supervisor: crate::task::DaemonSupervisor::default(),
             router,
+        };
+        if spawn_handler {
+            harness.spawn_handler();
         }
+        harness
+    }
+
+    fn spawn_handler(&self) {
+        spawn_control_handler(
+            RegisteredLink {
+                link: self.server_link.clone(),
+                sync: self.server_sync.clone(),
+            },
+            ControlHandlerContext {
+                router: self.router.clone(),
+                runtime: self.runtime.clone(),
+                identity: Arc::new(self.server_key.clone()),
+                supervisor: self.supervisor.clone(),
+            },
+        );
     }
 
     async fn recv_client_control(&self) -> ControlMessage {
@@ -162,7 +178,7 @@ impl LiveControlHarness {
     async fn wait_until_client_unregistered(&self, timeout: std::time::Duration) {
         tokio::time::timeout(timeout, async {
             loop {
-                if self.runtime.links.lock().get("client").is_none() {
+                if self.runtime.links.get("client").is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -196,138 +212,83 @@ fn control_test_link(outcomes: impl IntoIterator<Item = Result<(), LinkError>>) 
         .with_control_outcomes(outcomes)
 }
 
+fn assembly(started: Instant) -> SnapshotAssembly {
+    SnapshotAssembly {
+        chunks: vec![None],
+        bytes: 0,
+        lsa_count: 0,
+        neighbors: 0,
+        started,
+    }
+}
+
 #[test]
-fn snapshot_requests_merge_and_deadlines_are_selected_by_age() {
-    assert!(!merge_topology_snapshot_request(false));
-    assert!(merge_topology_snapshot_request(true));
-    let empty = HashMap::new();
-    assert!(next_snapshot_reassembly_deadline(&empty).is_none());
+fn snapshot_reassembly_deadlines_are_selected_by_age() {
+    let mut exchange = TopologyExchange::default();
+    assert!(exchange.next_reassembly_deadline().is_none());
 
     let now = Instant::now();
-    let mut snapshots = HashMap::new();
-    snapshots.insert(
-        1,
-        SnapshotAssembly {
-            chunks: vec![None],
-            bytes: 0,
-            lsa_count: 0,
-            neighbors: 0,
-            started: now,
-        },
-    );
-    snapshots.insert(
-        2,
-        SnapshotAssembly {
-            chunks: vec![None],
-            bytes: 0,
-            lsa_count: 0,
-            neighbors: 0,
-            started: now + std::time::Duration::from_secs(1),
-        },
-    );
-    let deadline = next_snapshot_reassembly_deadline(&snapshots).unwrap();
+    exchange.assemblies.insert(1, assembly(now));
+    exchange
+        .assemblies
+        .insert(2, assembly(now + std::time::Duration::from_secs(1)));
+    let deadline = exchange.next_reassembly_deadline().unwrap();
     assert!(deadline <= now + topology_snapshot_reassembly_timeout());
 }
 
 #[test]
 fn superseded_snapshot_assemblies_are_removed_immediately() {
-    let mut snapshots = HashMap::new();
-    let mut superseded = VecDeque::new();
+    let mut exchange = TopologyExchange::default();
     for sync_id in [11, 12] {
-        snapshots.insert(
-            sync_id,
-            SnapshotAssembly {
-                chunks: vec![None],
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: Instant::now(),
-            },
-        );
+        exchange
+            .assemblies
+            .insert(sync_id, assembly(Instant::now()));
     }
 
-    retain_current_snapshot_assembly(&mut snapshots, &mut superseded, 12);
+    exchange.retain_assembly(12);
 
-    assert_eq!(snapshots.len(), 1);
-    assert!(snapshots.contains_key(&12));
-    assert_eq!(superseded, VecDeque::from([11]));
+    assert_eq!(exchange.assemblies.len(), 1);
+    assert!(exchange.assemblies.contains_key(&12));
+    assert_eq!(exchange.superseded, VecDeque::from([11]));
 }
 
 #[test]
 fn expired_snapshot_assemblies_are_added_to_superseded_window() {
-    let mut snapshots = HashMap::new();
-    let mut superseded = VecDeque::new();
+    let mut exchange = TopologyExchange::default();
     let started = Instant::now()
         .checked_sub(topology_snapshot_reassembly_timeout() + std::time::Duration::from_secs(1))
         .unwrap();
-    snapshots.insert(
-        13,
-        SnapshotAssembly {
-            chunks: vec![None],
-            bytes: 0,
-            lsa_count: 0,
-            neighbors: 0,
-            started,
-        },
-    );
+    exchange.assemblies.insert(13, assembly(started));
 
-    assert!(prune_expired_snapshot_assemblies(
-        &mut snapshots,
-        &mut superseded,
-    ));
-    assert!(snapshots.is_empty());
-    assert_eq!(superseded, VecDeque::from([13]));
+    assert!(exchange.prune_expired_assemblies());
+    assert!(exchange.assemblies.is_empty());
+    assert_eq!(exchange.superseded, VecDeque::from([13]));
 }
 
 #[test]
 fn superseded_snapshot_window_deduplicates_and_evicts_old_ids() {
-    let mut superseded = VecDeque::new();
-    remember_superseded_snapshot(&mut superseded, 1);
-    remember_superseded_snapshot(&mut superseded, 1);
-    assert_eq!(superseded, VecDeque::from([1]));
+    let mut exchange = TopologyExchange::default();
+    exchange.remember_superseded(1);
+    exchange.remember_superseded(1);
+    assert_eq!(exchange.superseded, VecDeque::from([1]));
     for sync_id in 2..=(RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS as u64 + 2) {
-        remember_superseded_snapshot(&mut superseded, sync_id);
+        exchange.remember_superseded(sync_id);
     }
-    assert_eq!(superseded.len(), RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS);
-    assert!(!superseded.contains(&1));
-
-    let mut snapshots = HashMap::from([
-        (
-            20,
-            SnapshotAssembly {
-                chunks: vec![None],
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: Instant::now(),
-            },
-        ),
-        (
-            21,
-            SnapshotAssembly {
-                chunks: vec![None],
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: Instant::now(),
-            },
-        ),
-    ]);
-    discard_snapshot_assemblies(&mut snapshots, &mut superseded);
-    assert!(snapshots.is_empty());
-    assert!(superseded.contains(&20));
-    assert!(superseded.contains(&21));
-
-    let mut topology_sync = TopologySyncState::new();
-    topology_sync.begin_receive(99);
-    invalidate_topology_receive(
-        &mut topology_sync,
-        &mut snapshots,
-        &mut superseded,
-        Some(99),
+    assert_eq!(
+        exchange.superseded.len(),
+        RECENT_SUPERSEDED_TOPOLOGY_SNAPSHOTS
     );
-    assert_eq!(topology_sync.rx, TopologyRxState::AwaitingInitial);
-    assert!(superseded.contains(&99));
+    assert!(!exchange.superseded.contains(&1));
+
+    exchange.assemblies.insert(20, assembly(Instant::now()));
+    exchange.assemblies.insert(21, assembly(Instant::now()));
+    exchange.state.begin_receive(99);
+    exchange.invalidate_receive(Some(99));
+    assert!(exchange.assemblies.is_empty());
+    assert!(exchange.superseded.contains(&20));
+    assert!(exchange.superseded.contains(&21));
+    assert_eq!(exchange.state.rx, TopologyRxState::AwaitingInitial);
+    assert!(exchange.superseded.contains(&99));
 }
 
 #[test]
@@ -362,7 +323,7 @@ async fn control_admission_retry_retries_only_local_transient_failures() {
         Err(LinkError::ControlStreamTimeout),
         Ok(()),
     ]);
-    send_control_with_admission_retry(&link, &ControlMessage::Ping)
+    send_control_retrying(&link, &ControlMessage::Ping, &ADMISSION_RETRY)
         .await
         .unwrap();
     let messages = link.controls();
@@ -375,7 +336,7 @@ async fn control_admission_retry_retries_only_local_transient_failures() {
 
     let terminal = control_test_link([Err(LinkError::WouldBlock)]);
     assert!(matches!(
-        send_control_with_admission_retry(&terminal, &ControlMessage::Pong).await,
+        send_control_retrying(&terminal, &ControlMessage::Pong, &ADMISSION_RETRY).await,
         Err(carrier::CarrierError::WouldBlock)
     ));
     assert_eq!(terminal.controls().len(), 1);
@@ -417,12 +378,6 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
     assert_eq!(failed.controls().len(), 1);
 }
 
-#[test]
-fn registered_link_lookup_handles_empty_registry() {
-    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    assert!(registered_link_by_instance(&links, 42).is_none());
-}
-
 #[tokio::test]
 async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let client_key = identity::generate();
@@ -458,10 +413,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let client_identity = identity::NodeId::of(&client_key.verifying_key());
 
     let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), server_link.clone());
+    let server = runtime.links.insert(server_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
         crate::circuit::RouterPolicy {
@@ -472,7 +424,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     ));
     let supervisor = crate::task::DaemonSupervisor::default();
     spawn_control_handler(
-        server_link.clone(),
+        server.clone(),
         ControlHandlerContext {
             router,
             runtime: runtime.clone(),
@@ -650,7 +602,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !server_link.topology_ready() {
+        while !server.sync.is_ready() {
             tokio::task::yield_now().await;
         }
     })
@@ -1394,15 +1346,7 @@ async fn control_handler_closes_link_when_initial_snapshot_send_fails() {
     harness
         .server_link
         .close("initial snapshot send failure test");
-    spawn(
-        harness.server_link.clone(),
-        ControlHandlerContext {
-            router: harness.router.clone(),
-            runtime: harness.runtime.clone(),
-            identity: Arc::new(harness.server_key.clone()),
-            supervisor: harness.supervisor.clone(),
-        },
-    );
+    harness.spawn_handler();
     // The failed initial Snapshot send closes the Link and the handler
     // cleanup unregisters it.
     harness
@@ -1439,7 +1383,7 @@ async fn wait_for_any_link_returns_registered_link_or_times_out() {
     .expect("registered link is returned immediately");
     assert_eq!(found.instance(), harness.server_link.instance());
 
-    let empty: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let empty = LinkRegistry::default();
     assert!(
         wait_for_any_link(&empty, &opens, std::time::Duration::ZERO)
             .await
@@ -2009,11 +1953,8 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .peers
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
-    {
-        let mut registered = runtime.links.lock();
-        registered.insert("client".into(), server_client_link.clone());
-        registered.insert("downstream".into(), server_downstream_link.clone());
-    }
+    let server_client = runtime.links.insert(server_client_link.clone());
+    runtime.links.insert(server_downstream_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
         crate::circuit::RouterPolicy {
@@ -2028,7 +1969,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     ));
     let supervisor = crate::task::DaemonSupervisor::default();
     spawn_control_handler(
-        server_client_link.clone(),
+        server_client,
         ControlHandlerContext {
             router: router.clone(),
             runtime: runtime.clone(),
@@ -2320,24 +2261,47 @@ async fn control_admission_retry_surfaces_error_after_exhausting_attempts() {
         Err(LinkError::AdmissionRejected),
     ]);
     assert!(matches!(
-        send_control_with_admission_retry(&link, &ControlMessage::Ping).await,
+        send_control_retrying(&link, &ControlMessage::Ping, &ADMISSION_RETRY).await,
         Err(carrier::CarrierError::AdmissionRejected)
     ));
-    assert_eq!(link.controls().len(), CONTROL_ADMISSION_RETRY_ATTEMPTS);
+    assert_eq!(
+        link.controls().len(),
+        usize::from(CONTROL_ADMISSION_RETRY_ATTEMPTS)
+    );
+}
+
+#[tokio::test]
+async fn control_retry_policy_bounds_attempts_and_selects_retried_failures() {
+    const RETRY_ANY: ControlRetry = ControlRetry {
+        attempts: 2,
+        attempt_timeout: None,
+        backoff: |_| std::time::Duration::ZERO,
+        retryable: |_| true,
+    };
+    let link = control_test_link([
+        Err(LinkError::EndpointClosed),
+        Err(LinkError::WouldBlock),
+        Ok(()),
+    ]);
+    assert!(matches!(
+        send_control_retrying(&link, &ControlMessage::Ping, &RETRY_ANY).await,
+        Err(carrier::CarrierError::WouldBlock)
+    ));
+    assert_eq!(link.controls().len(), 2);
 }
 
 #[tokio::test]
 async fn wait_for_any_link_wakes_when_a_link_registers() {
     let harness = LiveControlHarness::new_without_handler(0).await;
     let opens = harness.runtime.circuits.opens.clone();
-    let registry: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let registry = LinkRegistry::default();
     let registering = tokio::spawn({
         let registry = registry.clone();
         let opens = opens.clone();
         let link = harness.server_link.clone();
         async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            registry.lock().insert("client".into(), link);
+            registry.insert(link);
             opens.request_reconcile();
         }
     });
@@ -2389,7 +2353,7 @@ async fn control_handler_flushes_queued_topology_deltas_once_ready() {
     // wake that iteration; Delta and Pong travel on independent streams,
     // so their arrival order is not asserted.
     let local = test_lsa(harness.server_identity, &harness.server_key, 2);
-    assert!(harness.server_link.queue_topology_deltas(vec![local]).await);
+    assert!(harness.server_sync.queue_deltas(vec![local]).await);
     harness
         .client_link
         .send_control(&ControlMessage::Ping)
@@ -2430,7 +2394,7 @@ async fn control_handler_resends_snapshot_after_inbound_recovery() {
     // RFC-0016: a fresh inbound Snapshot while our outbound direction is
     // unsynchronized (and no Snapshot is pending) triggers a one-shot
     // outbound resend so the peer can recover toward us too.
-    harness.server_link.mark_topology_outbound_unsynchronized();
+    harness.server_sync.mark_outbound_unsynchronized();
     let lsa = test_lsa(harness.client_identity, &harness.client_key, 1);
     harness
         .client_link
@@ -2465,7 +2429,7 @@ async fn control_handler_resends_snapshot_after_inbound_recovery() {
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !harness.server_link.topology_ready() {
+        while !harness.server_sync.is_ready() {
             tokio::task::yield_now().await;
         }
     })
@@ -2508,7 +2472,7 @@ async fn control_handler_closes_when_inbound_recovery_resend_exhausts_budget() {
         harness.recv_client_control().await,
         ControlMessage::Pong
     ));
-    harness.server_link.mark_topology_outbound_unsynchronized();
+    harness.server_sync.mark_outbound_unsynchronized();
     let lsa = test_lsa(harness.client_identity, &harness.client_key, 1);
     harness
         .client_link
@@ -2534,13 +2498,10 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
     harness.server_link.set_healthy(true);
     mark_link(&harness.runtime.state, "client", true, None).await;
 
-    // Replace the registry entry with a different Link instance: FEC
-    // health transitions from the stale instance must not touch status.
-    harness
-        .runtime
-        .links
-        .lock()
-        .insert("client".into(), harness.client_link.clone());
+    // Once the Link is no longer its peer's current Link, for example
+    // because a reconnect replaced it, its FEC health transitions must not
+    // touch status.
+    assert!(harness.runtime.links.remove(&harness.server_link));
     for report_id in 1..=3u64 {
         harness
             .client_link
@@ -2554,7 +2515,7 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
             .unwrap();
     }
     // The Link itself still degrades (proof the reports were processed),
-    // but the status entry keeps the replacement's health untouched.
+    // but the status entry is left untouched.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while harness.server_link.is_healthy() {
             tokio::task::yield_now().await;
@@ -2655,11 +2616,8 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
         .peers
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
-    {
-        let mut registered = runtime.links.lock();
-        registered.insert("client".into(), server_client_link.clone());
-        registered.insert("downstream".into(), server_downstream_link.clone());
-    }
+    let server_client = runtime.links.insert(server_client_link.clone());
+    let server_downstream = runtime.links.insert(server_downstream_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
         crate::circuit::RouterPolicy {
@@ -2673,7 +2631,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
         runtime.links.clone(),
     ));
     let supervisor = crate::task::DaemonSupervisor::default();
-    for link in [&server_client_link, &server_downstream_link] {
+    for link in [&server_client, &server_downstream] {
         spawn_control_handler(
             link.clone(),
             ControlHandlerContext {
@@ -2771,9 +2729,9 @@ async fn saturate_control_streams(link: &Arc<carrier::Link>) {
 
 /// Wait until the handler has both inbound and outbound topology flags
 /// set, which also proves a pending outbound Snapshot was acknowledged.
-async fn wait_until_topology_ready(link: &Arc<carrier::Link>) {
+async fn wait_until_topology_ready(sync: &TopologySyncSession) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !link.topology_ready() {
+        while !sync.is_ready() {
             tokio::task::yield_now().await;
         }
     })
@@ -2804,7 +2762,7 @@ async fn control_handler_closes_link_when_delta_flush_fails() {
         harness.recv_client_control().await,
         ControlMessage::TopologySyncAck { sync_id: 990 }
     ));
-    wait_until_topology_ready(&harness.server_link).await;
+    wait_until_topology_ready(&harness.server_sync).await;
     // A single LSA whose neighbor list exceeds the reliable control
     // message limit cannot be chunked: the flush fails before any frame
     // is written and the handler closes the Link.
@@ -2822,7 +2780,7 @@ async fn control_handler_closes_link_when_delta_flush_fails() {
             3_000
         ],
     );
-    assert!(harness.server_link.queue_topology_deltas(vec![huge]).await);
+    assert!(harness.server_sync.queue_deltas(vec![huge]).await);
     // Wake the parked handler so it reaches the flush check.
     harness
         .client_link
@@ -2852,7 +2810,7 @@ async fn control_handler_marks_inbound_unsynchronized_when_snapshot_reack_fails(
         harness.recv_client_control().await,
         ControlMessage::TopologySyncAck { sync_id: 991 }
     ));
-    wait_until_topology_ready(&harness.server_link).await;
+    wait_until_topology_ready(&harness.server_sync).await;
     saturate_control_streams(&harness.server_link).await;
     // A retransmitted already-completed Snapshot is re-ACKed without a
     // second apply.  With the stream backlog full every bounded ACK
@@ -2860,7 +2818,7 @@ async fn control_handler_marks_inbound_unsynchronized_when_snapshot_reack_fails(
     // unsynchronized instead of pretending the re-ACK was delivered.
     harness.client_link.send_control(&snapshot).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
-        while harness.server_link.topology_ready() {
+        while harness.server_sync.is_ready() {
             tokio::task::yield_now().await;
         }
     })
@@ -2890,11 +2848,11 @@ async fn control_handler_marks_inbound_unsynchronized_when_snapshot_ack_fails() 
     // The apply succeeds and the Link briefly reports ready (which also
     // proves the initial outbound Snapshot was already acknowledged, so
     // no outbound Snapshot is pending anymore)...
-    wait_until_topology_ready(&harness.server_link).await;
+    wait_until_topology_ready(&harness.server_sync).await;
     // ...but the ACK cannot be delivered: after the bounded attempts the
     // inbound direction is marked unsynchronized again.
     tokio::time::timeout(std::time::Duration::from_secs(6), async {
-        while harness.server_link.topology_ready() {
+        while harness.server_sync.is_ready() {
             tokio::task::yield_now().await;
         }
     })
@@ -2928,7 +2886,7 @@ async fn control_handler_resends_snapshot_after_inbound_recovery_within_bounds()
     // A fresh inbound Snapshot repairs our inbound direction and also
     // requests one outbound recovery Snapshot. Valid topology bounds keep
     // this resend within the wire limits, so acknowledge it normally.
-    harness.server_link.mark_topology_outbound_unsynchronized();
+    harness.server_sync.mark_outbound_unsynchronized();
     let lsa = test_lsa(harness.client_identity, &harness.client_key, 1);
     harness
         .client_link
@@ -3221,8 +3179,8 @@ struct ThreeNodeHarness {
     downstream_identity: NodeId,
     client_link: Arc<carrier::Link>,
     downstream_link: Arc<carrier::Link>,
-    server_client_link: Arc<carrier::Link>,
-    server_downstream_link: Arc<carrier::Link>,
+    server_client: RegisteredLink,
+    server_downstream: RegisteredLink,
     client_endpoint: carrier::LinkEndpoint,
     downstream_endpoint: carrier::LinkEndpoint,
     server_endpoint: Arc<carrier::LinkEndpoint>,
@@ -3306,11 +3264,8 @@ impl ThreeNodeHarness {
             .peers
             .insert("downstream".into(), peer("downstream", &downstream_key).1);
         let runtime = Runtime::new(config).unwrap();
-        {
-            let mut registered = runtime.links.lock();
-            registered.insert("client".into(), server_client_link.clone());
-            registered.insert("downstream".into(), server_downstream_link.clone());
-        }
+        let server_client = runtime.links.insert(server_client_link);
+        let server_downstream = runtime.links.insert(server_downstream_link);
         let router = Arc::new(Router::new(
             server_identity,
             crate::circuit::RouterPolicy {
@@ -3334,8 +3289,8 @@ impl ThreeNodeHarness {
             downstream_identity,
             client_link,
             downstream_link,
-            server_client_link,
-            server_downstream_link,
+            server_client,
+            server_downstream,
             client_endpoint,
             downstream_endpoint,
             server_endpoint,
@@ -3345,7 +3300,7 @@ impl ThreeNodeHarness {
         }
     }
 
-    fn spawn_handler(&self, link: &Arc<carrier::Link>) {
+    fn spawn_handler(&self, link: &RegisteredLink) {
         spawn_control_handler(
             link.clone(),
             ControlHandlerContext {
@@ -3387,11 +3342,11 @@ impl ThreeNodeHarness {
         );
         let binding = self
             .router
-            .handle_open(self.server_client_link.as_ref(), &open)
+            .handle_open(self.server_client.link.as_ref(), &open)
             .expect("relay open accepted")
             .expect("relay binding installed");
         self.router
-            .install_relay_open(self.server_client_link.clone(), &binding)
+            .install_relay_open(self.server_client.link.clone(), &binding)
             .expect("relay labels installed");
     }
 
@@ -3401,7 +3356,7 @@ impl ThreeNodeHarness {
             loop {
                 if self
                     .router
-                    .upstream(self.server_downstream_link.instance(), circuit_id)
+                    .upstream(self.server_downstream.link.instance(), circuit_id)
                     .is_none()
                 {
                     break;
@@ -3426,8 +3381,9 @@ impl ThreeNodeHarness {
     async fn shutdown(self) {
         self.client_link.close("three-node harness complete");
         self.downstream_link.close("three-node harness complete");
-        self.server_client_link.close("three-node harness complete");
-        self.server_downstream_link
+        self.server_client.link.close("three-node harness complete");
+        self.server_downstream
+            .link
             .close("three-node harness complete");
         self.client_endpoint
             .close(0u32.into(), b"three-node harness complete");
@@ -3446,7 +3402,7 @@ impl ThreeNodeHarness {
 async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
     init_tracing();
     let harness = ThreeNodeHarness::new().await;
-    harness.spawn_handler(&harness.server_downstream_link);
+    harness.spawn_handler(&harness.server_downstream);
     // Keep the downstream handler out of its snapshot recovery loop.
     ThreeNodeHarness::acknowledge_initial_snapshot(&harness.downstream_link).await;
 
@@ -3465,7 +3421,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
     assert!(
         harness
             .router
-            .upstream(harness.server_downstream_link.instance(), ack_circuit)
+            .upstream(harness.server_downstream.link.instance(), ack_circuit)
             .is_some()
     );
 
@@ -3475,7 +3431,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
     harness
         .client_endpoint
         .close(0u32.into(), b"relay feedback failure test");
-    ThreeNodeHarness::wait_until_link_closed(&harness.server_client_link).await;
+    ThreeNodeHarness::wait_until_link_closed(&harness.server_client.link).await;
 
     // An OPEN acknowledgement that cannot be relayed aborts the binding;
     // the compensating rejection is dropped with the dead source.
@@ -3534,7 +3490,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
 #[tokio::test]
 async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_relay() {
     let harness = ThreeNodeHarness::new().await;
-    harness.spawn_handler(&harness.server_downstream_link);
+    harness.spawn_handler(&harness.server_downstream);
     ThreeNodeHarness::acknowledge_initial_snapshot(&harness.downstream_link).await;
     let circuit_id = crate::circuit::CircuitId([229; 16]);
     harness.install_relay_binding(circuit_id, 230).await;
@@ -3573,7 +3529,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
     assert!(
         harness
             .router
-            .upstream(harness.server_downstream_link.instance(), circuit_id)
+            .upstream(harness.server_downstream.link.instance(), circuit_id)
             .is_some()
     );
 
@@ -3599,7 +3555,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
 async fn control_handler_breaks_circuit_when_renewal_relay_forward_fails() {
     init_tracing();
     let harness = ThreeNodeHarness::new().await;
-    harness.spawn_handler(&harness.server_client_link);
+    harness.spawn_handler(&harness.server_client);
     ThreeNodeHarness::acknowledge_initial_snapshot(&harness.client_link).await;
 
     let circuit_id = crate::circuit::CircuitId([231; 16]);
@@ -3632,7 +3588,7 @@ async fn control_handler_breaks_circuit_when_renewal_relay_forward_fails() {
     harness
         .downstream_endpoint
         .close(0u32.into(), b"renew relay failure test");
-    ThreeNodeHarness::wait_until_link_closed(&harness.server_downstream_link).await;
+    ThreeNodeHarness::wait_until_link_closed(&harness.server_downstream.link).await;
 
     harness
         .client_link
@@ -3661,26 +3617,21 @@ async fn control_handler_breaks_circuit_when_renewal_relay_forward_fails() {
 #[test]
 fn snapshot_reassembly_uses_the_earliest_deadline() {
     let now = Instant::now();
-    let mut snapshots = HashMap::new();
+    let mut exchange = TopologyExchange::default();
     for (sync_id, age) in [(1, 2_u64), (2, 6_u64)] {
-        snapshots.insert(
+        exchange.assemblies.insert(
             sync_id,
-            SnapshotAssembly {
-                chunks: Vec::new(),
-                bytes: 0,
-                lsa_count: 0,
-                neighbors: 0,
-                started: now
-                    .checked_sub(std::time::Duration::from_secs(age))
+            assembly(
+                now.checked_sub(std::time::Duration::from_secs(age))
                     .unwrap(),
-            },
+            ),
         );
     }
 
     assert_eq!(
-        next_snapshot_reassembly_deadline(&snapshots),
+        exchange.next_reassembly_deadline(),
         Some(
-            snapshots[&2]
+            exchange.assemblies[&2]
                 .started
                 .checked_add(topology_snapshot_reassembly_timeout())
                 .unwrap()
@@ -3690,7 +3641,7 @@ fn snapshot_reassembly_uses_the_earliest_deadline() {
 
 #[tokio::test]
 async fn single_link_startup_wait_honors_an_expired_deadline_without_polling() {
-    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let links = LinkRegistry::default();
     let opens = crate::circuit::lease::CircuitOpenManager::default();
     assert!(
         wait_for_any_link(&links, &opens, std::time::Duration::ZERO)
@@ -3719,10 +3670,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         .peers
         .insert("client".into(), crate::test_support::peer(client_public));
     let runtime = Runtime::new(config.clone()).unwrap();
-    runtime
-        .links
-        .lock()
-        .insert("client".into(), server_link.clone());
+    let server = runtime.links.insert(server_link.clone());
     let LinkPair {
         client_link: next_link,
         server_link: next_server_link,
@@ -3738,10 +3686,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     }
     .connect()
     .await;
-    runtime
-        .links
-        .lock()
-        .insert("next".into(), next_link.clone());
+    let next = runtime.links.insert(next_link.clone());
     let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
     let router = Arc::new(Router::new(
         identity::NodeId::of(&server_key.verifying_key()),
@@ -3754,7 +3699,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     ));
     let supervisor = DaemonSupervisor::default();
     spawn_control_handler(
-        server_link.clone(),
+        server.clone(),
         ControlHandlerContext {
             router: router.clone(),
             runtime: runtime.clone(),
@@ -3782,7 +3727,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         .unwrap();
 
     spawn_control_handler(
-        next_link.clone(),
+        next.clone(),
         ControlHandlerContext {
             router,
             runtime: runtime.clone(),
@@ -3828,9 +3773,9 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     ));
     // Simulate the ACK delivery failure after the snapshot was already
     // applied. A later retransmission must restore inbound readiness.
-    assert!(server_link.topology_ready());
-    server_link.mark_topology_inbound_unsynchronized();
-    assert!(!server_link.topology_ready());
+    assert!(server.sync.is_ready());
+    server.sync.mark_inbound_unsynchronized();
+    assert!(!server.sync.is_ready());
     client_link
         .send_control(&ControlMessage::TopologySync {
             mode: crate::control::TopologySyncMode::Snapshot,
@@ -3848,7 +3793,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
             .unwrap(),
         ControlMessage::TopologySyncAck { sync_id: received } if received == sync_id
     ));
-    assert!(server_link.topology_ready());
+    assert!(server.sync.is_ready());
 
     // A recovery Request arriving while a Snapshot is awaiting its ACK
     // must not clear a Delta queued after that Snapshot was fixed. The
@@ -3876,11 +3821,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         100,
         Vec::new(),
     );
-    assert!(
-        server_link
-            .queue_topology_deltas(vec![retained_delta.clone()])
-            .await
-    );
+    assert!(server.sync.queue_deltas(vec![retained_delta.clone()]).await);
     client_link
         .send_control(&ControlMessage::TopologySyncRequest { reason: 21 })
         .await
@@ -4007,7 +3948,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
             .unwrap(),
         ControlMessage::TopologySyncAck { sync_id: received } if received == sync_id
     ));
-    assert!(!server_link.topology_ready());
+    assert!(!server.sync.is_ready());
 
     // A fresh Snapshot is required to recover after the newer generation
     // failed; an old completed Snapshot cannot serve as a rollback.
@@ -4030,7 +3971,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         ControlMessage::TopologySyncAck { sync_id: received }
             if received == replacement_sync_id
     ));
-    assert!(server_link.topology_ready());
+    assert!(server.sync.is_ready());
 
     // A late chunk from a superseded Snapshot must not clear the newer
     // assembly. Otherwise the newer Snapshot can never complete and the
@@ -4316,8 +4257,6 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     // Link. The topology exchange above establishes the Link readiness;
     // the manual path then supplies the complete OPEN candidate without
     // requiring a TUN or a platform route.
-    client_link.mark_topology_snapshot_received();
-    client_link.mark_topology_snapshot_acknowledged();
     let mut source_config = crate::test_support::minimal_config();
     source_config.id = "client".into();
     source_config.identity_key = Some(identity::encode_secret(&client_key));
@@ -4334,10 +4273,8 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         },
     );
     let source_runtime = Runtime::new(source_config).unwrap();
-    source_runtime
-        .links
-        .lock()
-        .insert("server".into(), client_link.clone());
+    let client = source_runtime.links.insert(client_link.clone());
+    client.sync.mark_synchronized();
     let source_supervisor = DaemonSupervisor::default();
     let source_context = Arc::new(
         crate::daemon::circuit_reconciler::CircuitReconcileContext::new(
@@ -4356,7 +4293,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         source_runtime.links.clone(),
     ));
     spawn_control_handler(
-        client_link.clone(),
+        client,
         ControlHandlerContext {
             router: source_router,
             runtime: source_runtime.clone(),

@@ -19,9 +19,9 @@ pub(crate) async fn refresh_status_snapshot(
     supervisor: &DaemonSupervisor,
 ) {
     let metrics = links
-        .lock()
-        .iter()
-        .map(|(peer, link)| (peer.clone(), link.metrics()))
+        .snapshot()
+        .into_iter()
+        .map(|link| (link.peer.clone(), link.metrics()))
         .collect::<HashMap<_, _>>();
     let (dot, nodes, generation) = {
         let graph = topology.read().await;
@@ -55,7 +55,7 @@ pub(crate) async fn refresh_status_snapshot(
     state.read().await.status_refresh_done.notify_waiters();
 }
 
-pub(crate) async fn start_status_refresh(
+pub(crate) fn start_status_refresh(
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     links: crate::daemon::runtime::LinkRegistry,
     topology: Arc<tokio::sync::RwLock<Topology>>,
@@ -64,51 +64,49 @@ pub(crate) async fn start_status_refresh(
     supervisor: DaemonSupervisor,
 ) {
     let status_supervisor = supervisor.clone();
-    supervisor
-        .spawn(async move {
-            let mut rendered_topology_generation = None;
-            let mut last_refresh: Option<std::time::Instant> = None;
-            loop {
-                // Register before checking the pending flag so a request
-                // that lands between the check and the wait cannot be lost.
-                let requested = state.read().await.status_refresh_requested.clone();
-                let notified = requested.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if !state
-                    .read()
-                    .await
-                    .status_refresh_pending
-                    .swap(false, std::sync::atomic::Ordering::Acquire)
-                {
-                    notified.await;
-                }
-                // Coalesce high-frequency management queries: refresh at most
-                // once per second even when callers poll faster.  Requests
-                // that arrive during the quiet period stay pending and are
-                // served by the next refresh; their waiters time out and
-                // serve the previous snapshot, matching the old 1s polling
-                // freshness without a fixed background timer.
-                if let Some(previous) = last_refresh {
-                    let elapsed = previous.elapsed();
-                    if elapsed < STATUS_REFRESH_MIN_INTERVAL {
-                        tokio::time::sleep(STATUS_REFRESH_MIN_INTERVAL - elapsed).await;
-                    }
-                }
-                refresh_status_snapshot(
-                    &state,
-                    &links,
-                    &topology,
-                    &observability,
-                    &directory,
-                    &mut rendered_topology_generation,
-                    &status_supervisor,
-                )
-                .await;
-                last_refresh = Some(std::time::Instant::now());
+    supervisor.spawn_until_cancelled(async move {
+        let mut rendered_topology_generation = None;
+        let mut last_refresh: Option<std::time::Instant> = None;
+        loop {
+            // Register before checking the pending flag so a request
+            // that lands between the check and the wait cannot be lost.
+            let requested = state.read().await.status_refresh_requested.clone();
+            let notified = requested.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !state
+                .read()
+                .await
+                .status_refresh_pending
+                .swap(false, std::sync::atomic::Ordering::Acquire)
+            {
+                notified.await;
             }
-        })
-        .await;
+            // Coalesce high-frequency management queries: refresh at most
+            // once per second even when callers poll faster.  Requests
+            // that arrive during the quiet period stay pending and are
+            // served by the next refresh; their waiters time out and
+            // serve the previous snapshot, matching the old 1s polling
+            // freshness without a fixed background timer.
+            if let Some(previous) = last_refresh {
+                let elapsed = previous.elapsed();
+                if elapsed < STATUS_REFRESH_MIN_INTERVAL {
+                    tokio::time::sleep(STATUS_REFRESH_MIN_INTERVAL - elapsed).await;
+                }
+            }
+            refresh_status_snapshot(
+                &state,
+                &links,
+                &topology,
+                &observability,
+                &directory,
+                &mut rendered_topology_generation,
+                &status_supervisor,
+            )
+            .await;
+            last_refresh = Some(std::time::Instant::now());
+        }
+    });
 }
 
 const STATUS_REFRESH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -125,7 +123,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let directory = crate::test_support::directory(&config);
@@ -196,7 +194,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let directory = crate::test_support::directory(&config);
@@ -282,10 +280,8 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let directory = crate::test_support::directory(&config);
@@ -318,7 +314,7 @@ mod tests {
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let observability = Arc::new(Observability::new(0));
         let supervisor = DaemonSupervisor::default();
@@ -329,8 +325,7 @@ mod tests {
             observability.clone(),
             crate::test_support::directory(&config),
             supervisor.clone(),
-        )
-        .await;
+        );
 
         let done = state.read().await.status_refresh_done.clone();
         let first = done.notified();

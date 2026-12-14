@@ -22,7 +22,7 @@ pub(crate) async fn build_route_snapshot(
     topology: &SharedTopology,
     circuit_opens: &crate::circuit::lease::CircuitOpenManager,
 ) -> dataplane::RouteSnapshot {
-    let connected = links.lock().values().cloned().collect::<Vec<_>>();
+    let connected = links.snapshot();
     let active_circuits = circuit_opens
         .active_circuits()
         .into_iter()
@@ -161,7 +161,7 @@ mod tests {
     use crate::identity;
     use crate::test_support::{LinkPairSpec, directory, link_pair};
     use crate::topology::Topology;
-    use std::{collections::HashMap, sync::Arc};
+    use std::sync::Arc;
 
     fn config_with_exit_route(exit_key: &ed25519_dalek::SigningKey, prefixes: &[&str]) -> Config {
         let routes = prefixes
@@ -181,7 +181,7 @@ mod tests {
     #[tokio::test]
     async fn empty_active_snapshot_has_no_secure_or_domain_bindings() {
         let config = crate::test_support::minimal_config();
-        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
 
@@ -199,10 +199,8 @@ mod tests {
             config_with_exit_route(&pair.client_key, &["198.51.100.0/24", "198.51.101.0/24"]);
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
         opens.activate(
@@ -229,7 +227,7 @@ mod tests {
     #[tokio::test]
     async fn route_snapshot_skips_route_imports_without_active_circuits() {
         let pair = link_pair().await;
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
 
@@ -245,7 +243,7 @@ mod tests {
         let config = config_with_exit_route(&pair.client_key, &["198.51.100.0/24"]);
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let links = LinkRegistry::default();
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
 
         // A one-hop lease has no second hop to bridge.
@@ -293,10 +291,8 @@ mod tests {
         );
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         // The empty topology has no relay -> exit advertisement, so neither
         // path evidence nor an existing proof is available.
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
@@ -335,10 +331,8 @@ mod tests {
         assert!(!config.domain_route_imports().is_empty());
         let local = directory(&config).local();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
-            "client".to_owned(),
-            pair.server_link.clone(),
-        )])));
+        let links = LinkRegistry::default();
+        links.insert(pair.server_link.clone());
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = crate::circuit::lease::CircuitOpenManager::default();
         opens.activate(

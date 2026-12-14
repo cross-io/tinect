@@ -158,7 +158,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
             transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
             ..Default::default()
         },
-        Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        crate::daemon::runtime::LinkRegistry::default(),
     ));
     circuit_router.bind_test_exit(
         crate::circuit::BindingKey::new(server_link.instance(), circuit_id),
@@ -471,7 +471,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
                 transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
                 ..Default::default()
             },
-            Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            crate::daemon::runtime::LinkRegistry::default(),
         )),
         circuit_dns: CircuitDnsClient::default(),
     };
@@ -1021,7 +1021,7 @@ fn test_receive_context(
                 transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
                 ..Default::default()
             },
-            Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            crate::daemon::runtime::LinkRegistry::default(),
         )),
         circuit_opens: CircuitOpenManager::default(),
         return_flows: crate::return_path::ReturnFlowTable::default(),
@@ -1043,7 +1043,7 @@ fn test_inbound_dispatch(identity: Arc<SigningKey>) -> InboundDispatch {
                 transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
                 ..Default::default()
             },
-            Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            crate::daemon::runtime::LinkRegistry::default(),
         )),
         circuit_dns: CircuitDnsClient::default(),
     }

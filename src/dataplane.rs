@@ -4846,7 +4846,7 @@ mod path_mtu_tests {
                 transit: crate::policy::TransitPolicy::new(false, std::collections::HashMap::new()),
                 ..Default::default()
             },
-            Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            crate::daemon::runtime::LinkRegistry::default(),
         ));
         circuit_router.bind_test_exit(
             crate::circuit::BindingKey::new(server_link.instance(), circuit_id),

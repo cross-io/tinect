@@ -19,9 +19,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential curl libmnl-dev pkg-config shellcheck xz-utils
+        run: scripts/ci-apt-install.sh build-essential curl libmnl-dev pkg-config shellcheck xz-utils
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -47,12 +45,13 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - name: Validate integration test scripts
         run: |
-          bash -n tests/*.sh tests/lib/remote.sh
+          bash -n tests/*.sh tests/lib/remote.sh scripts/ci-apt-install.sh
           # Test daemons deliberately run under sudo while their logs stay
           # user-owned. Dynamic `$PWD` imports and short-circuit cleanup
           # guards are intentionally used across the existing fixtures; keep
           # ShellCheck for diagnostics outside those established patterns.
           shellcheck -x -e SC1090,SC1091,SC2015,SC2024,SC2034,SC2329 tests/*.sh tests/lib/remote.sh
+          shellcheck scripts/ci-apt-install.sh
       - name: Build release test binaries
         run: |
           cargo build --release --features integration-test-timing
@@ -81,9 +80,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install coverage build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential curl gnupg jq libmnl-dev pkg-config xz-utils
+        run: scripts/ci-apt-install.sh build-essential curl gnupg jq libmnl-dev pkg-config xz-utils
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: llvm-tools-preview
@@ -316,9 +313,7 @@ jobs:
               echo "network test runtime is unavailable and apt-get is not installed" >&2
               exit 1
             fi
-            sudo -n apt-get update
-            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-              --no-install-recommends \
+            scripts/ci-apt-install.sh --no-install-recommends \
               conntrack \
               coreutils iproute2 iputils-ping nftables python3 strace sudo tcpdump
           fi

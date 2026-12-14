@@ -4,7 +4,11 @@
 //! datagram transport regardless of UDP vs quicp scheme.
 #![cfg(target_os = "linux")]
 
-use super::{BareDatagram, CarrierError, InboundPacketKind};
+use super::{
+    CarrierError, InboundPacketKind,
+    underlay::{ReaderShutdown, ReceiveIdRoutes},
+};
+use crate::platform::quicp::RawTcpSocket;
 use quinn::{AsyncUdpSocket, UdpPoller, udp::RecvMeta};
 use std::{
     collections::{HashMap, VecDeque},
@@ -15,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, futures::OwnedNotified, mpsc};
+use tokio::sync::{Notify, futures::OwnedNotified};
 
 const MAX_QUICP_SESSIONS: usize = 4_096;
 const MAX_QUICP_PENDING_PER_SESSION: usize = 32;
@@ -98,10 +102,6 @@ fn accepts_destination(local: SocketAddr, destination: SocketAddr) -> bool {
         && (local.ip().is_unspecified() || destination.ip() == local.ip())
 }
 
-fn bare_receive_id(packet: &[u8]) -> Option<u32> {
-    (packet.len() >= 5).then(|| u32::from_be_bytes(packet[1..5].try_into().expect("receive id")))
-}
-
 fn fill_received_datagrams(
     received: &mut VecDeque<(SocketAddr, Vec<u8>)>,
     local: SocketAddr,
@@ -135,13 +135,14 @@ fn fill_received_datagrams(
 #[derive(Debug)]
 pub(crate) struct QuicpSocket {
     local: SocketAddr,
-    raw: Arc<crate::platform::quicp::RawTcpSocket>,
+    raw: Arc<RawTcpSocket>,
     sessions: Arc<Mutex<HashMap<SocketAddr, QuicpSession>>>,
     received: Mutex<VecDeque<(SocketAddr, Vec<u8>)>>,
-    bare_routes: Mutex<HashMap<u32, mpsc::Sender<BareDatagram>>>,
+    pub(super) receive_ids: ReceiveIdRoutes,
     notify: Arc<Notify>,
     waiter: Mutex<Option<Pin<Box<OwnedNotified>>>>,
     reset_key: Option<Vec<u8>>,
+    shutdown: ReaderShutdown,
 }
 
 impl QuicpSocket {
@@ -150,14 +151,35 @@ impl QuicpSocket {
         fwmark: Option<u32>,
         reset_key: Option<&[u8]>,
     ) -> Result<Arc<Self>, CarrierError> {
-        let (raw, local) = crate::platform::quicp::RawTcpSocket::open(bind, fwmark)
-            .map_err(|e| CarrierError::Protocol(e.to_string()))?;
+        let (raw, local) =
+            RawTcpSocket::open(bind, fwmark).map_err(|e| CarrierError::Protocol(e.to_string()))?;
         tracing::info!(%local, "quicp socket created");
-        let sessions: Arc<Mutex<HashMap<SocketAddr, QuicpSession>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let sessions_ref = Arc::downgrade(&sessions);
-        let raw = Arc::new(raw);
-        let raw_for_task = Arc::downgrade(&raw);
+        Ok(Self::from_raw(raw, local, reset_key).start())
+    }
+
+    /// Wraps an opened raw transport without starting any background task.
+    fn from_raw(raw: RawTcpSocket, local: SocketAddr, reset_key: Option<&[u8]>) -> Self {
+        Self {
+            local,
+            raw: Arc::new(raw),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            received: Mutex::new(VecDeque::new()),
+            receive_ids: ReceiveIdRoutes::default(),
+            notify: Arc::new(Notify::new()),
+            waiter: Mutex::new(None),
+            reset_key: reset_key.map(ToOwned::to_owned),
+            shutdown: ReaderShutdown::default(),
+        }
+    }
+
+    /// Spawns the session reaper and the raw reader.  Neither task keeps the
+    /// socket alive: dropping the last handle runs `Drop` (RSTs to peers)
+    /// and releases the raw socket and its RST guard without waiting for
+    /// another inbound packet.
+    fn start(self) -> Arc<Self> {
+        let socket = Arc::new(self);
+        let sessions_ref = Arc::downgrade(&socket.sessions);
+        let raw_for_task = Arc::downgrade(&socket.raw);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             loop {
@@ -185,66 +207,38 @@ impl QuicpSocket {
                 }
             }
         });
-        let socket = Arc::new(Self {
-            local,
-            raw,
-            sessions,
-            received: Mutex::new(VecDeque::new()),
-            bare_routes: Mutex::new(HashMap::new()),
-            notify: Arc::new(Notify::new()),
-            waiter: Mutex::new(None),
-            reset_key: reset_key.map(ToOwned::to_owned),
-        });
-        let socket_ref = Arc::downgrade(&socket);
+        let reader = Arc::downgrade(&socket);
+        let raw = socket.raw.clone();
+        let shutdown = socket.shutdown.signal();
         tokio::spawn(async move {
+            tokio::pin!(shutdown);
             loop {
-                let Some(socket) = socket_ref.upgrade() else {
-                    break;
+                let received = tokio::select! {
+                    result = std::future::poll_fn(|cx| raw.poll_recv(cx)) => result,
+                    () = &mut shutdown => break,
                 };
-                let packet = match std::future::poll_fn(|cx| socket.raw.poll_recv(cx)).await {
+                let packet = match received {
                     Ok(packet) => packet,
                     Err(error) => {
                         tracing::debug!(%error, "fake-TCP reader stopped");
                         break;
                     }
                 };
+                let Some(socket) = reader.upgrade() else {
+                    break;
+                };
                 let _ = socket.receive_one(&packet);
-                while let Ok(Some(packet)) = socket.raw.try_recv() {
+                while let Ok(Some(packet)) = raw.try_recv() {
                     let _ = socket.receive_one(&packet);
                 }
                 socket.notify.notify_waiters();
             }
         });
-        Ok(socket)
+        socket
     }
     fn send_raw(&self, outbound: &tinect_fake_tcp::OutboundPacket) -> io::Result<()> {
         self.raw
             .try_send(&outbound.bytes, outbound.packet.destination)
-    }
-    pub(crate) fn register_receive_id(&self, id: u32) -> io::Result<mpsc::Receiver<BareDatagram>> {
-        if id == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "zero receive id",
-            ));
-        }
-        let (sender, receiver) = mpsc::channel(1024);
-        if self
-            .bare_routes
-            .lock()
-            .unwrap()
-            .insert(id, sender)
-            .is_some()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "receive id already registered",
-            ));
-        }
-        Ok(receiver)
-    }
-    pub(crate) fn unregister_receive_id(&self, id: u32) {
-        self.bare_routes.lock().unwrap().remove(&id);
     }
     pub(crate) fn send_bare(&self, remote: SocketAddr, frame: &[u8]) -> io::Result<usize> {
         let mut sessions = self.sessions.lock().unwrap();
@@ -288,18 +282,6 @@ impl QuicpSocket {
             session.pending.push_back(frame.to_vec());
         }
         Ok(frame.len())
-    }
-    fn divert_bare(&self, source: SocketAddr, packet: &[u8]) {
-        let Some(id) = bare_receive_id(packet) else {
-            return;
-        };
-        let sender = self.bare_routes.lock().unwrap().get(&id).cloned();
-        if let Some(sender) = sender {
-            let _ = sender.try_send(BareDatagram {
-                source,
-                frame: packet.to_vec(),
-            });
-        }
     }
     fn drain_pending(&self, session: &mut QuicpSession) -> io::Result<()> {
         while let Some(payload) = session.pending.pop_front() {
@@ -384,7 +366,7 @@ impl QuicpSocket {
             }
             if let Some(payload) = event.datagram {
                 if super::classify_inbound_packet(&payload) == InboundPacketKind::BarePhysical {
-                    self.divert_bare(remote, &payload);
+                    self.receive_ids.dispatch(remote, &payload);
                 } else {
                     let mut received = self.received.lock().unwrap();
                     if received.len() < MAX_QUICP_RECEIVED {
@@ -433,7 +415,7 @@ fn random_initial_sequence() -> u32 {
 }
 
 #[derive(Debug)]
-struct QuicpPoller(Arc<crate::platform::quicp::RawTcpSocket>);
+struct QuicpPoller(Arc<RawTcpSocket>);
 impl UdpPoller for QuicpPoller {
     fn poll_writable(
         self: Pin<&mut Self>,
@@ -568,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn destination_and_receive_id_helpers_reject_mismatches_and_short_packets() {
+    fn destination_helper_rejects_mismatched_addresses_and_ports() {
         let local = "192.0.2.10:443".parse().unwrap();
         assert!(accepts_destination(
             local,
@@ -592,9 +574,6 @@ mod tests {
             wildcard,
             "198.51.100.10:444".parse().unwrap()
         ));
-
-        assert_eq!(bare_receive_id(&[0, 1, 2, 3]), None);
-        assert_eq!(bare_receive_id(&[0, 1, 2, 3, 4]), Some(0x0102_0304));
     }
 
     #[test]
@@ -835,16 +814,7 @@ mod tests {
         let server_addr = server.local_addr().unwrap();
         let client_addr = client.local_addr().unwrap();
 
-        assert!(server.register_receive_id(0).is_err());
-        let _bare_receiver = server.register_receive_id(7).unwrap();
-        assert_eq!(
-            server.register_receive_id(7).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        server.unregister_receive_id(7);
-        let mut bare_receiver = server.register_receive_id(7).unwrap();
-
-        server.divert_bare(client_addr, &[crate::physical::FORM_KEEPALIVE]);
+        let mut bare_receiver = server.receive_ids.register(7).unwrap();
         server.receive_one(&[]).unwrap();
         let mut foreign = tinect_fake_tcp::FakeTcpSession::client_with_reset_key(
             "127.0.0.1:40000".parse().unwrap(),
@@ -985,17 +955,8 @@ mod tests {
     /// session-table logic runs without raw-socket privileges.  No background
     /// reader/reaper tasks are spawned, keeping the tests deterministic.
     fn udp_test_socket(bind: SocketAddr, reset_key: Option<&[u8]>) -> io::Result<QuicpSocket> {
-        let (raw, local) = crate::platform::quicp::RawTcpSocket::udp_backed_for_test(bind)?;
-        Ok(QuicpSocket {
-            local,
-            raw: Arc::new(raw),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            received: Mutex::new(VecDeque::new()),
-            bare_routes: Mutex::new(HashMap::new()),
-            notify: Arc::new(Notify::new()),
-            waiter: Mutex::new(None),
-            reset_key: reset_key.map(ToOwned::to_owned),
-        })
+        let (raw, local) = RawTcpSocket::udp_backed_for_test(bind)?;
+        Ok(QuicpSocket::from_raw(raw, local, reset_key))
     }
 
     fn test_socket(bind: &str, reset_key: Option<&[u8]>) -> QuicpSocket {
@@ -1077,38 +1038,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn receive_id_registration_rejects_zero_duplicate_and_allows_reuse() {
+    async fn duplicate_receive_id_keeps_the_established_route_deliverable() {
         let socket = test_socket("127.0.0.1:0", None);
+        let local = socket.local_addr().unwrap();
+        let peer: SocketAddr = "127.0.0.1:46002".parse().unwrap();
+        let (mut peer_side, socket_side) = established_pair(local, peer, None);
+        insert_session(&socket, peer, socket_side, Vec::new(), None, Instant::now());
+
+        let mut established = socket.receive_ids.register(9).unwrap();
         assert_eq!(
-            socket.register_receive_id(0).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        let _first = socket.register_receive_id(9).unwrap();
-        assert_eq!(
-            socket.register_receive_id(9).unwrap_err().kind(),
+            socket.receive_ids.register(9).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        socket.unregister_receive_id(9);
-        let _second = socket.register_receive_id(9).unwrap();
-        socket.unregister_receive_id(9);
+
+        // The rejected duplicate must not have replaced (and so closed) the
+        // live Link's route.
+        let mut bare = vec![crate::physical::FORM_KEEPALIVE, 0, 0, 0, 9];
+        bare.resize(1 + 4 + 8 + 16, 0);
+        let packet = peer_side.encapsulate(&bare).unwrap();
+        socket.receive_one(&packet.bytes).unwrap();
+        let datagram = established
+            .try_recv()
+            .expect("the original route must stay registered and open");
+        assert_eq!(datagram.source, peer);
+        assert_eq!(datagram.frame, bare);
     }
 
     #[tokio::test]
-    async fn divert_bare_drops_short_unrouted_and_unregistered_frames() {
-        let socket = test_socket("127.0.0.1:0", None);
-        let source: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        socket.divert_bare(source, &[1, 2, 3]); // too short to carry an id
-        socket.divert_bare(source, &[0, 0, 0, 0, 9]); // id 9 not registered
+    async fn dropping_the_socket_releases_the_raw_socket_without_inbound_traffic() {
+        let (raw, local) =
+            RawTcpSocket::udp_backed_for_test("127.0.0.1:0".parse().unwrap()).unwrap();
+        let socket = QuicpSocket::from_raw(raw, local, None).start();
+        // Let the reader park in its receive before the last handle goes away.
+        tokio::task::yield_now().await;
+        drop(socket);
 
-        let mut receiver = socket.register_receive_id(9).unwrap();
-        socket.divert_bare(source, &[0, 0, 0, 0, 9, 0xaa]);
-        let datagram = receiver.recv().await.unwrap();
-        assert_eq!(datagram.source, source);
-        assert_eq!(datagram.frame, [0, 0, 0, 0, 9, 0xaa]);
-
-        socket.unregister_receive_id(9);
-        socket.divert_bare(source, &[0, 0, 0, 0, 9]);
-        assert!(receiver.try_recv().is_err());
+        // The UDP stand-in's port is free again only once the reader has
+        // released the raw socket; no packet arrives to wake it.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while std::net::UdpSocket::bind(local).is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reader must not keep the dropped socket alive");
     }
 
     #[tokio::test]
@@ -1343,7 +1316,7 @@ mod tests {
         let (mut peer_side, socket_side) = established_pair(local, peer, None);
         insert_session(&socket, peer, socket_side, Vec::new(), None, Instant::now());
 
-        let mut receiver = socket.register_receive_id(7).unwrap();
+        let mut receiver = socket.receive_ids.register(7).unwrap();
         let mut bare = vec![crate::physical::FORM_KEEPALIVE, 0, 0, 0, 7];
         bare.resize(1 + 4 + 8 + 16, 0);
         let packet = peer_side.encapsulate(&bare).unwrap();

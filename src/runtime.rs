@@ -312,20 +312,8 @@ fn configured_route_statuses(config: &Config) -> Vec<RouteStatus> {
 }
 
 pub fn circuit_statuses(config: &Config) -> Vec<CircuitStatus> {
-    let mut destinations = config
-        .peers
-        .iter()
-        .filter(|(_, peer)| !peer.paths.is_empty())
-        .map(|(name, _)| name.clone())
-        .chain(config.path_policies.keys().cloned())
-        .collect::<std::collections::BTreeSet<String>>();
-    destinations.extend(
-        config
-            .route_imports()
-            .into_iter()
-            .flat_map(|route| route.candidates.into_iter().map(|candidate| candidate.node)),
-    );
-    destinations
+    config
+        .circuit_destinations()
         .into_iter()
         .map(|destination| CircuitStatus {
             destination: destination.clone(),
@@ -370,6 +358,26 @@ mod tests {
         assert_eq!(routes[0].selector, "ip_cidr:192.0.2.0/24");
         assert_eq!(routes[0].entries, 1);
         assert_eq!(routes[0].candidates, vec!["direct (120)"]);
+    }
+
+    #[test]
+    fn circuit_statuses_include_domain_route_only_destinations() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = crate::identity::encode_public(&crate::identity::generate().verifying_key());
+        let path = directory.path().join("node.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "id: a\nidentity_key_path: node.key\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\nfake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  exit:\n    public_key: {key}\n    endpoints: []\n    routes: [{{domain: example.test, priority: 100}}]\n"
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(config.route_imports().is_empty());
+
+        let statuses = circuit_statuses(&config);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].destination, "exit");
     }
 
     #[test]

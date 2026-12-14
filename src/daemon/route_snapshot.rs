@@ -4,7 +4,7 @@
 //! platform routes, and nftables.
 
 use super::{
-    circuit_resolution::{active_path_has_valid_proof, is_configured_circuit_destination},
+    circuit_resolution::active_path_has_valid_proof,
     path_resolution::{PathEvidence, path_evidence},
 };
 use std::{collections::HashMap, sync::Arc};
@@ -63,8 +63,9 @@ pub(crate) async fn build_route_snapshot(
     // Only domain routing constructs this map. Ordinary IP-only nodes never
     // clone or allocate FakeIP upstream state.
     let mut domain_upstreams = HashMap::<String, Arc<[tinect::config::DnsServer]>>::new();
+    let destinations = c.circuit_destinations();
     for (domain_site, prefix, candidate) in route_specs {
-        if !is_configured_circuit_destination(c, &candidate.node) {
+        if !destinations.contains(&candidate.node) {
             continue;
         }
         let Some(peer) = c.peers.get(&candidate.node) else {

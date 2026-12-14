@@ -1,8 +1,7 @@
 //! Event-driven reconciliation of configured circuits.
 
 use super::circuit_resolution::{
-    DestinationResolution, ResolvedCandidate, active_path_has_valid_proof,
-    is_configured_circuit_destination, resolve_destination,
+    DestinationResolution, ResolvedCandidate, active_path_has_valid_proof, resolve_destination,
 };
 use super::control_handler::{
     CONTROL_ADMISSION_RETRY_ATTEMPTS, is_local_control_admission,
@@ -92,7 +91,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
     let supervisor = &context.supervisor;
     let source_key = &context.source_key;
     let c = runtime_config.as_ref();
-    let destinations = configured_circuit_destinations(c);
+    let destinations = c.circuit_destinations();
     // Configuration removal is an authoritative lifecycle event. Withdraw
     // the locally published snapshot even when CLOSE cannot be delivered;
     // the peer lease remains the crash/loss fallback.
@@ -214,8 +213,8 @@ mod renewal;
 mod retry;
 mod revoke;
 pub(crate) use candidate::{
-    CandidateFailure, configured_circuit_destinations, desired_resolution_for_candidate,
-    record_candidate_failure, secure_dataplane_required,
+    CandidateFailure, desired_resolution_for_candidate, record_candidate_failure,
+    secure_dataplane_required,
 };
 pub(crate) use context::CircuitReconcileContext;
 pub(crate) use migration::{log_migration_failure, unix_timestamp_secs, update_migration_status};

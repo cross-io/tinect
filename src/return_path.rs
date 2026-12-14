@@ -5,7 +5,11 @@
 //! boundary.  TCP/UDP source ports and ICMP Echo identifiers are rewritten
 //! only when their reverse tuple would otherwise collide.
 
-use crate::{circuit::CircuitId, link::LinkRef};
+use crate::{
+    circuit::CircuitId,
+    link::LinkRef,
+    packet::{AH, Direction, Transport, TransportIds},
+};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -134,28 +138,19 @@ impl ReturnFlowTable {
         circuit_id: CircuitId,
     ) -> Result<bool, &'static str> {
         let parsed = ParsedPacket::parse(packet).ok_or("malformed IP packet")?;
-        if parsed.protocol == 51 {
+        if parsed.transport.protocol == AH {
             return Err("AH cannot be return-path translated");
         }
-        let ids = match parsed.transport_ids(packet, Direction::Forward) {
-            Some(ids) => ids,
-            None if matches!(parsed.protocol, 6 | 17 | 58 | 1) => {
-                return Err("supported transport header is unavailable");
-            }
-            None => TransportIds {
-                source: 0,
-                destination: 0,
-                field_offset: None,
-                checksum_offset: None,
-                preserve_zero_checksum: false,
-            },
-        };
+        let ids = parsed
+            .transport
+            .ids(packet, Direction::Forward)
+            .ok_or("supported transport header is unavailable")?;
         let forward = ForwardTuple {
             source: parsed.source,
             destination: parsed.destination,
-            protocol: parsed.protocol,
-            source_id: ids.source,
-            destination_id: ids.destination,
+            protocol: ids.protocol,
+            source_id: ids.local,
+            destination_id: ids.remote,
             link_instance: link.instance(),
             circuit_id,
         };
@@ -169,10 +164,10 @@ impl ReturnFlowTable {
             if flow.fake_destination != fake_destination {
                 return Err("FakeIP metadata changed for an existing return flow");
             }
-            if reverse_key.local_id != ids.source {
+            if reverse_key.local_id != ids.local {
                 ids.rewrite(packet, reverse_key.local_id);
             }
-            return Ok(ids.field_offset.is_some());
+            return Ok(ids.is_rewritable());
         }
         if state.reverse.len() >= MAX_RETURN_FLOWS {
             return Err("return-flow capacity exhausted");
@@ -180,13 +175,13 @@ impl ReturnFlowTable {
         let base = FlowTuple {
             remote: parsed.destination,
             local: parsed.source,
-            protocol: parsed.protocol,
-            remote_id: ids.destination,
-            local_id: ids.source,
+            protocol: ids.protocol,
+            remote_id: ids.remote,
+            local_id: ids.local,
         };
         let translated = if !state.reverse.contains_key(&base) {
-            ids.source
-        } else if ids.field_offset.is_some() {
+            ids.local
+        } else if ids.is_rewritable() {
             let State {
                 reverse, next_id, ..
             } = &mut *state;
@@ -199,7 +194,7 @@ impl ReturnFlowTable {
             local_id: translated,
             ..base
         };
-        if translated != ids.source {
+        if translated != ids.local {
             ids.rewrite(packet, translated);
         }
         state.forward.insert(forward.clone(), reverse_key);
@@ -207,14 +202,14 @@ impl ReturnFlowTable {
             reverse_key,
             Flow {
                 forward,
-                original_local_id: ids.source,
+                original_local_id: ids.local,
                 fake_destination,
                 target: ReturnTarget { link, circuit_id },
                 expires: now + return_flow_ttl(),
             },
         );
         self.active.store(true, Ordering::Release);
-        Ok(ids.field_offset.is_some())
+        Ok(ids.is_rewritable())
     }
 
     /// Match and restore a kernel return packet before ordinary route lookup.
@@ -223,13 +218,18 @@ impl ReturnFlowTable {
             return None;
         }
         let parsed = ParsedPacket::parse(packet)?;
-        let ids = parsed.transport_ids(packet, Direction::Return)?;
+        // Only rewritable transports are return-translated; opaque protocols
+        // fall back to ordinary route lookup.
+        let ids = parsed
+            .transport
+            .ids(packet, Direction::Return)
+            .filter(TransportIds::is_rewritable)?;
         let key = FlowTuple {
             remote: parsed.source,
             local: parsed.destination,
-            protocol: parsed.protocol,
-            remote_id: ids.source,
-            local_id: ids.destination,
+            protocol: ids.protocol,
+            remote_id: ids.remote,
+            local_id: ids.local,
         };
         let now = Instant::now();
         let mut state = self.state.lock().expect("return-flow state lock");
@@ -243,7 +243,7 @@ impl ReturnFlowTable {
         let original = flow.original_local_id;
         let target = flow.target.clone();
         let fake_destination = flow.fake_destination;
-        if original != ids.destination {
+        if original != ids.local {
             ids.rewrite(packet, original);
         }
         Some(ReturnTranslation {
@@ -315,184 +315,32 @@ fn prune(state: &mut State, now: Instant) {
     state.forward.retain(|_, key| reverse.contains_key(key));
 }
 
-#[derive(Clone, Copy)]
-enum Direction {
-    Forward,
-    Return,
-}
-
-#[derive(Clone, Copy)]
-struct TransportIds {
-    source: u16,
-    destination: u16,
-    field_offset: Option<usize>,
-    checksum_offset: Option<usize>,
-    preserve_zero_checksum: bool,
-}
-
-impl TransportIds {
-    fn rewrite(self, packet: &mut [u8], replacement: u16) {
-        let Some(field) = self.field_offset else {
-            return;
-        };
-        let old = u16::from_be_bytes([packet[field], packet[field + 1]]);
-        let Some(checksum) = self.checksum_offset else {
-            packet[field..field + 2].copy_from_slice(&replacement.to_be_bytes());
-            return;
-        };
-        let current = u16::from_be_bytes([packet[checksum], packet[checksum + 1]]);
-        packet[field..field + 2].copy_from_slice(&replacement.to_be_bytes());
-        if self.preserve_zero_checksum && current == 0 {
-            return;
-        }
-        let mut sum = u32::from(!current) + u32::from(!old) + u32::from(replacement);
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        let mut updated = !(sum as u16);
-        if updated == 0 {
-            updated = 0xffff;
-        }
-        packet[checksum..checksum + 2].copy_from_slice(&updated.to_be_bytes());
-    }
-}
-
 struct ParsedPacket {
     source: IpAddr,
     destination: IpAddr,
-    protocol: u8,
-    transport_offset: usize,
-    ipv4: bool,
+    transport: Transport,
 }
 
 impl ParsedPacket {
     fn parse(packet: &[u8]) -> Option<Self> {
-        match packet.first().map(|byte| byte >> 4) {
-            Some(4) => {
-                let ihl = usize::from(packet.first()? & 0x0f) * 4;
-                if ihl < 20 || packet.len() < ihl {
-                    return None;
-                }
-                let fragment = u16::from_be_bytes([packet[6], packet[7]]);
-                if fragment & 0x1fff != 0 {
-                    return None;
-                }
-                Some(Self {
-                    source: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
-                    destination: IpAddr::V4(Ipv4Addr::from(
-                        <[u8; 4]>::try_from(&packet[16..20]).ok()?,
-                    )),
-                    protocol: packet[9],
-                    transport_offset: ihl,
-                    ipv4: true,
-                })
-            }
-            Some(6) if packet.len() >= 40 => {
-                let (transport_offset, protocol) = ipv6_transport(packet)?;
-                Some(Self {
-                    source: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
-                    destination: IpAddr::V6(Ipv6Addr::from(
-                        <[u8; 16]>::try_from(&packet[24..40]).ok()?,
-                    )),
-                    protocol,
-                    transport_offset,
-                    ipv4: false,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn transport_ids(&self, packet: &[u8], direction: Direction) -> Option<TransportIds> {
-        let offset = self.transport_offset;
-        match self.protocol {
-            6 if packet.len() >= offset + 20 => Some(TransportIds {
-                source: read_u16(packet, offset)?,
-                destination: read_u16(packet, offset + 2)?,
-                field_offset: Some(match direction {
-                    Direction::Forward => offset,
-                    Direction::Return => offset + 2,
-                }),
-                checksum_offset: Some(offset + 16),
-                preserve_zero_checksum: false,
-            }),
-            17 if packet.len() >= offset + 8 => Some(TransportIds {
-                source: read_u16(packet, offset)?,
-                destination: read_u16(packet, offset + 2)?,
-                field_offset: Some(match direction {
-                    Direction::Forward => offset,
-                    Direction::Return => offset + 2,
-                }),
-                checksum_offset: Some(offset + 6),
-                preserve_zero_checksum: self.ipv4,
-            }),
-            1 if self.ipv4 && packet.len() >= offset + 8 => {
-                let expected = match direction {
-                    Direction::Forward => 8,
-                    Direction::Return => 0,
-                };
-                (packet[offset] == expected).then(|| TransportIds {
-                    source: read_u16(packet, offset + 4).unwrap_or(0),
-                    destination: 0,
-                    field_offset: Some(offset + 4),
-                    checksum_offset: Some(offset + 2),
-                    preserve_zero_checksum: false,
-                })
-            }
-            58 if !self.ipv4 && packet.len() >= offset + 8 => {
-                let expected = match direction {
-                    Direction::Forward => 128,
-                    Direction::Return => 129,
-                };
-                (packet[offset] == expected).then(|| TransportIds {
-                    source: read_u16(packet, offset + 4).unwrap_or(0),
-                    destination: 0,
-                    field_offset: Some(offset + 4),
-                    checksum_offset: Some(offset + 2),
-                    preserve_zero_checksum: false,
-                })
-            }
-            _ => None,
-        }
-        .map(|mut ids| {
-            if matches!(direction, Direction::Return) && matches!(self.protocol, 1 | 58) {
-                std::mem::swap(&mut ids.source, &mut ids.destination);
-            }
-            ids
+        let transport = Transport::locate(packet)?;
+        let (source, destination) = if transport.ipv4 {
+            (
+                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
+                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?)),
+            )
+        } else {
+            (
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?)),
+            )
+        };
+        Some(Self {
+            source,
+            destination,
+            transport,
         })
     }
-}
-
-fn read_u16(packet: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([
-        *packet.get(offset)?,
-        *packet.get(offset + 1)?,
-    ]))
-}
-
-fn ipv6_transport(packet: &[u8]) -> Option<(usize, u8)> {
-    let mut next = packet[6];
-    let mut offset = 40usize;
-    for _ in 0..8 {
-        match next {
-            0 | 43 | 60 => {
-                let header = packet.get(offset..offset + 2)?;
-                next = header[0];
-                offset += (usize::from(header[1]) + 1) * 8;
-            }
-            44 => {
-                let header = packet.get(offset..offset + 8)?;
-                let fragment = u16::from_be_bytes([header[2], header[3]]);
-                if fragment & 0xfff8 != 0 {
-                    return None;
-                }
-                next = header[0];
-                offset += 8;
-            }
-            _ => return Some((offset, next)),
-        }
-    }
-    None
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -570,6 +418,13 @@ mod tests {
         (client_link, server_link)
     }
 
+    fn read_u16(packet: &[u8], offset: usize) -> Option<u16> {
+        Some(u16::from_be_bytes([
+            *packet.get(offset)?,
+            *packet.get(offset + 1)?,
+        ]))
+    }
+
     fn udp(
         source: [u8; 4],
         destination: [u8; 4],
@@ -585,43 +440,6 @@ mod tests {
         packet[20..22].copy_from_slice(&source_port.to_be_bytes());
         packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
         packet
-    }
-
-    #[test]
-    fn transport_identifier_rewrite_keeps_udp_zero_checksum() {
-        let mut packet = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
-        let parsed = ParsedPacket::parse(&packet).unwrap();
-        let ids = parsed.transport_ids(&packet, Direction::Forward).unwrap();
-        ids.rewrite(&mut packet, 1234);
-        assert_eq!(read_u16(&packet, 20), Some(1234));
-        assert_eq!(read_u16(&packet, 26), Some(0));
-    }
-
-    #[test]
-    fn parses_echo_identifier_in_both_directions() {
-        let mut packet = vec![0; 28];
-        packet[0] = 0x45;
-        packet[9] = 1;
-        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
-        packet[16..20].copy_from_slice(&[192, 0, 2, 1]);
-        packet[20] = 8;
-        packet[24..26].copy_from_slice(&77_u16.to_be_bytes());
-        let parsed = ParsedPacket::parse(&packet).unwrap();
-        assert_eq!(
-            parsed
-                .transport_ids(&packet, Direction::Forward)
-                .unwrap()
-                .source,
-            77
-        );
-        packet[20] = 0;
-        assert_eq!(
-            parsed
-                .transport_ids(&packet, Direction::Return)
-                .unwrap()
-                .destination,
-            77
-        );
     }
 
     #[test]
@@ -687,94 +505,6 @@ mod tests {
         assert!(state.senders.is_empty());
         assert!(state.dns_senders.is_empty());
         assert!(!table.active.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn rewrites_tcp_identifier_and_updates_checksum() {
-        let mut packet = vec![0; 40];
-        packet[0] = 0x45;
-        packet[9] = 6;
-        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
-        packet[16..20].copy_from_slice(&[192, 0, 2, 1]);
-        packet[20..22].copy_from_slice(&40_000_u16.to_be_bytes());
-        packet[22..24].copy_from_slice(&443_u16.to_be_bytes());
-        packet[36..38].copy_from_slice(&0x1234_u16.to_be_bytes());
-        let parsed = ParsedPacket::parse(&packet).unwrap();
-        let ids = parsed.transport_ids(&packet, Direction::Forward).unwrap();
-        ids.rewrite(&mut packet, 1234);
-        assert_eq!(read_u16(&packet, 20), Some(1234));
-        assert_ne!(read_u16(&packet, 36), Some(0x1234));
-    }
-
-    #[test]
-    fn rewrites_ipv6_udp_after_extension_header() {
-        let mut packet = vec![0; 56];
-        packet[0] = 0x60;
-        packet[6] = 0; // Hop-by-Hop options.
-        packet[8..24].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
-        packet[24..40].copy_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
-        packet[40] = 17;
-        packet[41] = 0;
-        packet[48..50].copy_from_slice(&40_000_u16.to_be_bytes());
-        packet[50..52].copy_from_slice(&53_u16.to_be_bytes());
-        let parsed = ParsedPacket::parse(&packet).unwrap();
-        assert_eq!(parsed.transport_offset, 48);
-        let ids = parsed.transport_ids(&packet, Direction::Forward).unwrap();
-        ids.rewrite(&mut packet, 1234);
-        assert_eq!(read_u16(&packet, 48), Some(1234));
-    }
-
-    #[test]
-    fn rejects_invalid_packets_and_non_matching_transport_headers() {
-        assert!(ParsedPacket::parse(&[]).is_none());
-        assert!(ParsedPacket::parse(&[0x45; 19]).is_none());
-
-        let mut fragmented = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
-        fragmented[6..8].copy_from_slice(&1_u16.to_be_bytes());
-        assert!(ParsedPacket::parse(&fragmented).is_none());
-
-        let mut unknown = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
-        unknown[9] = 47;
-        let parsed = ParsedPacket::parse(&unknown).unwrap();
-        assert!(parsed.transport_ids(&unknown, Direction::Forward).is_none());
-
-        let mut wrong_icmp = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
-        wrong_icmp[9] = 1;
-        wrong_icmp[20] = 0;
-        let wrong_icmp_parsed = ParsedPacket::parse(&wrong_icmp).unwrap();
-        assert!(
-            wrong_icmp_parsed
-                .transport_ids(&wrong_icmp, Direction::Forward)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn parses_ipv6_echo_identifier_and_rejects_non_initial_fragments() {
-        let mut packet = vec![0; 48];
-        packet[0] = 0x60;
-        packet[6] = 58;
-        packet[8..24].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
-        packet[24..40].copy_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
-        packet[40] = 128;
-        packet[44..46].copy_from_slice(&77_u16.to_be_bytes());
-        let parsed = ParsedPacket::parse(&packet).unwrap();
-        assert_eq!(
-            parsed
-                .transport_ids(&packet, Direction::Forward)
-                .unwrap()
-                .source,
-            77
-        );
-
-        let mut fragmented = vec![0; 48];
-        fragmented[0] = 0x60;
-        fragmented[6] = 44;
-        fragmented[8..24].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
-        fragmented[24..40].copy_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
-        fragmented[40] = 58;
-        fragmented[42..44].copy_from_slice(&8_u16.to_be_bytes());
-        assert!(ParsedPacket::parse(&fragmented).is_none());
     }
 
     #[tokio::test]
@@ -917,58 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn low_level_tuple_helpers_cover_noop_checksum_and_ipv6_extension_boundaries() {
-        let mut packet = [0_u8; 4];
-        TransportIds {
-            source: 1,
-            destination: 2,
-            field_offset: None,
-            checksum_offset: None,
-            preserve_zero_checksum: false,
-        }
-        .rewrite(&mut packet, 3);
-        assert_eq!(packet, [0; 4]);
-
-        let mut packet = [0_u8; 4];
-        TransportIds {
-            source: 1,
-            destination: 2,
-            field_offset: Some(0),
-            checksum_offset: None,
-            preserve_zero_checksum: false,
-        }
-        .rewrite(&mut packet, 3);
-        assert_eq!(read_u16(&packet, 0), Some(3));
-
-        let mut packet = [0_u8; 4];
-        packet[0..2].copy_from_slice(&1_u16.to_be_bytes());
-        packet[2..4].copy_from_slice(&0xffff_u16.to_be_bytes());
-        TransportIds {
-            source: 1,
-            destination: 2,
-            field_offset: Some(0),
-            checksum_offset: Some(2),
-            preserve_zero_checksum: false,
-        }
-        .rewrite(&mut packet, 1);
-        assert_eq!(read_u16(&packet, 2), Some(0xffff));
-        assert_eq!(read_u16(&[1, 2], 1), None);
-
-        let mut with_fragment = vec![0_u8; 56];
-        with_fragment[6] = 44;
-        with_fragment[40] = 17;
-        assert_eq!(ipv6_transport(&with_fragment), Some((48, 17)));
-
-        let mut chained = vec![0_u8; 40 + 8 * 8];
-        chained[6] = 0;
-        for offset in (40..chained.len()).step_by(8) {
-            chained[offset] = 0;
-            chained[offset + 1] = 0;
-        }
-        assert_eq!(ipv6_transport(&chained), None);
-    }
-
-    #[test]
     fn tuple_allocation_reports_exhaustion_without_reusing_an_occupied_id() {
         let template = FlowTuple {
             remote: "192.0.2.1".parse().unwrap(),
@@ -1046,40 +724,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn colliding_echo_identifiers_round_trip_and_opaque_returns_are_untranslated() {
+        let (link, _peer) = connected_full_quic_links().await;
+        let table = ReturnFlowTable::default();
+        let echo = |source: [u8; 4], destination: [u8; 4], kind: u8| {
+            let mut packet = udp(source, destination, 0, 0);
+            packet[9] = 1;
+            packet[20..28].copy_from_slice(&[kind, 0, 0, 0, 0, 77, 0, 1]);
+            packet
+        };
+        let mut first = echo([10, 0, 0, 1], [192, 0, 2, 1], 8);
+        let mut second = first.clone();
+        assert_eq!(
+            table.track_forward(&mut first, None, link.clone(), CircuitId([46; 16])),
+            Ok(true)
+        );
+        let second_circuit = CircuitId([47; 16]);
+        assert_eq!(
+            table.track_forward(&mut second, None, link.clone(), second_circuit),
+            Ok(true)
+        );
+        let translated = read_u16(&second, 24).unwrap();
+        assert_ne!(translated, 77);
+
+        let mut reply = echo([192, 0, 2, 1], [10, 0, 0, 1], 0);
+        reply[24..26].copy_from_slice(&translated.to_be_bytes());
+        let translation = table.translate_return(&mut reply).unwrap();
+        assert_eq!(translation.target.circuit_id, second_circuit);
+        assert_eq!(read_u16(&reply, 24), Some(77));
+
+        // Opaque protocols are tracked best-effort but never return-translated.
+        let mut opaque = udp([10, 0, 0, 1], [192, 0, 2, 1], 1, 2);
+        opaque[9] = 47;
+        assert_eq!(
+            table.track_forward(&mut opaque, None, link, second_circuit),
+            Ok(false)
+        );
+        let mut opaque_reply = udp([192, 0, 2, 1], [10, 0, 0, 1], 2, 1);
+        opaque_reply[9] = 47;
+        assert!(table.translate_return(&mut opaque_reply).is_none());
+    }
+
     #[test]
     fn translate_return_on_empty_table_is_none() {
         let table = ReturnFlowTable::default();
         let mut packet = udp([192, 0, 2, 1], [10, 0, 0, 1], 53, 40_000);
         assert!(table.translate_return(&mut packet).is_none());
-    }
-
-    #[test]
-    fn tcp_and_icmpv6_return_directions_parse_identifiers() {
-        let mut tcp = vec![0u8; 40];
-        tcp[0] = 0x45;
-        tcp[9] = 6;
-        tcp[12..16].copy_from_slice(&[10, 0, 0, 1]);
-        tcp[16..20].copy_from_slice(&[192, 0, 2, 1]);
-        tcp[20..22].copy_from_slice(&40_000u16.to_be_bytes());
-        tcp[22..24].copy_from_slice(&53u16.to_be_bytes());
-        let parsed = ParsedPacket::parse(&tcp).unwrap();
-        let ids = parsed.transport_ids(&tcp, Direction::Return).unwrap();
-        assert_eq!(ids.source, 40_000);
-        assert_eq!(ids.destination, 53);
-
-        let mut reply = vec![0u8; 48];
-        reply[0] = 0x60;
-        reply[4..6].copy_from_slice(&8u16.to_be_bytes());
-        reply[6] = 58;
-        reply[7] = 64;
-        reply[8..24].copy_from_slice(&"2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
-        reply[24..40].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
-        reply[40] = 129;
-        reply[44..46].copy_from_slice(&99u16.to_be_bytes());
-        let parsed = ParsedPacket::parse(&reply).unwrap();
-        let ids = parsed.transport_ids(&reply, Direction::Return).unwrap();
-        // Echo identifiers are read into `source` and swapped into
-        // `destination` for the return direction.
-        assert_eq!(ids.destination, 99);
     }
 }

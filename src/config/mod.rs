@@ -6,7 +6,7 @@ use crate::{
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
     net::SocketAddr,
     path::Path,
@@ -1786,6 +1786,29 @@ impl Config {
         grouped
             .into_iter()
             .map(|(prefix, candidates)| RouteImport { prefix, candidates })
+            .collect()
+    }
+
+    /// Every destination this node keeps a source circuit to: peers with
+    /// explicit paths, path policies, and every IP or domain route candidate.
+    /// Reconciliation, route snapshots and status all use this one set.
+    pub fn circuit_destinations(&self) -> BTreeSet<String> {
+        let routed = self
+            .route_imports()
+            .into_iter()
+            .flat_map(|route| route.candidates)
+            .chain(
+                self.domain_route_imports()
+                    .into_iter()
+                    .flat_map(|route| route.candidates),
+            )
+            .map(|candidate| candidate.node);
+        self.peers
+            .iter()
+            .filter(|(_, peer)| !peer.paths.is_empty())
+            .map(|(name, _)| name.clone())
+            .chain(self.path_policies.keys().cloned())
+            .chain(routed)
             .collect()
     }
 
@@ -4493,6 +4516,31 @@ tun: {enabled: false}
         assert!(configured.domain_route_imports().is_empty());
         assert!(configured.direct_prefix_routes().is_empty());
         assert!(configured.direct_domain_routes().is_empty());
+    }
+
+    #[test]
+    fn circuit_destinations_cover_paths_policies_and_ip_and_domain_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = || identity::encode_public(&identity::generate().verifying_key());
+        let (path_key, ip_key, domain_key, idle_key) = (key(), key(), key(), key());
+        fs::write(
+            dir.path().join("node.yaml"),
+            format!(
+                "id: a\nidentity_key_path: node.key\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\nfake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  path-exit:\n    public_key: {path_key}\n    endpoints: []\n    paths: [{{path: [a, path-exit]}}]\n  ip-exit:\n    public_key: {ip_key}\n    endpoints: []\n    routes: [{{ip_cidr: 198.51.100.0/24, priority: 80}}]\n  domain-exit:\n    public_key: {domain_key}\n    endpoints: []\n    routes: [{{domain: example.test, priority: 100}}]\n  idle:\n    public_key: {idle_key}\n    endpoints: []\n"
+            ),
+        )
+        .unwrap();
+        let mut configured = Config::load(dir.path().join("node.yaml")).unwrap();
+        configured
+            .path_policies
+            .insert("policy-exit".into(), Default::default());
+
+        assert_eq!(
+            configured.circuit_destinations(),
+            BTreeSet::from(
+                ["domain-exit", "ip-exit", "path-exit", "policy-exit"].map(String::from)
+            )
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::{
     config::{DnsServer, FakeIpConfig},
     observability::Observability,
+    packet::{Direction, TransportIds},
     route_sets::{RouteSetRegistry, SetId},
     runtime::TaskGroup,
 };
@@ -34,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 mod packet;
 #[cfg(test)]
 use packet::checksum;
-use packet::{FlowDirection, allocate, flow_ids, packet_addresses, rewrite_addresses};
+use packet::{allocate, packet_addresses, rewrite_addresses};
 
 type DnsQueryKey = (String, u16);
 type InflightDns = Arc<Mutex<HashMap<DnsQueryKey, Arc<tokio::sync::Mutex<()>>>>>;
@@ -368,7 +369,7 @@ impl FakeIpRuntime {
         let Some((source, fake)) = packet_addresses(packet) else {
             return false;
         };
-        let Some(ids) = flow_ids(packet, FlowDirection::Forward) else {
+        let Some(ids) = TransportIds::parse(packet, Direction::Forward) else {
             return false;
         };
         let now = Instant::now();
@@ -441,7 +442,7 @@ impl FakeIpRuntime {
             };
             wire_local_id = if !state.wire_flows.contains_key(&base) {
                 ids.local
-            } else if ids.field_offset.is_some() {
+            } else if ids.is_rewritable() {
                 let mut allocated = None;
                 for _ in 0..u16::MAX {
                     state.next_flow_id = state.next_flow_id.wrapping_add(1).max(1);
@@ -498,7 +499,7 @@ impl FakeIpRuntime {
         let Some((real_source, local_destination)) = packet_addresses(packet) else {
             return false;
         };
-        let Some(ids) = flow_ids(packet, FlowDirection::Return) else {
+        let Some(ids) = TransportIds::parse(packet, Direction::Return) else {
             return false;
         };
         let now = Instant::now();
@@ -2242,6 +2243,43 @@ mod tests {
                 packet_addresses(&reply).unwrap().1,
                 IpAddr::V4(original.into())
             );
+            assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 40_000);
+        }
+    }
+
+    #[test]
+    fn truncated_returns_on_remapped_flows_are_rejected_without_poisoning_state() {
+        let runtime = runtime();
+        let fake: IpAddr = "198.18.0.40".parse().unwrap();
+        install_mapping(&runtime, fake, "192.0.2.40".parse().unwrap());
+        // (protocol, transport header length)
+        for (protocol, header_len) in [(6_u8, 20_usize), (17, 8)] {
+            let packet = |source: [u8; 4], destination: [u8; 4], ports: [u16; 2]| {
+                let mut packet = vec![0u8; 20 + header_len];
+                packet[0] = 0x45;
+                packet[9] = protocol;
+                packet[12..16].copy_from_slice(&source);
+                packet[16..20].copy_from_slice(&destination);
+                packet[20..22].copy_from_slice(&ports[0].to_be_bytes());
+                packet[22..24].copy_from_slice(&ports[1].to_be_bytes());
+                packet
+            };
+            // Two clients on the same port force the second onto a new wire port.
+            let mut first = packet([10, 0, 0, 1], [198, 18, 0, 40], [40_000, 443]);
+            let mut second = packet([10, 0, 0, 2], [198, 18, 0, 40], [40_000, 443]);
+            assert!(runtime.translate_outbound(&mut first));
+            assert!(runtime.translate_outbound(&mut second));
+            let wire = u16::from_be_bytes([second[20], second[21]]);
+            assert_ne!(wire, 40_000);
+
+            // Only the ports survive: the checksum lies beyond the packet.
+            let mut truncated = packet([192, 0, 2, 40], [10, 64, 0, 1], [443, wire]);
+            truncated.truncate(24);
+            assert!(!runtime.translate_inbound(&mut truncated, Some(fake)));
+
+            // The FakeIP state lock is still usable afterwards.
+            let mut reply = packet([192, 0, 2, 40], [10, 64, 0, 1], [443, wire]);
+            assert!(runtime.translate_inbound(&mut reply, Some(fake)));
             assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 40_000);
         }
     }

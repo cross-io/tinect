@@ -8,7 +8,7 @@ mod underlay;
 
 pub use error::CarrierError;
 
-use self::underlay::MixedUdpSocket;
+use self::underlay::{MixedUdpSocket, ReceiveIdRoutes};
 use crate::{
     config::{CarrierProtocol, LinkHealthConfig},
     identity::{decode_public, encode_public, node_id},
@@ -566,20 +566,20 @@ enum BareEndpointInner {
     FakeTcp(Arc<quicp::QuicpSocket>),
 }
 impl BareEndpoint {
-    fn register_receive_id(&self, id: u32) -> Result<mpsc::Receiver<BareDatagram>, CarrierError> {
+    fn receive_ids(&self) -> &ReceiveIdRoutes {
         match &self.inner {
-            BareEndpointInner::Udp(socket) => socket.register_receive_id(id),
+            BareEndpointInner::Udp(socket) => &socket.receive_ids,
             #[cfg(target_os = "linux")]
-            BareEndpointInner::FakeTcp(socket) => socket.register_receive_id(id),
+            BareEndpointInner::FakeTcp(socket) => &socket.receive_ids,
         }
-        .map_err(|error| CarrierError::Protocol(error.to_string()))
+    }
+    fn register_receive_id(&self, id: u32) -> Result<mpsc::Receiver<BareDatagram>, CarrierError> {
+        self.receive_ids()
+            .register(id)
+            .map_err(|error| CarrierError::Protocol(error.to_string()))
     }
     fn unregister_receive_id(&self, id: u32) {
-        match &self.inner {
-            BareEndpointInner::Udp(socket) => socket.unregister_receive_id(id),
-            #[cfg(target_os = "linux")]
-            BareEndpointInner::FakeTcp(socket) => socket.unregister_receive_id(id),
-        }
+        self.receive_ids().unregister(id);
     }
     fn send(&self, remote: SocketAddr, frame: &[u8]) -> Result<usize, CarrierError> {
         match &self.inner {

@@ -21,19 +21,14 @@ struct LiveControlHarness {
 
 impl LiveControlHarness {
     async fn new(repair_rate: u16) -> Self {
-        Self::new_inner(
-            repair_rate,
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
-            true,
-        )
-        .await
+        Self::new_inner(repair_rate, false, true).await
     }
 
-    /// Harness whose Router permits the client as a transit source, so a
+    /// Harness whose Router lets the client open transit circuits, so a
     /// three-hop OPEN (or a self-relay back to the source) reaches the
-    /// relay binding path instead of being denied by transit policy.
-    async fn new_with_transit(repair_rate: u16, transit: crate::policy::TransitPolicy) -> Self {
-        Self::new_inner(repair_rate, transit, true).await
+    /// relay binding path instead of being denied by admission policy.
+    async fn new_relay(repair_rate: u16) -> Self {
+        Self::new_inner(repair_rate, true, true).await
     }
 
     /// Harness without a control handler for the server link, so a test
@@ -41,19 +36,10 @@ impl LiveControlHarness {
     /// send failure) or call helpers directly without handler cleanup
     /// racing the registry.
     async fn new_without_handler(repair_rate: u16) -> Self {
-        Self::new_inner(
-            repair_rate,
-            crate::policy::TransitPolicy::new(false, HashMap::new()),
-            false,
-        )
-        .await
+        Self::new_inner(repair_rate, false, false).await
     }
 
-    async fn new_inner(
-        repair_rate: u16,
-        transit: crate::policy::TransitPolicy,
-        spawn_handler: bool,
-    ) -> Self {
+    async fn new_inner(repair_rate: u16, relay: bool, spawn_handler: bool) -> Self {
         let LinkPair {
             client_link,
             server_link,
@@ -84,7 +70,18 @@ impl LiveControlHarness {
             .links
             .lock()
             .insert("client".into(), server_link.clone());
-        let router = Arc::new(Router::new(server_identity, transit, runtime.links.clone()));
+        let policy = if relay {
+            crate::circuit::RouterPolicy {
+                relay_permissions: HashMap::from([(client_identity, true)]),
+                ..Default::default()
+            }
+        } else {
+            crate::circuit::RouterPolicy {
+                transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+                ..Default::default()
+            }
+        };
+        let router = Arc::new(Router::new(server_identity, policy, runtime.links.clone()));
         let supervisor = crate::task::DaemonSupervisor::default();
         if spawn_handler {
             spawn_control_handler(
@@ -344,9 +341,18 @@ fn local_admission_errors_and_rejection_reasons_are_classified_precisely() {
     assert!(!is_local_control_admission(
         &carrier::CarrierError::EndpointClosed
     ));
-    assert!(is_local_control_admission_rejection(true, "code:11"));
-    assert!(!is_local_control_admission_rejection(false, "code:11"));
-    assert!(!is_local_control_admission_rejection(true, "code:7"));
+    assert!(is_local_control_admission_rejection(true, 11));
+    assert!(!is_local_control_admission_rejection(false, 11));
+    assert!(!is_local_control_admission_rejection(true, 7));
+    assert!(!is_local_control_admission_rejection(true, 0x0102));
+    assert_eq!(
+        forward_failure_reason(&carrier::CarrierError::ControlStreamTimeout),
+        OpenRejectReason::LocalControlAdmission
+    );
+    assert_eq!(
+        forward_failure_reason(&carrier::CarrierError::EndpointClosed),
+        OpenRejectReason::MissingNextHop
+    );
 }
 
 #[tokio::test]
@@ -395,7 +401,7 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
     };
     assert_eq!(*sent_id, circuit_id);
     assert!(*retryable);
-    assert_eq!(*reason_code, OPEN_REJECT_REASON_MISSING_NEXT_HOP);
+    assert_eq!(*reason_code, u16::from(OpenRejectReason::MissingNextHop));
     assert_eq!(signed_by.public_key, identity.verifying_key());
     assert!(messages[0].verify());
 
@@ -405,7 +411,7 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
         &identity,
         circuit_id,
         false,
-        OPEN_REJECT_REASON_GENERIC,
+        OpenRejectReason::Generic,
     )
     .await;
     assert_eq!(failed.controls().len(), 1);
@@ -486,7 +492,10 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         .insert("client".into(), server_link.clone());
     let router = Arc::new(Router::new(
         server_identity,
-        crate::policy::TransitPolicy::new(false, HashMap::new()),
+        crate::circuit::RouterPolicy {
+            transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
     let supervisor = crate::task::DaemonSupervisor::default();
@@ -781,8 +790,12 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     }
     client_link.send_control(&invalid_ack).await.unwrap();
 
-    let mut invalid_reject =
-        ControlMessage::open_reject(&client_key, invalid_id, false, OPEN_REJECT_REASON_GENERIC);
+    let mut invalid_reject = ControlMessage::open_reject(
+        &client_key,
+        invalid_id,
+        false,
+        OpenRejectReason::Generic.into(),
+    );
     if let ControlMessage::OpenReject { signed_by, .. } = &mut invalid_reject {
         corrupt_signature(&mut signed_by.signature);
     }
@@ -817,7 +830,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
             &client_key,
             invalid_id,
             false,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -851,19 +864,14 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
     let client_public = harness.client_key.verifying_key();
     let circuit_id = crate::circuit::CircuitId([41; 16]);
 
-    let ack_waiter = harness
-        .runtime
-        .circuits
-        .opens
-        .register(
-            harness.server_link.instance(),
-            circuit_id,
-            client_public,
-            vec![client_public],
-            None,
-            harness.server_link.lifecycle_token(),
-        )
-        .await;
+    let ack_waiter = harness.runtime.circuits.opens.register(
+        harness.server_link.instance(),
+        circuit_id,
+        client_public,
+        vec![client_public],
+        None,
+        harness.server_link.lifecycle_token(),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::open_ack(&harness.server_key, circuit_id))
@@ -879,7 +887,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .await
             .unwrap()
             .unwrap(),
-        dataplane::OpenResult::Acknowledged
+        crate::circuit::lease::OpenResult::Acknowledged
     );
     assert!(
         harness
@@ -887,30 +895,24 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .circuits
             .opens
             .is_authorized(harness.server_link.instance(), circuit_id)
-            .await
     );
 
     let rejected_id = crate::circuit::CircuitId([42; 16]);
-    let reject_waiter = harness
-        .runtime
-        .circuits
-        .opens
-        .register(
-            harness.server_link.instance(),
-            rejected_id,
-            client_public,
-            vec![client_public],
-            None,
-            harness.server_link.lifecycle_token(),
-        )
-        .await;
+    let reject_waiter = harness.runtime.circuits.opens.register(
+        harness.server_link.instance(),
+        rejected_id,
+        client_public,
+        vec![client_public],
+        None,
+        harness.server_link.lifecycle_token(),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::open_reject(
             &harness.server_key,
             rejected_id,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -920,7 +922,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             &harness.client_key,
             rejected_id,
             true,
-            OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION,
+            OpenRejectReason::LocalControlAdmission.into(),
         ))
         .await
         .unwrap();
@@ -929,26 +931,21 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .await
             .unwrap()
             .unwrap(),
-        dataplane::OpenResult::Rejected {
+        crate::circuit::lease::OpenResult::Rejected {
             retryable: true,
-            reason: format!("code:{OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION}"),
+            reason_code: OpenRejectReason::LocalControlAdmission.into(),
         }
     );
 
     let renewal_id = crate::circuit::CircuitId([43; 16]);
-    let renew_waiter = harness
-        .runtime
-        .circuits
-        .opens
-        .register(
-            harness.server_link.instance(),
-            renewal_id,
-            client_public,
-            vec![harness.client_key.verifying_key()],
-            Some(9),
-            harness.server_link.lifecycle_token(),
-        )
-        .await;
+    let renew_waiter = harness.runtime.circuits.opens.register(
+        harness.server_link.instance(),
+        renewal_id,
+        client_public,
+        vec![harness.client_key.verifying_key()],
+        Some(9),
+        harness.server_link.lifecycle_token(),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::circuit_renew_ack(
@@ -972,28 +969,23 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .await
             .unwrap()
             .unwrap(),
-        dataplane::OpenResult::RenewAcknowledged { counter: 9 }
+        crate::circuit::lease::OpenResult::RenewAcknowledged { counter: 9 }
     );
 
     let broken_id = crate::circuit::CircuitId([44; 16]);
-    harness
-        .runtime
-        .circuits
-        .opens
-        .activate(
-            "client".into(),
-            broken_id,
-            chacha20poly1305::Key::from([7; 32]),
-            harness.server_link.instance(),
-            (vec![harness.server_identity, harness.client_identity], 1200),
-        )
-        .await;
+    harness.runtime.circuits.opens.activate(
+        "client".into(),
+        broken_id,
+        chacha20poly1305::Key::from([7; 32]),
+        harness.server_link.instance(),
+        (vec![harness.server_identity, harness.client_identity], 1200),
+    );
     harness
         .client_link
         .send_control(&ControlMessage::circuit_broken(
             &harness.server_key,
             broken_id,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -1004,7 +996,6 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .circuits
             .opens
             .active_for_destination("client")
-            .await
             .is_some()
     );
     harness
@@ -1012,7 +1003,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         .send_control(&ControlMessage::circuit_broken(
             &harness.client_key,
             broken_id,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -1023,7 +1014,6 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
                 .circuits
                 .opens
                 .active_for_destination("client")
-                .await
                 .is_none()
             {
                 break;
@@ -1180,7 +1170,7 @@ async fn control_handler_ignores_stale_renewals_and_tracks_fec_health_transition
             reason_code,
             ..
         } if id == circuit_id
-            && reason_code == crate::control::CIRCUIT_RENEW_REJECTED_REASON
+            && reason_code == u16::from(CircuitBrokenReason::RenewRejected)
     ));
 
     harness.shutdown().await;
@@ -1458,7 +1448,7 @@ async fn notify_broken_logs_when_link_send_fails() {
     notify_broken(
         &harness.runtime.links,
         &harness.server_key,
-        vec![(instance, circuit_id)],
+        vec![crate::circuit::BindingKey::new(instance, circuit_id)],
     )
     .await;
     harness.shutdown().await;
@@ -1701,7 +1691,7 @@ async fn control_handler_ignores_forged_signed_messages() {
         &harness.client_key,
         circuit_id,
         false,
-        OPEN_REJECT_REASON_GENERIC,
+        OpenRejectReason::Generic.into(),
     );
     if let ControlMessage::OpenReject { signed_by, .. } = &mut forged_reject {
         corrupt_signature(&mut signed_by.signature);
@@ -1755,31 +1745,23 @@ async fn control_handler_ignores_forged_signed_messages() {
 
 #[tokio::test]
 async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
-    let harness = LiveControlHarness::new_with_transit(
-        0,
-        crate::policy::TransitPolicy::new(true, HashMap::new()),
-    )
-    .await;
+    let harness = LiveControlHarness::new_relay(0).await;
     harness.acknowledge_initial_snapshot().await;
-    harness
-        .router
-        .set_relay_permissions(HashMap::from([(harness.client_identity, true)]))
-        .await;
-    // Fill the incoming Link's relay label table to capacity so the
-    // post-OPEN forward label install fails.
-    let labels = harness
-        .router
-        .relay_labels_for(harness.server_link.instance());
+    // Fill the incoming Link's relay labels to capacity so the post-OPEN
+    // label install fails.
+    let filler: crate::link::LinkRef = Arc::new(crate::test_support::TestLink::new(
+        "filler",
+        crate::test_support::node("filler"),
+        u64::MAX,
+    ));
     for index in 0..4096u32 {
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&index.to_le_bytes());
-        labels
-            .write()
-            .install(
-                crate::circuit::CircuitId(bytes),
-                harness.client_link.clone(),
-            )
-            .expect("label table fill");
+        harness.router.bind_test_relay(
+            filler.clone(),
+            crate::circuit::CircuitId(bytes),
+            harness.server_link.clone(),
+        );
     }
     let circuit_id = crate::circuit::CircuitId([171; 16]);
     let open = crate::circuit::OpenRequest::new(
@@ -1808,16 +1790,8 @@ async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
 
 #[tokio::test]
 async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
-    let harness = LiveControlHarness::new_with_transit(
-        0,
-        crate::policy::TransitPolicy::new(true, HashMap::new()),
-    )
-    .await;
+    let harness = LiveControlHarness::new_relay(0).await;
     harness.acknowledge_initial_snapshot().await;
-    harness
-        .router
-        .set_relay_permissions(HashMap::from([(harness.client_identity, true)]))
-        .await;
 
     // A three-hop OPEN whose next hop is the source itself exercises the
     // relay binding and forwarding path on the loopback pair.
@@ -1917,7 +1891,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
             &harness.client_key,
             x2,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -1943,7 +1917,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
         .send_control(&ControlMessage::circuit_broken(
             &harness.client_key,
             x3,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -1957,16 +1931,8 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
 
 #[tokio::test]
 async fn control_handler_rejects_relay_open_with_missing_next_hop() {
-    let harness = LiveControlHarness::new_with_transit(
-        0,
-        crate::policy::TransitPolicy::new(true, HashMap::new()),
-    )
-    .await;
+    let harness = LiveControlHarness::new_relay(0).await;
     harness.acknowledge_initial_snapshot().await;
-    harness
-        .router
-        .set_relay_permissions(HashMap::from([(harness.client_identity, true)]))
-        .await;
     let ghost = NodeId::from_bytes([0xab; 16]);
     let circuit_id = crate::circuit::CircuitId([81; 16]);
     let open = crate::circuit::OpenRequest::new(
@@ -1988,9 +1954,10 @@ async fn control_handler_rejects_relay_open_with_missing_next_hop() {
         ControlMessage::OpenReject {
             circuit_id: id,
             retryable: true,
-            reason_code: OPEN_REJECT_REASON_MISSING_NEXT_HOP,
+            reason_code,
             ..
         } if id == circuit_id
+            && reason_code == u16::from(OpenRejectReason::MissingNextHop)
     ));
     harness.shutdown().await;
 }
@@ -2142,12 +2109,16 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     }
     let router = Arc::new(Router::new(
         server_identity,
-        crate::policy::TransitPolicy::new(false, HashMap::from([(client_identity, Some(true))])),
+        crate::circuit::RouterPolicy {
+            relay_permissions: HashMap::from([(client_identity, true)]),
+            transit: crate::policy::TransitPolicy::new(
+                false,
+                HashMap::from([(client_identity, Some(true))]),
+            ),
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
-    router
-        .set_relay_permissions(HashMap::from([(client_identity, true)]))
-        .await;
     let supervisor = crate::task::DaemonSupervisor::default();
     spawn_control_handler(
         server_client_link.clone(),
@@ -2181,16 +2152,21 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     let x1 = crate::circuit::CircuitId([141; 16]);
     let x2 = crate::circuit::CircuitId([142; 16]);
     let x3 = crate::circuit::CircuitId([143; 16]);
-    // Fill the downstream Link's reverse label table so the reverse
-    // install of a relayed OPEN fails after the forward install.
-    let downstream_labels = router.relay_labels_for(server_downstream_link.instance());
+    // Fill the downstream Link's relay labels so the reverse label install
+    // of a relayed OPEN fails.
+    let filler: crate::link::LinkRef = Arc::new(crate::test_support::TestLink::new(
+        "filler",
+        crate::test_support::node("filler"),
+        u64::MAX,
+    ));
     for index in 0..4096u32 {
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&index.to_le_bytes());
-        downstream_labels
-            .write()
-            .install(crate::circuit::CircuitId(bytes), server_client_link.clone())
-            .expect("reverse label table fill");
+        router.bind_test_relay(
+            filler.clone(),
+            crate::circuit::CircuitId(bytes),
+            server_downstream_link.clone(),
+        );
     }
     client_link
         .send_control(&ControlMessage::Open(open(x1, 144)))
@@ -2200,8 +2176,8 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         recv_control_with_timeout(&client_link).await,
         ControlMessage::OpenReject { circuit_id, .. } if circuit_id == x1
     ));
-    // Drop the full table so the remaining OPENs install normally.
-    router.remove_relay_labels(server_downstream_link.instance());
+    // Release the fillers so the remaining OPENs install normally.
+    router.release_link(filler.instance());
     client_link
         .send_control(&ControlMessage::Open(open(x2, 145)))
         .await
@@ -2246,6 +2222,20 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .send_control(&ControlMessage::circuit_renew(&client_key, x3, 1))
         .await
         .unwrap();
+    assert!(matches!(
+        recv_control_with_timeout(&client_link).await,
+        ControlMessage::CircuitBroken {
+            circuit_id,
+            reason_code,
+            ..
+        } if circuit_id == x3
+            && reason_code == u16::from(CircuitBrokenReason::RelayFailure)
+    ));
+    assert!(
+        router
+            .upstream(server_downstream_link.instance(), x3)
+            .is_none()
+    );
 
     // A fresh OPEN whose next hop is dead is rejected as retryable.
     let x4 = crate::circuit::CircuitId([147; 16]);
@@ -2258,9 +2248,10 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         ControlMessage::OpenReject {
             circuit_id,
             retryable: true,
-            reason_code: OPEN_REJECT_REASON_MISSING_NEXT_HOP,
+            reason_code,
             ..
         } if circuit_id == x4
+            && reason_code == u16::from(OpenRejectReason::MissingNextHop)
     ));
 
     client_link.close("relay rejection test complete");
@@ -2829,12 +2820,16 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     }
     let router = Arc::new(Router::new(
         server_identity,
-        crate::policy::TransitPolicy::new(false, HashMap::from([(client_identity, Some(true))])),
+        crate::circuit::RouterPolicy {
+            relay_permissions: HashMap::from([(client_identity, true)]),
+            transit: crate::policy::TransitPolicy::new(
+                false,
+                HashMap::from([(client_identity, Some(true))]),
+            ),
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
-    router
-        .set_relay_permissions(HashMap::from([(client_identity, true)]))
-        .await;
     let supervisor = crate::task::DaemonSupervisor::default();
     for link in [&server_client_link, &server_downstream_link] {
         spawn_control_handler(
@@ -2886,7 +2881,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             reason_code,
             ..
         } if id == circuit_id
-            && reason_code == crate::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED
+            && reason_code == u16::from(CircuitBrokenReason::LinkClosed)
     ));
 
     client_link.close("broken notification test complete");
@@ -3290,7 +3285,10 @@ async fn notify_broken_retries_send_timeouts_and_logs_terminal_failures() {
     let harness = LiveControlHarness::new_without_handler(0).await;
     saturate_control_streams(&harness.server_link).await;
     let circuit_id = crate::circuit::CircuitId([79; 16]);
-    let broken = vec![(harness.server_link.instance(), circuit_id)];
+    let broken = vec![crate::circuit::BindingKey::new(
+        harness.server_link.instance(),
+        circuit_id,
+    )];
     // Each attempt times out after 500 ms while the stream backlog stays
     // full; three attempts plus backoff bound the notification effort.
     let started = std::time::Instant::now();
@@ -3538,15 +3536,16 @@ impl ThreeNodeHarness {
         }
         let router = Arc::new(Router::new(
             server_identity,
-            crate::policy::TransitPolicy::new(
-                false,
-                HashMap::from([(client_identity, Some(true))]),
-            ),
+            crate::circuit::RouterPolicy {
+                relay_permissions: HashMap::from([(client_identity, true)]),
+                transit: crate::policy::TransitPolicy::new(
+                    false,
+                    HashMap::from([(client_identity, Some(true))]),
+                ),
+                ..Default::default()
+            },
             runtime.links.clone(),
         ));
-        router
-            .set_relay_permissions(HashMap::from([(client_identity, true)]))
-            .await;
         let supervisor = crate::task::DaemonSupervisor::default();
 
         Self {
@@ -3612,19 +3611,11 @@ impl ThreeNodeHarness {
         let binding = self
             .router
             .handle_open(self.server_client_link.as_ref(), &open)
-            .await
             .expect("relay open accepted")
             .expect("relay binding installed");
         self.router
-            .relay_labels_for(self.server_client_link.instance())
-            .write()
-            .install(circuit_id, binding.outgoing.clone())
-            .expect("forward label install");
-        self.router
-            .relay_labels_for(binding.outgoing.instance())
-            .write()
-            .install(circuit_id, self.server_client_link.clone())
-            .expect("reverse label install");
+            .install_relay_open(self.server_client_link.clone(), &binding)
+            .expect("relay labels installed");
     }
 
     /// Wait until the relay binding for `circuit_id` has been aborted.
@@ -3633,8 +3624,7 @@ impl ThreeNodeHarness {
             loop {
                 if self
                     .router
-                    .reverse_relay(self.server_downstream_link.instance(), circuit_id)
-                    .await
+                    .upstream(self.server_downstream_link.instance(), circuit_id)
                     .is_none()
                 {
                     break;
@@ -3698,8 +3688,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
     assert!(
         harness
             .router
-            .reverse_relay(harness.server_downstream_link.instance(), ack_circuit)
-            .await
+            .upstream(harness.server_downstream_link.instance(), ack_circuit)
             .is_some()
     );
 
@@ -3730,7 +3719,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
             &harness.downstream_key,
             reject_circuit,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -3756,7 +3745,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
         .send_control(&ControlMessage::circuit_broken(
             &harness.downstream_key,
             broken_circuit,
-            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            CircuitBrokenReason::RelayFailure.into(),
         ))
         .await
         .unwrap();
@@ -3777,7 +3766,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
         &harness.downstream_key,
         circuit_id,
         false,
-        OPEN_REJECT_REASON_GENERIC,
+        OpenRejectReason::Generic.into(),
     );
     if let ControlMessage::OpenReject { signed_by, .. } = &mut forged {
         corrupt_signature(&mut signed_by.signature);
@@ -3791,7 +3780,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
             &unrelated_key,
             circuit_id,
             false,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -3807,8 +3796,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
     assert!(
         harness
             .router
-            .reverse_relay(harness.server_downstream_link.instance(), circuit_id)
-            .await
+            .upstream(harness.server_downstream_link.instance(), circuit_id)
             .is_some()
     );
 
@@ -3818,7 +3806,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
             &harness.downstream_key,
             circuit_id,
             true,
-            OPEN_REJECT_REASON_GENERIC,
+            OpenRejectReason::Generic.into(),
         ))
         .await
         .unwrap();
@@ -3831,7 +3819,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
 }
 
 #[tokio::test]
-async fn control_handler_drops_renewal_when_relay_forward_fails() {
+async fn control_handler_breaks_circuit_when_renewal_relay_forward_fails() {
     init_tracing();
     let harness = ThreeNodeHarness::new().await;
     harness.spawn_handler(&harness.server_client_link);
@@ -3878,18 +3866,18 @@ async fn control_handler_drops_renewal_when_relay_forward_fails() {
         ))
         .await
         .unwrap();
-    // The failed forward must not fabricate a RENEW acknowledgement
-    // toward the source: its waiter only accepts the exact counter it
-    // asked for, so nothing arrives at all.
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            harness.client_link.recv_control(),
-        )
-        .await
-        .is_err(),
-        "failed RENEW relay must not acknowledge the source"
-    );
+    // The failed forward never fabricates a RENEW acknowledgement: the
+    // relay tears its binding down and reports the break to the source.
+    assert!(matches!(
+        recv_control_with_timeout(&harness.client_link).await,
+        ControlMessage::CircuitBroken {
+            circuit_id: broken,
+            reason_code,
+            ..
+        } if broken == circuit_id
+            && reason_code == u16::from(CircuitBrokenReason::RelayFailure)
+    ));
+    harness.wait_relay_binding_aborted(circuit_id).await;
     harness.shutdown().await;
 }
 
@@ -3926,7 +3914,7 @@ fn snapshot_reassembly_uses_the_earliest_deadline() {
 #[tokio::test]
 async fn single_link_startup_wait_honors_an_expired_deadline_without_polling() {
     let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    let opens = dataplane::CircuitOpenManager::default();
+    let opens = crate::circuit::lease::CircuitOpenManager::default();
     assert!(
         wait_for_any_link(&links, &opens, std::time::Duration::ZERO)
             .await
@@ -3980,14 +3968,13 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
     let router = Arc::new(Router::new(
         identity::NodeId::of(&server_key.verifying_key()),
-        transit,
+        crate::circuit::RouterPolicy {
+            known_sources: HashSet::from([identity::NodeId::of(&client_key.verifying_key())]),
+            transit,
+            ..Default::default()
+        },
         runtime.links.clone(),
     ));
-    router
-        .set_known_sources(HashSet::from([identity::NodeId::of(
-            &client_key.verifying_key(),
-        )]))
-        .await;
     let supervisor = DaemonSupervisor::default();
     spawn_control_handler(
         server_link.clone(),
@@ -4379,7 +4366,10 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     crate::daemon::control_handler::notify_broken(
         &runtime.links,
         &server_key,
-        vec![(server_link.instance(), notified_circuit_id)],
+        vec![crate::circuit::BindingKey::new(
+            server_link.instance(),
+            notified_circuit_id,
+        )],
     )
     .await;
     assert!(matches!(
@@ -4496,7 +4486,7 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
             reason_code,
             ..
         } if received == circuit_id
-            && reason_code == crate::control::CIRCUIT_RENEW_REJECTED_REASON
+            && reason_code == u16::from(CircuitBrokenReason::RenewRejected)
     ));
     client_link
         .send_control(&ControlMessage::open_ack(&server_key, circuit_id))
@@ -4582,7 +4572,10 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
     );
     let source_router = Arc::new(Router::new(
         client_id,
-        crate::policy::TransitPolicy::new(false, HashMap::new()),
+        crate::circuit::RouterPolicy {
+            transit: crate::policy::TransitPolicy::new(false, HashMap::new()),
+            ..Default::default()
+        },
         source_runtime.links.clone(),
     ));
     spawn_control_handler(
@@ -4604,7 +4597,6 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
                 .circuits
                 .opens
                 .active_for_destination("server")
-                .await
             {
                 break active.circuit_id;
             }
@@ -4620,16 +4612,11 @@ async fn control_handler_drives_topology_and_circuit_lifecycles() {
         }
         Err(error) => panic!("source reconciler did not establish OPEN: {error:?}"),
     };
+    source_runtime.circuits.opens.request_rebuild("server");
     source_runtime
         .circuits
         .opens
-        .request_rebuild("server")
-        .await;
-    source_runtime
-        .circuits
-        .opens
-        .deactivate("server", opened_id)
-        .await;
+        .deactivate("server", opened_id);
     source_worker.abort();
     let _ = source_worker.await;
     source_supervisor

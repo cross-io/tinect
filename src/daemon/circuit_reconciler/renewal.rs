@@ -17,7 +17,10 @@ pub(crate) struct RenewalFailureGrace {
 }
 
 impl RenewalFailureGrace {
-    pub(crate) fn for_active(active: &dataplane::ActiveCircuit, started: Instant) -> Self {
+    pub(crate) fn for_active(
+        active: &crate::circuit::lease::ActiveCircuit,
+        started: Instant,
+    ) -> Self {
         Self {
             circuit_id: active.circuit_id,
             lease_epoch: active.lease_epoch,
@@ -25,7 +28,7 @@ impl RenewalFailureGrace {
         }
     }
 
-    pub(crate) fn belongs_to(self, active: &dataplane::ActiveCircuit) -> bool {
+    pub(crate) fn belongs_to(self, active: &crate::circuit::lease::ActiveCircuit) -> bool {
         self.circuit_id == active.circuit_id && self.lease_epoch == active.lease_epoch
     }
 }
@@ -43,19 +46,17 @@ pub(crate) async fn renew_active_circuit_once(
     directory: &NodeDirectory,
     destination: &str,
     links: &LinkRegistry,
-    circuit_opens: &dataplane::CircuitOpenManager,
+    circuit_opens: &crate::circuit::lease::CircuitOpenManager,
     key: &ed25519_dalek::SigningKey,
 ) -> bool {
-    let Some(active) = circuit_opens.active_for_destination(destination).await else {
+    let Some(active) = circuit_opens.active_for_destination(destination) else {
         return false;
     };
     let Some(destination_key) = directory.peer_key(destination) else {
         return false;
     };
     let Some(link) = registered_link_by_instance(links, active.link_instance) else {
-        circuit_opens
-            .deactivate(destination, active.circuit_id)
-            .await;
+        circuit_opens.deactivate(destination, active.circuit_id);
         return false;
     };
     for attempt in 0..CONTROL_ADMISSION_RETRY_ATTEMPTS {
@@ -63,28 +64,24 @@ pub(crate) async fn renew_active_circuit_once(
             .renewal_counter
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        let waiter = circuit_opens
-            .register(
-                active.link_instance,
-                active.circuit_id,
-                destination_key,
-                active
-                    .path
-                    .iter()
-                    .filter_map(|node| directory.peer_key_by_identity(node))
-                    .collect(),
-                Some(counter),
-                link.lifecycle_token(),
-            )
-            .await;
+        let waiter = circuit_opens.register(
+            active.link_instance,
+            active.circuit_id,
+            destination_key,
+            active
+                .path
+                .iter()
+                .filter_map(|node| directory.peer_key_by_identity(node))
+                .collect(),
+            Some(counter),
+            link.lifecycle_token(),
+        );
         let renew = ControlMessage::circuit_renew(key, active.circuit_id, counter);
         let send_result = send_control_with_admission_retry(link.as_ref(), &renew).await;
         let result = match send_result {
             Ok(()) => tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await,
             Err(error) => {
-                circuit_opens
-                    .clear(active.link_instance, active.circuit_id)
-                    .await;
+                circuit_opens.clear(active.link_instance, active.circuit_id);
                 if is_local_control_admission(&error)
                     && attempt + 1 < CONTROL_ADMISSION_RETRY_ATTEMPTS
                 {
@@ -97,22 +94,20 @@ pub(crate) async fn renew_active_circuit_once(
         };
         let retryable_local_admission = matches!(
             &result,
-            Ok(Ok(dataplane::OpenResult::Rejected {
+            Ok(Ok(crate::circuit::lease::OpenResult::Rejected {
                 retryable: true,
-                reason,
-            })) if is_local_control_admission_rejection(true, reason)
+                reason_code,
+            })) if is_local_control_admission_rejection(true, *reason_code)
         );
         if matches!(
             &result,
-            Ok(Ok(dataplane::OpenResult::RenewAcknowledged {
+            Ok(Ok(crate::circuit::lease::OpenResult::RenewAcknowledged {
                 counter: acknowledged,
             })) if *acknowledged == counter
         ) {
             return true;
         }
-        circuit_opens
-            .clear(active.link_instance, active.circuit_id)
-            .await;
+        circuit_opens.clear(active.link_instance, active.circuit_id);
         if retryable_local_admission && attempt + 1 < CONTROL_ADMISSION_RETRY_ATTEMPTS {
             tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1))).await;
             continue;
@@ -124,9 +119,7 @@ pub(crate) async fn renew_active_circuit_once(
     // the long lease, authenticated DATA refresh, Link lifecycle, and the
     // bounded source-side failure grace remain the fallbacks for eventual
     // invalidation.
-    circuit_opens
-        .clear(active.link_instance, active.circuit_id)
-        .await;
+    circuit_opens.clear(active.link_instance, active.circuit_id);
     false
 }
 
@@ -139,11 +132,7 @@ pub(crate) async fn renew_active_circuit_with_grace(
     destination: &str,
     grace: &mut Option<RenewalFailureGrace>,
 ) -> RenewalResult {
-    let Some(active) = context
-        .circuit_opens
-        .active_for_destination(destination)
-        .await
-    else {
+    let Some(active) = context.circuits.opens.active_for_destination(destination) else {
         *grace = None;
         return RenewalResult::Inactive;
     };
@@ -154,10 +143,7 @@ pub(crate) async fn renew_active_circuit_with_grace(
     if grace.is_some_and(|current| renewal_failure_grace_expired(current.deadline, Instant::now()))
     {
         hard_revoke_active_circuit(
-            &context.circuit_opens,
-            &context.sessions,
-            &context.return_flows,
-            &context.circuit_dns,
+            &context.circuits,
             destination,
             &active,
             &context.links,
@@ -174,14 +160,11 @@ pub(crate) async fn renew_active_circuit_with_grace(
         context.directory.as_ref(),
         destination,
         &context.links,
-        &context.circuit_opens,
+        &context.circuits.opens,
         context.source_key.as_ref(),
     )
     .await;
-    let current = context
-        .circuit_opens
-        .active_for_destination(destination)
-        .await;
+    let current = context.circuits.opens.active_for_destination(destination);
     if renewed {
         *grace = None;
         return match current {
@@ -213,10 +196,7 @@ pub(crate) async fn renew_active_circuit_with_grace(
         grace.get_or_insert_with(|| RenewalFailureGrace::for_active(&current, Instant::now()));
     if renewal_failure_grace_expired(current_grace.deadline, Instant::now()) {
         hard_revoke_active_circuit(
-            &context.circuit_opens,
-            &context.sessions,
-            &context.return_flows,
-            &context.circuit_dns,
+            &context.circuits,
             destination,
             &current,
             &context.links,

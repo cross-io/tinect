@@ -13,8 +13,7 @@ use super::support::unix_now;
 use crate::{
     config::Config,
     control::ControlMessage,
-    daemon::runtime::{LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
-    dataplane,
+    daemon::runtime::{CircuitRuntime, LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
     identity::{NodeDirectory, NodeId},
     status::{DaemonState, MigrationState},
     task::DaemonSupervisor,
@@ -41,7 +40,7 @@ pub(crate) async fn start(
     supervisor: DaemonSupervisor,
 ) {
     let context = CircuitReconcileContext::new(runtime, key, directory, supervisor.clone());
-    let opens = context.circuit_opens.clone();
+    let opens = context.circuits.opens.clone();
     supervisor
         .spawn(async move {
             let mut previous_links = HashSet::new();
@@ -87,9 +86,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
     let runtime_config = &context.config;
     let links = &context.links;
     let topology = &context.topology;
-    let circuit_opens = &context.circuit_opens;
-    let sessions = &context.sessions;
-    let circuit_dns = &context.circuit_dns;
+    let circuit_opens = &context.circuits.opens;
     let supervisor = &context.supervisor;
     let source_key = &context.source_key;
     let c = runtime_config.as_ref();
@@ -102,7 +99,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
     let topology_generation = topology.read().await.generation();
     let mut resolutions = HashMap::new();
     for destination in &destinations {
-        let active = circuit_opens.active_for_destination(destination).await;
+        let active = circuit_opens.active_for_destination(destination);
         let resolution = resolve_destination(
             c,
             &context.directory,
@@ -114,18 +111,13 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
             topology_generation,
         )
         .await;
-        circuit_opens
-            .set_desired_resolution(destination.clone(), resolution.desired.clone())
-            .await;
+        circuit_opens.set_desired_resolution(destination.clone(), resolution.desired.clone());
         resolutions.insert(destination.clone(), resolution);
     }
-    for (destination, active) in circuit_opens.active_circuits().await {
+    for (destination, active) in circuit_opens.active_circuits() {
         if active.config_generation != config_generation {
             hard_revoke_active_circuit(
-                circuit_opens,
-                sessions,
-                &context.return_flows,
-                circuit_dns,
+                &context.circuits,
                 &destination,
                 &active,
                 links,
@@ -147,7 +139,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
             .as_ref()
             == Some(&active_identity)
         {
-            circuit_opens.clear_migration(&destination).await;
+            circuit_opens.clear_migration(&destination);
             continue;
         }
         // A configured destination with a still-live circuit is a migration,
@@ -157,10 +149,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
         if destinations.contains(&destination) {
             if !active_path_has_valid_proof(&active, links, topology).await {
                 hard_revoke_active_circuit(
-                    circuit_opens,
-                    sessions,
-                    &context.return_flows,
-                    circuit_dns,
+                    &context.circuits,
                     &destination,
                     &active,
                     links,
@@ -173,10 +162,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
             continue;
         }
         hard_revoke_active_circuit(
-            circuit_opens,
-            sessions,
-            &context.return_flows,
-            circuit_dns,
+            &context.circuits,
             &destination,
             &active,
             links,
@@ -187,7 +173,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
         .await;
     }
     for destination in destinations {
-        if circuit_opens.desired_is_hard_revoked(&destination).await {
+        if circuit_opens.desired_is_hard_revoked(&destination) {
             continue;
         }
         let Some(worker_claim) = circuit_opens.claim_worker(&destination) else {

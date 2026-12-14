@@ -11,7 +11,6 @@ use crate::{
     carrier::Link,
     config::Config,
     daemon::runtime::LinkRegistry,
-    dataplane,
     dns::DnsResolver,
     identity::{NodeDirectory, NodeId},
     status::DaemonState,
@@ -195,7 +194,7 @@ pub(crate) async fn mark_current_link(
     instance: u64,
     healthy: bool,
     error: Option<String>,
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
 ) {
     let current = links.lock().get(peer).cloned();
     if current
@@ -308,7 +307,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn healthy_route_prefixes_include_direct_prefixes_without_fake_ip() {
-        let snapshot = dataplane::RouteSnapshot::new(Vec::new(), Vec::new())
+        let snapshot = RouteSnapshot::new(Vec::new(), Vec::new())
             .with_direct_routes(vec![("192.0.2.0/24".parse().unwrap(), 100)], Vec::new());
         assert_eq!(
             healthy_route_prefixes(&snapshot, None),
@@ -330,7 +329,7 @@ mod tests {
             metrics: None,
         });
         let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         mark_link(&state, "exit", false, Some("down".into())).await;
         mark_current_link(&state, &links, "exit", 99, true, None, &opens).await;
         mark_unbound_link(&state, &links, "exit", Some("unbound".into())).await;

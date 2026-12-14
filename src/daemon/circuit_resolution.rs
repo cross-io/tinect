@@ -11,13 +11,12 @@ use crate::{
     carrier,
     config::Config,
     daemon::runtime::{LinkRegistry, SharedTopology},
-    dataplane,
     identity::NodeDirectory,
 };
 use std::sync::Arc;
 
 pub(crate) async fn active_path_proof_valid_until(
-    active: &dataplane::ActiveCircuit,
+    active: &crate::circuit::lease::ActiveCircuit,
     links: &LinkRegistry,
     topology: &SharedTopology,
 ) -> Option<u64> {
@@ -33,7 +32,7 @@ pub(crate) async fn active_path_proof_valid_until(
 }
 
 pub(crate) async fn active_path_has_valid_proof(
-    active: &dataplane::ActiveCircuit,
+    active: &crate::circuit::lease::ActiveCircuit,
     links: &LinkRegistry,
     topology: &SharedTopology,
 ) -> bool {
@@ -44,7 +43,7 @@ pub(crate) async fn active_path_has_valid_proof(
 
 fn resolved_active_path(
     destination: &str,
-    active: &dataplane::ActiveCircuit,
+    active: &crate::circuit::lease::ActiveCircuit,
     proof_valid_until: u64,
 ) -> crate::reconcile::ResolvedPath {
     let verified_inner_mtu = active.capacity_vector.capacity().unwrap_or_else(|| {
@@ -137,7 +136,7 @@ pub(crate) async fn resolve_destination(
     destination: &str,
     links: &LinkRegistry,
     topology: &SharedTopology,
-    active: Option<&dataplane::ActiveCircuit>,
+    active: Option<&crate::circuit::lease::ActiveCircuit>,
     config_generation: u64,
     resolution_generation: u64,
 ) -> DestinationResolution {
@@ -208,8 +207,8 @@ pub(crate) mod tests {
     pub(crate) fn active_circuit(
         path: Vec<NodeId>,
         link_instance: u64,
-    ) -> dataplane::ActiveCircuit {
-        dataplane::ActiveCircuit {
+    ) -> crate::circuit::lease::ActiveCircuit {
+        crate::circuit::lease::ActiveCircuit {
             circuit_id: crate::circuit::CircuitId([1; 16]),
             data_key: chacha20poly1305::Key::from([2; 32]),
             link_instance,
@@ -255,7 +254,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolved_active_path_uses_capacity_or_send_budget_and_marks_it_as_active() {
-        let active = dataplane::ActiveCircuit {
+        let active = crate::circuit::lease::ActiveCircuit {
             circuit_id: crate::circuit::CircuitId([1; 16]),
             data_key: chacha20poly1305::Key::from([2; 32]),
             link_instance: 7,

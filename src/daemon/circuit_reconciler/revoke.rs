@@ -3,14 +3,10 @@ use super::*;
 /// Remove local send/auth/session/flow state before attempting the best-effort
 /// remote CLOSE. A blocked or closed control stream must never delay local
 /// hard revocation or leave the old lease eligible for dataplane sends.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn hard_revoke_active_circuit(
-    circuit_opens: &dataplane::CircuitOpenManager,
-    sessions: &dataplane::SessionManager,
-    return_flows: &crate::return_path::ReturnFlowTable,
-    circuit_dns: &dataplane::CircuitDnsClient,
+    circuits: &CircuitRuntime,
     destination: &str,
-    active: &dataplane::ActiveCircuit,
+    active: &crate::circuit::lease::ActiveCircuit,
     links: &LinkRegistry,
     source_key: &ed25519_dalek::SigningKey,
     supervisor: &DaemonSupervisor,
@@ -20,15 +16,9 @@ pub(crate) async fn hard_revoke_active_circuit(
     let close = link
         .as_ref()
         .map(|_| ControlMessage::circuit_close(source_key, active.circuit_id, 1, 1));
-    circuit_opens
-        .deactivate(destination, active.circuit_id)
-        .await;
-    sessions
-        .remove_circuit(active.link_instance, active.circuit_id)
-        .await;
-    return_flows.remove_circuit(active.link_instance, active.circuit_id);
-    circuit_dns.remove_circuit(active.link_instance, active.circuit_id);
-    circuit_opens.clear_migration(destination).await;
+    circuits.opens.deactivate(destination, active.circuit_id);
+    circuits.release_circuit(active.link_instance, active.circuit_id);
+    circuits.opens.clear_migration(destination);
     tracing::info!(destination, reason, "active circuit hard-revoked");
     if let (Some(link), Some(close)) = (link, close) {
         let destination = destination.to_owned();

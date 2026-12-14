@@ -1,6 +1,12 @@
 //! Per-Link physical data-plane workers.
 
-use crate::{carrier, dataplane, physical::PhysicalPayload, task::DaemonSupervisor};
+use crate::{
+    carrier,
+    dataplane::{self, RelayError},
+    link::LinkError,
+    physical::PhysicalPayload,
+    task::DaemonSupervisor,
+};
 use std::{collections::HashMap, sync::Arc};
 
 fn forward_frame(payload: PhysicalPayload) -> Option<Vec<u8>> {
@@ -17,7 +23,7 @@ fn forward_frame(payload: PhysicalPayload) -> Option<Vec<u8>> {
 
 pub(crate) fn spawn_capacity_event_listener(
     link: &Arc<carrier::Link>,
-    opens: dataplane::CircuitOpenManager,
+    opens: crate::circuit::lease::CircuitOpenManager,
     supervisor: DaemonSupervisor,
 ) {
     let mut events = link.subscribe_capacity_changed();
@@ -25,13 +31,11 @@ pub(crate) fn spawn_capacity_event_listener(
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let changed = opens
-                        .update_active_link_capacity(
-                            event.link_instance,
-                            event.user_ip_capacity,
-                            event.capacity_generation,
-                        )
-                        .await;
+                    let changed = opens.update_active_link_capacity(
+                        event.link_instance,
+                        event.user_ip_capacity,
+                        event.capacity_generation,
+                    );
                     if changed != 0 {
                         tracing::debug!(
                             link_instance = event.link_instance,
@@ -88,7 +92,7 @@ pub(crate) fn spawn_physical_dispatcher(link: Arc<carrier::Link>, supervisor: Da
 
 pub(crate) fn spawn_relay_worker(
     link: Arc<carrier::Link>,
-    labels: Arc<parking_lot::RwLock<crate::circuit::LabelTable>>,
+    next_hop: impl Fn(crate::circuit::CircuitId) -> Option<crate::link::LinkRef> + Send + Sync + 'static,
     identity: Arc<ed25519_dalek::SigningKey>,
     supervisor: DaemonSupervisor,
 ) {
@@ -100,9 +104,10 @@ pub(crate) fn spawn_relay_worker(
         };
         let mut reported_circuit_broken = HashMap::new();
         loop {
-            match crate::dataplane::relay_once_with_feedback(&mut receiver, &labels).await {
-                Ok(Some(circuit_id)) => {
-                    if crate::dataplane::should_report_circuit_broken_feedback(
+            match dataplane::relay_once(&mut receiver, &next_hop).await {
+                Ok(()) => {}
+                Err(RelayError::UnknownLabel(circuit_id)) => {
+                    if dataplane::should_report_circuit_broken_feedback(
                         &mut reported_circuit_broken,
                         circuit_id,
                         std::time::Instant::now(),
@@ -114,7 +119,7 @@ pub(crate) fn spawn_relay_worker(
                         let feedback_identity = identity.clone();
                         let feedback_tasks = feedback_supervisor.clone();
                         feedback_tasks.spawn_background(async move {
-                            crate::dataplane::send_circuit_broken_feedback(
+                            dataplane::send_circuit_broken_feedback(
                                 &feedback_link,
                                 feedback_identity.as_ref(),
                                 circuit_id,
@@ -123,22 +128,14 @@ pub(crate) fn spawn_relay_worker(
                         });
                     }
                 }
-                Ok(None) => {}
-                Err(crate::carrier::CarrierError::DatagramTooLarge { size, limit }) => {
+                Err(RelayError::Forward(LinkError::DatagramTooLarge { size, limit })) => {
                     tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, packet_bytes = size, datagram_limit = limit, "relay dropped packet exceeding outgoing QUIC DATAGRAM limit");
                 }
-                Err(crate::carrier::CarrierError::AdmissionRejected) => {
+                Err(RelayError::Forward(LinkError::AdmissionRejected)) => {
                     tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, "relay datagram deferred by local priority admission");
                 }
-                Err(crate::carrier::CarrierError::Protocol(error))
-                    if error == "unknown circuit label" =>
-                {
-                    tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, "discarded packet for unopened circuit");
-                }
-                Err(crate::carrier::CarrierError::Protocol(error))
-                    if error.starts_with("invalid forwarded frame:") =>
-                {
-                    tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, error, "discarded malformed opaque forward frame");
+                Err(error @ RelayError::MalformedFrame(_)) => {
+                    tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "discarded malformed opaque forward frame");
                 }
                 Err(error) => {
                     tracing::info!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "relay receive stopped");
@@ -220,12 +217,9 @@ mod tests {
         let pair = crate::test_support::link_pair().await;
         assert!(pair.server_link.take_forward_receiver().await.is_some());
         let supervisor = DaemonSupervisor::default();
-        let labels = Arc::new(parking_lot::RwLock::new(
-            crate::circuit::LabelTable::default(),
-        ));
         spawn_relay_worker(
             pair.server_link.clone(),
-            labels,
+            |_| None,
             Arc::new(crate::identity::generate()),
             supervisor.clone(),
         );
@@ -263,14 +257,12 @@ mod tests {
             .send_control(&crate::control::ControlMessage::Ping)
             .await
             .unwrap();
-        let mut labels_table = crate::circuit::LabelTable::default();
-        labels_table
-            .install(crate::circuit::CircuitId([5; 16]), recording.clone())
-            .unwrap();
-        let labels = Arc::new(parking_lot::RwLock::new(labels_table));
+        let next_hop: crate::link::LinkRef = recording.clone();
         spawn_relay_worker(
             pair.server_link.clone(),
-            labels,
+            move |circuit_id| {
+                (circuit_id == crate::circuit::CircuitId([5; 16])).then(|| next_hop.clone())
+            },
             Arc::new(crate::identity::generate()),
             supervisor.clone(),
         );
@@ -306,7 +298,7 @@ mod tests {
     async fn capacity_event_listener_stops_when_the_link_is_dropped() {
         let pair = crate::test_support::link_pair().await;
         let supervisor = DaemonSupervisor::default();
-        let opens = dataplane::CircuitOpenManager::default();
+        let opens = crate::circuit::lease::CircuitOpenManager::default();
         spawn_capacity_event_listener(&pair.server_link, opens, supervisor.clone());
         drop(pair.server_link);
         drop(pair.client_link);

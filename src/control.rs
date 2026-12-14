@@ -9,14 +9,79 @@ use crate::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 pub const MAX_TOPOLOGY_SYNC_CHUNK_LSAS: usize = 512;
-pub const CIRCUIT_UNKNOWN_SESSION_REASON: u16 = 2;
-pub const CIRCUIT_RENEW_REJECTED_REASON: u16 = 3;
-/// `CircuitBroken` reason sent when an outbound Link instance closed and the
-/// relay binding for it was reclaimed.
-pub const CIRCUIT_BROKEN_REASON_LINK_CLOSED: u16 = 1;
-/// `CircuitBroken` reason sent when a relay cannot deliver a Renew/RenewAck
-/// to its next hop and aborts the binding.
-pub const CIRCUIT_BROKEN_REASON_RELAY_FAILURE: u16 = 7;
+
+/// The reasons this node puts in an `OpenReject`. The wire field stays a raw
+/// `u16`, so codes from other implementations still decode unchanged.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRejectReason {
+    Generic = 1,
+    MissingNextHop = 7,
+    /// The rejecting relay's own control admission was saturated; the
+    /// source treats this as transient backpressure.
+    LocalControlAdmission = 11,
+}
+
+impl From<OpenRejectReason> for u16 {
+    fn from(reason: OpenRejectReason) -> Self {
+        reason as u16
+    }
+}
+
+impl TryFrom<u16> for OpenRejectReason {
+    /// The unknown code.
+    type Error = u16;
+
+    fn try_from(code: u16) -> Result<Self, u16> {
+        [
+            Self::Generic,
+            Self::MissingNextHop,
+            Self::LocalControlAdmission,
+        ]
+        .into_iter()
+        .find(|reason| *reason as u16 == code)
+        .ok_or(code)
+    }
+}
+
+/// The reasons a `CircuitBroken` may carry. The wire field stays a raw
+/// `u16`; a receiver acts only on the codes listed here.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitBrokenReason {
+    /// An outbound Link instance closed and its relay binding was reclaimed.
+    LinkClosed = 1,
+    /// A DATA frame arrived for a circuit without a receiver session.
+    UnknownSession = 2,
+    /// A RENEW did not match an accepted binding.
+    RenewRejected = 3,
+    /// A relay could not deliver a RENEW or RENEW_ACK to its next hop and
+    /// aborted the binding.
+    RelayFailure = 7,
+}
+
+impl From<CircuitBrokenReason> for u16 {
+    fn from(reason: CircuitBrokenReason) -> Self {
+        reason as u16
+    }
+}
+
+impl TryFrom<u16> for CircuitBrokenReason {
+    /// The unknown code.
+    type Error = u16;
+
+    fn try_from(code: u16) -> Result<Self, u16> {
+        [
+            Self::LinkClosed,
+            Self::UnknownSession,
+            Self::RenewRejected,
+            Self::RelayFailure,
+        ]
+        .into_iter()
+        .find(|reason| *reason as u16 == code)
+        .ok_or(code)
+    }
+}
 
 /// The wire kind of every control message. Signed messages also bind their
 /// kind into the signature transcript, so it doubles as the signing domain.
@@ -563,6 +628,39 @@ mod tests {
         let mut invalidation_wire = invalidation.encode().unwrap();
         *invalidation_wire.last_mut().unwrap() ^= 1;
         assert!(!ControlMessage::decode(&invalidation_wire).unwrap().verify());
+    }
+
+    #[test]
+    fn reason_codes_map_exactly_and_keep_unknown_codes() {
+        for (reason, code) in [
+            (OpenRejectReason::Generic, 1),
+            (OpenRejectReason::MissingNextHop, 7),
+            (OpenRejectReason::LocalControlAdmission, 11),
+        ] {
+            assert_eq!(u16::from(reason), code);
+            assert_eq!(OpenRejectReason::try_from(code), Ok(reason));
+        }
+        for (reason, code) in [
+            (CircuitBrokenReason::LinkClosed, 1),
+            (CircuitBrokenReason::UnknownSession, 2),
+            (CircuitBrokenReason::RenewRejected, 3),
+            (CircuitBrokenReason::RelayFailure, 7),
+        ] {
+            assert_eq!(u16::from(reason), code);
+            assert_eq!(CircuitBrokenReason::try_from(code), Ok(reason));
+        }
+        assert_eq!(OpenRejectReason::try_from(0x0102), Err(0x0102));
+        assert_eq!(CircuitBrokenReason::try_from(9), Err(9));
+
+        // An unknown code still decodes into the raw wire field.
+        let identity = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let encoded = ControlMessage::circuit_broken(&identity, CircuitId([1; 16]), 9)
+            .encode()
+            .unwrap();
+        assert!(matches!(
+            ControlMessage::decode(&encoded).unwrap(),
+            ControlMessage::CircuitBroken { reason_code: 9, .. }
+        ));
     }
 
     #[test]

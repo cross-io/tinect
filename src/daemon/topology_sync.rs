@@ -826,7 +826,10 @@ mod tests {
         let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
         let router = Arc::new(Router::new(
             identity::NodeId::of(&server_key.verifying_key()),
-            transit,
+            crate::circuit::RouterPolicy {
+                transit,
+                ..Default::default()
+            },
             runtime.links.clone(),
         ));
         let supervisor = DaemonSupervisor::default();

@@ -37,15 +37,14 @@ pub(crate) async fn update_migration_status(
 pub(crate) async fn log_migration_failure(
     directory: &NodeDirectory,
     destination: &str,
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
     reason: &str,
 ) {
-    let Some((preferred, Some(started), _)) = opens.migration_snapshot(destination).await else {
+    let Some((preferred, Some(started), _)) = opens.migration_snapshot(destination) else {
         return;
     };
     let current = opens
         .active_for_destination(destination)
-        .await
         .map(|active| directory.display_path(&active.path))
         .unwrap_or_else(|| "<none>".into());
     tracing::warn!(

@@ -108,9 +108,13 @@ pub(crate) fn prune_expired_snapshot_assemblies(
 pub(crate) async fn notify_broken(
     links: &LinkRegistry,
     identity: &ed25519_dalek::SigningKey,
-    broken: Vec<(u64, crate::circuit::CircuitId)>,
+    broken: Vec<crate::circuit::BindingKey>,
 ) {
-    for (incoming, circuit_id) in broken {
+    for crate::circuit::BindingKey {
+        incoming,
+        circuit: circuit_id,
+    } in broken
+    {
         // Do not keep the registry read lock while waiting for QUIC stream
         // admission.  A saturated control stream must not block link
         // replacement/cleanup, and a single failed notification must not
@@ -120,7 +124,7 @@ pub(crate) async fn notify_broken(
         let message = ControlMessage::circuit_broken(
             identity,
             circuit_id,
-            crate::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED,
+            CircuitBrokenReason::LinkClosed.into(),
         );
         const ATTEMPTS: usize = 3;
         for attempt in 0..ATTEMPTS {
@@ -173,11 +177,6 @@ pub(crate) fn registered_link_by_instance(
         .cloned()
 }
 
-pub(crate) const OPEN_REJECT_REASON_GENERIC: u16 = 1;
-pub(crate) const OPEN_REJECT_REASON_MISSING_NEXT_HOP: u16 = 7;
-pub(crate) const OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION: u16 = 11;
-pub(crate) const OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION_TEXT: &str = "code:11";
-
 pub(crate) fn is_local_control_admission(error: &carrier::CarrierError) -> bool {
     matches!(
         error,
@@ -185,8 +184,18 @@ pub(crate) fn is_local_control_admission(error: &carrier::CarrierError) -> bool 
     )
 }
 
-pub(crate) fn is_local_control_admission_rejection(retryable: bool, reason: &str) -> bool {
-    retryable && reason == OPEN_REJECT_REASON_LOCAL_CONTROL_ADMISSION_TEXT
+pub(crate) fn is_local_control_admission_rejection(retryable: bool, reason_code: u16) -> bool {
+    retryable
+        && OpenRejectReason::try_from(reason_code) == Ok(OpenRejectReason::LocalControlAdmission)
+}
+
+/// The rejection a relay sends when it could not deliver a lifecycle message.
+pub(crate) fn forward_failure_reason(error: &carrier::CarrierError) -> OpenRejectReason {
+    if is_local_control_admission(error) {
+        OpenRejectReason::LocalControlAdmission
+    } else {
+        OpenRejectReason::MissingNextHop
+    }
 }
 
 pub(crate) async fn send_open_reject(
@@ -194,9 +203,9 @@ pub(crate) async fn send_open_reject(
     identity: &ed25519_dalek::SigningKey,
     circuit_id: crate::circuit::CircuitId,
     retryable: bool,
-    reason_code: u16,
+    reason: OpenRejectReason,
 ) {
-    let message = ControlMessage::open_reject(identity, circuit_id, retryable, reason_code);
+    let message = ControlMessage::open_reject(identity, circuit_id, retryable, reason.into());
     if let Err(error) = send_control_with_admission_retry(link, &message).await {
         tracing::debug!(
             peer_name = %link.peer_name(),
@@ -217,7 +226,7 @@ pub(crate) async fn send_retryable_open_reject(
         identity,
         circuit_id,
         true,
-        OPEN_REJECT_REASON_MISSING_NEXT_HOP,
+        OpenRejectReason::MissingNextHop,
     )
     .await;
 }
@@ -253,7 +262,7 @@ pub(crate) async fn send_control_with_admission_retry(
 /// the lifecycle source used by circuit reconciliation.
 pub(crate) async fn wait_for_any_link(
     links: &LinkRegistry,
-    opens: &dataplane::CircuitOpenManager,
+    opens: &crate::circuit::lease::CircuitOpenManager,
     timeout: std::time::Duration,
 ) -> Option<Arc<carrier::Link>> {
     let deadline = Instant::now() + timeout;

@@ -1,31 +1,15 @@
-//! Overlay route ownership at the platform boundary.
+//! Overlay and underlay route ownership at the platform boundary.
 //!
-//! Linux uses rtnetlink in the parent implementation; macOS retains its
-//! platform route invocation here. Callers only depend on this small route
-//! lifecycle surface.
+//! The ownership tokens and the detached-operation plumbing are shared; the
+//! kernel mutations live in the backend. Callers only depend on this small
+//! route lifecycle surface.
 
-use super::PlatformError;
-#[cfg(target_os = "macos")]
-use super::run_checked;
+use super::{PlatformError, imp};
 use ipnet::IpNet;
-use std::net::IpAddr;
-#[cfg(target_os = "linux")]
-use std::net::{Ipv4Addr, Ipv6Addr};
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct UnderlayRoute {
-    pub(super) endpoint: IpAddr,
-    pub(super) gateway: IpAddr,
-    pub(super) output_interface: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OwnedUnderlayRoute {
-    pub(super) endpoint: IpAddr,
-    pub(super) gateway: String,
-    pub(super) output_interface: u32,
-}
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+};
 
 /// Exact underlay host routes installed by one successful startup.
 ///
@@ -34,7 +18,7 @@ pub(super) struct OwnedUnderlayRoute {
 /// never included in this token.
 #[derive(Debug, Default, Clone)]
 pub struct UnderlayRouteOwnership {
-    pub(super) routes: Vec<OwnedUnderlayRoute>,
+    pub(super) routes: Vec<imp::UnderlayRoute>,
 }
 
 impl UnderlayRouteOwnership {
@@ -52,51 +36,37 @@ impl UnderlayRouteOwnership {
 }
 
 /// Overlay prefixes installed by Tinect and the administrator routes they
-/// displaced. On non-Linux systems replacements remain empty because route
-/// installation uses exclusive add semantics.
+/// displaced. A backend whose route installation uses exclusive add
+/// semantics never records a displaced route.
 #[derive(Debug, Default, Clone)]
 pub struct OverlayRouteOwnership {
     pub(super) prefixes: Vec<IpNet>,
-    #[cfg(target_os = "linux")]
-    pub(super) predecessors:
-        std::collections::HashMap<IpNet, Vec<rtnetlink::packet_route::route::RouteMessage>>,
-    #[cfg(target_os = "linux")]
-    pub(super) delete_pending: std::collections::HashSet<IpNet>,
+    pub(super) predecessors: HashMap<IpNet, Vec<imp::DisplacedRoute>>,
+    /// Prefixes whose Tinect route is still in the kernel. A prefix that only
+    /// awaits the restoration of its predecessors is not listed.
+    pub(super) delete_pending: HashSet<IpNet>,
 }
 
 impl OverlayRouteOwnership {
-    pub fn take(&mut self, selected: &std::collections::HashSet<IpNet>) -> Self {
+    pub fn take(&mut self, selected: &HashSet<IpNet>) -> Self {
         let (taken, remaining) = self
             .prefixes
             .iter()
             .copied()
             .partition::<Vec<_>, _>(|prefix| selected.contains(prefix));
         self.prefixes = remaining;
-        #[cfg(target_os = "linux")]
         let predecessors = taken
             .iter()
-            .map(|prefix| {
-                (
-                    *prefix,
-                    self.predecessors.remove(prefix).unwrap_or_default(),
-                )
-            })
+            .filter_map(|prefix| self.predecessors.remove_entry(prefix))
             .collect();
-        #[cfg(target_os = "linux")]
         let delete_pending = taken
             .iter()
-            .filter(|prefix| self.delete_pending.contains(*prefix))
+            .filter(|prefix| self.delete_pending.remove(*prefix))
             .copied()
-            .collect::<std::collections::HashSet<_>>();
-        #[cfg(target_os = "linux")]
-        for prefix in &taken {
-            self.delete_pending.remove(prefix);
-        }
+            .collect();
         Self {
             prefixes: taken,
-            #[cfg(target_os = "linux")]
             predecessors,
-            #[cfg(target_os = "linux")]
             delete_pending,
         }
     }
@@ -105,43 +75,28 @@ impl OverlayRouteOwnership {
         self.prefixes.extend(other.prefixes);
         self.prefixes.sort_unstable();
         self.prefixes.dedup();
-        #[cfg(target_os = "linux")]
-        {
-            self.predecessors.extend(other.predecessors);
-            self.delete_pending.extend(other.delete_pending);
-        }
+        self.predecessors.extend(other.predecessors);
+        self.delete_pending.extend(other.delete_pending);
     }
 
     pub fn prefixes(&self) -> &[IpNet] {
         &self.prefixes
     }
 
-    #[cfg(any(not(target_os = "linux"), test))]
-    pub fn owns_prefix(&self, prefix: &IpNet) -> bool {
-        self.prefixes.contains(prefix)
-    }
-
     /// Whether the kernel still needs Tinect's route removed. Restoration-only
     /// debt is not an active route and must be cleaned before reinstalling.
     pub fn needs_tun_delete(&self, prefix: &IpNet) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.delete_pending.contains(prefix)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.owns_prefix(prefix)
-        }
+        self.delete_pending.contains(prefix)
     }
 
     /// A failed installation can leave routes that were never committed to
     /// the active route set. Retry their cleanup before reinstalling them, so
     /// the fresh snapshot cannot mistake our own route for an administrator's.
-    pub fn has_uncommitted(&self, active: &std::collections::HashSet<IpNet>) -> bool {
+    pub fn has_uncommitted(&self, active: &HashSet<IpNet>) -> bool {
         self.prefixes.iter().any(|prefix| !active.contains(prefix))
     }
 
-    pub fn take_uncommitted(&mut self, active: &std::collections::HashSet<IpNet>) -> Self {
+    pub fn take_uncommitted(&mut self, active: &HashSet<IpNet>) -> Self {
         let pending = self
             .prefixes
             .iter()
@@ -160,86 +115,6 @@ pub struct RouteInstallOwnership {
     pub overlay: OverlayRouteOwnership,
 }
 
-/// Selects only underlay endpoints for which the host has a matching default
-/// gateway.  Keeping this decision separate from rtnetlink construction makes
-/// route ownership testable without changing the host routing table.
-#[cfg(target_os = "linux")]
-pub(super) fn underlay_routes(
-    underlay: &[IpAddr],
-    ipv4_default: Option<(Ipv4Addr, u32)>,
-    ipv6_default: Option<(Ipv6Addr, u32)>,
-) -> Vec<UnderlayRoute> {
-    underlay
-        .iter()
-        .filter(|endpoint| !endpoint.is_loopback())
-        .filter_map(|endpoint| match (endpoint, ipv4_default, ipv6_default) {
-            (IpAddr::V4(endpoint), Some((gateway, output_interface)), _) => Some(UnderlayRoute {
-                endpoint: IpAddr::V4(*endpoint),
-                gateway: IpAddr::V4(gateway),
-                output_interface,
-            }),
-            (IpAddr::V6(endpoint), _, Some((gateway, output_interface))) => Some(UnderlayRoute {
-                endpoint: IpAddr::V6(*endpoint),
-                gateway: IpAddr::V6(gateway),
-                output_interface,
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn route_network(prefix: &IpNet) -> String {
-    if prefix.prefix_len() == 0 {
-        "default".to_owned()
-    } else {
-        prefix.to_string()
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_route_args(action: &str, tun_name: &str, prefix: &IpNet) -> Vec<String> {
-    let mut args = vec!["-n".into(), action.into()];
-    if prefix.addr().is_ipv6() {
-        args.push("-inet6".into());
-    }
-    args.extend([
-        "-net".into(),
-        route_network(prefix),
-        "-interface".into(),
-        tun_name.into(),
-    ]);
-    args
-}
-
-#[cfg(target_os = "macos")]
-fn macos_route_output_has_exact_host(output: &[u8], endpoint: IpAddr) -> bool {
-    let output = String::from_utf8_lossy(output);
-    let destination_matches = output.lines().any(|line| {
-        line.trim()
-            .strip_prefix("destination: ")
-            .is_some_and(|destination| destination == endpoint.to_string())
-    });
-    let is_host = output.lines().any(|line| {
-        line.trim().strip_prefix("flags: ").is_some_and(|flags| {
-            flags
-                .trim_matches(['<', '>'])
-                .split(',')
-                .any(|flag| flag == "HOST")
-        })
-    });
-    destination_matches && is_host
-}
-
-#[cfg(target_os = "macos")]
-fn macos_has_exact_host_route(endpoint: IpAddr) -> Result<bool, PlatformError> {
-    let output = std::process::Command::new("route")
-        .args(["-n", "get", &endpoint.to_string()])
-        .output()
-        .map_err(|error| PlatformError::Command(error.to_string()))?;
-    Ok(output.status.success() && macos_route_output_has_exact_host(&output.stdout, endpoint))
-}
-
 /// Installs imported routes and pins peer underlay endpoints to the existing
 /// default gateway before an overlay default route can take effect.
 ///
@@ -252,112 +127,7 @@ pub async fn install_overlay_routes(
     underlay: &[IpAddr],
     ownership: &mut RouteInstallOwnership,
 ) -> Result<(), PlatformError> {
-    #[cfg(target_os = "linux")]
-    {
-        super::linux_install_overlay_routes(tun_name, prefixes, underlay, ownership).await
-    }
-    #[cfg(target_os = "macos")]
-    {
-        install_macos_overlay_routes(tun_name, prefixes, underlay, ownership)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (tun_name, prefixes, underlay, ownership);
-        Err(PlatformError::Unsupported(std::env::consts::OS.into()))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn install_macos_overlay_routes(
-    tun_name: &str,
-    prefixes: &[IpNet],
-    underlay: &[IpAddr],
-    ownership: &mut RouteInstallOwnership,
-) -> Result<(), PlatformError> {
-    let default = String::from_utf8_lossy(
-        &std::process::Command::new("route")
-            .args(["-n", "get", "default"])
-            .output()
-            .map_err(|error| PlatformError::Command(error.to_string()))?
-            .stdout,
-    )
-    .into_owned();
-    let gateway = default
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("gateway: "))
-        .unwrap_or("");
-    for endpoint in underlay.iter().filter(|endpoint| !endpoint.is_loopback()) {
-        if !gateway.is_empty() {
-            match macos_has_exact_host_route(*endpoint) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => return Err(macos_install_rollback_error(tun_name, ownership, error)),
-            }
-            if let Err(error) = run_checked(
-                "route",
-                &["-n", "add", "-host", &endpoint.to_string(), gateway],
-            ) {
-                return Err(macos_install_rollback_error(tun_name, ownership, error));
-            }
-            ownership.underlay.routes.push(OwnedUnderlayRoute {
-                endpoint: *endpoint,
-                gateway: gateway.to_owned(),
-                output_interface: 0,
-            });
-        }
-    }
-    for prefix in prefixes {
-        let args = macos_route_args("add", tun_name, prefix);
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Err(error) = delete_macos_route(&args) {
-            return Err(macos_install_rollback_error(tun_name, ownership, error));
-        }
-        ownership.overlay.prefixes.push(*prefix);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn macos_install_rollback_error(
-    tun_name: &str,
-    ownership: &mut RouteInstallOwnership,
-    error: PlatformError,
-) -> PlatformError {
-    let mut failures = Vec::new();
-    if let Err(cleanup) = cleanup_macos_overlay_routes(tun_name, &mut ownership.overlay) {
-        failures.push(format!("overlay rollback failed: {cleanup}"));
-    }
-    let underlay = std::mem::take(&mut ownership.underlay);
-    if let Err(cleanup) = cleanup_macos_underlay_routes(&underlay) {
-        ownership.underlay = underlay;
-        failures.push(format!("underlay rollback failed: {cleanup}"));
-    }
-    if failures.is_empty() {
-        error
-    } else {
-        PlatformError::Command(format!("{error}; {}", failures.join("; ")))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn cleanup_macos_overlay_routes(
-    tun_name: &str,
-    ownership: &mut OverlayRouteOwnership,
-) -> Result<(), PlatformError> {
-    let mut failures = Vec::new();
-    for prefix in ownership.prefixes.iter().rev().copied().collect::<Vec<_>>() {
-        let args = macos_route_args("delete", tun_name, &prefix);
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        match delete_macos_route(&args) {
-            Ok(()) => ownership.prefixes.retain(|owned| *owned != prefix),
-            Err(error) => failures.push(error.to_string()),
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(PlatformError::Command(failures.join("; ")))
-    }
+    imp::install_overlay_routes(tun_name, prefixes, underlay, ownership).await
 }
 
 /// Removes only the underlay host routes represented by an install token.
@@ -366,56 +136,7 @@ fn cleanup_macos_overlay_routes(
 pub async fn cleanup_underlay_routes(
     ownership: &UnderlayRouteOwnership,
 ) -> Result<(), PlatformError> {
-    #[cfg(target_os = "linux")]
-    {
-        super::linux_cleanup_underlay_routes(&ownership.routes).await
-    }
-    #[cfg(target_os = "macos")]
-    {
-        cleanup_macos_underlay_routes(ownership)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = ownership;
-        Err(PlatformError::Unsupported(std::env::consts::OS.into()))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn delete_macos_route(args: &[&str]) -> Result<(), PlatformError> {
-    let output = std::process::Command::new("route")
-        .args(args)
-        .output()
-        .map_err(|error| PlatformError::Command(error.to_string()))?;
-    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not in table") {
-        return Ok(());
-    }
-    Err(PlatformError::Command(format!(
-        "route {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
-}
-
-#[cfg(target_os = "macos")]
-fn cleanup_macos_underlay_routes(ownership: &UnderlayRouteOwnership) -> Result<(), PlatformError> {
-    let mut failures = Vec::new();
-    for route in ownership.routes.iter().rev() {
-        if let Err(error) = delete_macos_route(&[
-            "-n",
-            "delete",
-            "-host",
-            &route.endpoint.to_string(),
-            &route.gateway,
-        ]) {
-            failures.push(error.to_string());
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(PlatformError::Command(failures.join("; ")))
-    }
+    imp::cleanup_underlay_routes(&ownership.routes).await
 }
 
 /// Cleans a token in place, retaining only the work that still has to be
@@ -424,19 +145,7 @@ pub async fn cleanup_owned_overlay_routes(
     tun_name: &str,
     ownership: &mut OverlayRouteOwnership,
 ) -> Result<(), PlatformError> {
-    #[cfg(target_os = "linux")]
-    {
-        super::linux_cleanup_owned_overlay_routes(tun_name, ownership).await
-    }
-    #[cfg(target_os = "macos")]
-    {
-        cleanup_macos_overlay_routes(tun_name, ownership)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (tun_name, ownership);
-        Err(PlatformError::Unsupported(std::env::consts::OS.into()))
-    }
+    imp::cleanup_owned_overlay_routes(tun_name, ownership).await
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -509,97 +218,32 @@ pub fn spawn_route_cleanup(tun_name: &str, ownership: OverlayRouteOwnership) -> 
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn route_network_uses_default_for_zero_length_prefixes() {
-        assert_eq!(route_network(&"0.0.0.0/0".parse().unwrap()), "default");
-        assert_eq!(
-            route_network(&"2001:db8::/32".parse().unwrap()),
-            "2001:db8::/32"
-        );
+    fn prefix(value: &str) -> IpNet {
+        value.parse().unwrap()
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_route_arguments_preserve_family_and_interface() {
-        assert_eq!(
-            macos_route_args("add", "tinect0", &"192.0.2.0/24".parse().unwrap()),
-            vec!["-n", "add", "-net", "192.0.2.0/24", "-interface", "tinect0"]
-        );
-        assert_eq!(
-            macos_route_args("delete", "tinect0", &"2001:db8::/32".parse().unwrap()),
-            vec![
-                "-n",
-                "delete",
-                "-inet6",
-                "-net",
-                "2001:db8::/32",
-                "-interface",
-                "tinect0"
-            ]
-        );
-    }
+    fn taking_prefixes_moves_their_delete_and_restore_debt() {
+        let (first, second) = (prefix("192.0.2.0/24"), prefix("198.51.100.0/24"));
+        let mut ownership = OverlayRouteOwnership {
+            prefixes: vec![first, second],
+            predecessors: HashMap::from([(first, Vec::new())]),
+            delete_pending: HashSet::from([first, second]),
+        };
+        let taken = ownership.take(&HashSet::from([first]));
+        assert_eq!(taken.prefixes(), [first]);
+        assert!(taken.needs_tun_delete(&first));
+        assert!(taken.predecessors.contains_key(&first));
+        assert_eq!(ownership.prefixes(), [second]);
+        assert!(!ownership.needs_tun_delete(&first));
+        assert!(ownership.predecessors.is_empty());
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_route_output_distinguishes_exact_host_from_default_lookup() {
-        let endpoint = "192.0.2.10".parse().unwrap();
-        assert!(macos_route_output_has_exact_host(
-            b"route to: 192.0.2.10\ndestination: 192.0.2.10\ngateway: 192.0.2.1\nflags: <UP,GATEWAY,HOST,STATIC>\n",
-            endpoint,
-        ));
-        assert!(!macos_route_output_has_exact_host(
-            b"route to: 192.0.2.10\ndestination: default\ngateway: 192.0.2.1\nflags: <UP,GATEWAY,STATIC>\n",
-            endpoint,
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn underlay_routes_match_gateway_family_and_skip_loopback() {
-        let underlay = vec![
-            "127.0.0.1".parse().unwrap(),
-            "192.0.2.10".parse().unwrap(),
-            "2001:db8::10".parse().unwrap(),
-        ];
-        assert_eq!(
-            underlay_routes(
-                &underlay,
-                Some(("192.0.2.1".parse().unwrap(), 7)),
-                Some(("2001:db8::1".parse().unwrap(), 8)),
-            ),
-            vec![
-                UnderlayRoute {
-                    endpoint: "192.0.2.10".parse().unwrap(),
-                    gateway: "192.0.2.1".parse().unwrap(),
-                    output_interface: 7,
-                },
-                UnderlayRoute {
-                    endpoint: "2001:db8::10".parse().unwrap(),
-                    gateway: "2001:db8::1".parse().unwrap(),
-                    output_interface: 8,
-                },
-            ]
-        );
-        assert!(
-            underlay_routes(&underlay, None, Some(("2001:db8::1".parse().unwrap(), 8)))
-                .iter()
-                .all(|route| route.endpoint.is_ipv6())
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn underlay_routes_without_matching_default_are_ignored() {
-        let underlay = [
-            "192.0.2.10".parse().unwrap(),
-            "2001:db8::10".parse().unwrap(),
-        ];
-        assert!(underlay_routes(&underlay, None, None).is_empty());
-        assert!(
-            underlay_routes(&underlay, Some(("192.0.2.1".parse().unwrap(), 7)), None)
-                .iter()
-                .all(|route| route.endpoint.is_ipv4())
-        );
+        assert!(ownership.has_uncommitted(&HashSet::new()));
+        assert!(!ownership.has_uncommitted(&HashSet::from([second])));
+        ownership.extend(taken);
+        assert_eq!(ownership.prefixes(), [first, second]);
+        assert!(ownership.needs_tun_delete(&first));
+        let uncommitted = ownership.take_uncommitted(&HashSet::from([first]));
+        assert_eq!(uncommitted.prefixes(), [second]);
     }
 }

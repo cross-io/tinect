@@ -19,81 +19,7 @@ pub fn network_plan(
     if require_root && super::effective_uid() != 0 {
         return Err(PlatformError::Permission);
     }
-    let mut plan = Vec::new();
-    match std::env::consts::OS {
-        "linux" => {
-            plan.push(vec![
-                "tun".into(),
-                "create".into(),
-                "device".into(),
-                // An empty name means the kernel allocates one at `up` time;
-                // never render a blank device in a reviewable dry-run plan.
-                if tun.name.is_empty() {
-                    "<allocated>".into()
-                } else {
-                    tun.name.clone()
-                },
-            ]);
-            if managed_routes {
-                plan.push(vec![
-                    "rtnetlink".into(),
-                    "install".into(),
-                    "overlay-routes".into(),
-                ]);
-            }
-            plan.push(vec![
-                "libnftnl/libmnl".into(),
-                "install".into(),
-                "tun-input-accept".into(),
-            ]);
-            if forwarded_exit {
-                plan.push(vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "exit-nat".into(),
-                ]);
-            }
-            if direct.is_some_and(|(fwmark, _)| fwmark.is_some()) {
-                plan.push(vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "direct-fallback-prerouting-mark".into(),
-                ]);
-            }
-            if let Some((_, zone)) = direct {
-                plan.push(vec![
-                    "ctnetlink".into(),
-                    "flush".into(),
-                    format!("direct-fallback-zone={zone}"),
-                ]);
-                plan.push(vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "direct-fallback-conntrack-zone".into(),
-                ]);
-            }
-            if managed_routes && direct.is_some() {
-                plan.push(vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "direct-fallback-masquerade".into(),
-                ]);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        "macos" => {
-            plan.push(vec!["ifconfig".into(), "utun".into(), "create".into()]);
-            if forwarded_exit {
-                plan.push(vec![
-                    "pfctl-rs".into(),
-                    "install".into(),
-                    "nat-anchor".into(),
-                    super::macos_pf_anchor(&tun.name),
-                ]);
-            }
-        }
-        other => return Err(PlatformError::Unsupported(other.into())),
-    }
+    let mut plan = super::imp::plan_steps(tun, managed_routes, forwarded_exit, direct);
     if let Some(commands) = post_up {
         for command in commands {
             plan.push(vec!["/bin/sh".into(), "-ec".into(), command.clone()]);
@@ -135,32 +61,28 @@ pub fn run_lifecycle_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::test_tun;
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_nat_anchors_are_isolated_by_effective_tun_name() {
-        assert_ne!(
-            super::super::macos_pf_anchor("utun7"),
-            super::super::macos_pf_anchor("utun8")
+    fn disabled_tun_has_no_network_plan() {
+        let tun = TunConfig {
+            enabled: false,
+            ..test_tun("", &[])
+        };
+        let hooks = ["touch should-not-run".into()];
+        let plan = network_plan(&tun, true, true, None, Some(&hooks), true).unwrap();
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn network_plan_lists_post_up_without_executing_it() {
+        let tun = test_tun("utun7", &["100.64.0.10/32"]);
+        let hooks = ["touch should-not-run".into(), "echo second".into()];
+        let plan = network_plan(&tun, false, false, None, Some(&hooks), false).unwrap();
+        assert_eq!(
+            plan.last(),
+            Some(&vec!["/bin/sh".into(), "-ec".into(), "echo second".into()])
         );
-        let plan = network_plan(
-            &TunConfig {
-                enabled: true,
-                name: "utun7".into(),
-                addresses: vec!["10.64.0.1/32".parse().unwrap()],
-                mtu: 1280,
-                clamp_mss: true,
-            },
-            true,
-            true,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(plan.iter().any(|step| {
-            step.as_slice() == ["pfctl-rs", "install", "nat-anchor", "com.tinect.utun7"]
-        }));
     }
 
     #[test]
@@ -179,97 +101,5 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("pre-down"));
         assert!(error.to_string().contains("false"));
-    }
-
-    #[cfg(target_os = "linux")]
-    mod linux_tests {
-        use super::*;
-
-        fn tun() -> TunConfig {
-            TunConfig {
-                enabled: true,
-                name: "tinect0".into(),
-                addresses: vec!["100.64.0.10/32".parse().unwrap()],
-                mtu: 1280,
-                clamp_mss: true,
-            }
-        }
-
-        #[test]
-        fn linux_network_plan_lists_all_owned_steps_in_order() {
-            let plan = network_plan(
-                &tun(),
-                true,
-                true,
-                Some((Some(0x100), 32123)),
-                Some(&["echo up".into()]),
-                false,
-            )
-            .unwrap();
-            let expected: Vec<Vec<String>> = vec![
-                vec![
-                    "tun".into(),
-                    "create".into(),
-                    "device".into(),
-                    "tinect0".into(),
-                ],
-                vec![
-                    "rtnetlink".into(),
-                    "install".into(),
-                    "overlay-routes".into(),
-                ],
-                vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "tun-input-accept".into(),
-                ],
-                vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "exit-nat".into(),
-                ],
-                vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "direct-fallback-prerouting-mark".into(),
-                ],
-                vec![
-                    "ctnetlink".into(),
-                    "flush".into(),
-                    "direct-fallback-zone=32123".into(),
-                ],
-                vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "direct-fallback-conntrack-zone".into(),
-                ],
-                vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "direct-fallback-masquerade".into(),
-                ],
-                vec!["/bin/sh".into(), "-ec".into(), "echo up".into()],
-            ];
-            assert_eq!(plan, expected);
-        }
-
-        #[test]
-        fn linux_network_plan_without_managed_routes_skips_route_ownership_steps() {
-            let plan = network_plan(&tun(), false, false, None, None, false).unwrap();
-            let expected: Vec<Vec<String>> = vec![
-                vec![
-                    "tun".into(),
-                    "create".into(),
-                    "device".into(),
-                    "tinect0".into(),
-                ],
-                vec![
-                    "libnftnl/libmnl".into(),
-                    "install".into(),
-                    "tun-input-accept".into(),
-                ],
-            ];
-            assert_eq!(plan, expected);
-        }
     }
 }

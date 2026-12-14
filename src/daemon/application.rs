@@ -576,7 +576,7 @@ async fn up_loaded(
             );
         }
         if !c.allowed_routes.is_empty() {
-            match platform::apply_exit_network(&c.tun, !c.allowed_routes.is_empty()) {
+            match platform::apply_exit_network(&c.tun) {
                 Ok(network) => network_resources.exit_network = Some(network),
                 Err(error) => {
                     network_resources.rollback(&supervisor, &c).await;

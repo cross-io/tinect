@@ -34,7 +34,7 @@ pub(super) fn require_ip_forwarding(keys: &[&'static str]) -> Result<(), Platfor
     Ok(())
 }
 
-pub(super) fn validate_ip_forwarding(key: &str, value: &str) -> Result<(), PlatformError> {
+fn validate_ip_forwarding(key: &str, value: &str) -> Result<(), PlatformError> {
     if value == "1" {
         Ok(())
     } else {

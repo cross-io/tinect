@@ -19,6 +19,8 @@ rustPlatform.buildRustPackage {
       ./examples
       ./src
       ./crates
+      # A unit test checks this reference configuration against the schema.
+      ./docs/config.md
     ];
   };
 

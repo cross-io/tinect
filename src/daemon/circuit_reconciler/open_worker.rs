@@ -5,6 +5,7 @@ pub(crate) async fn open_configured_circuit(
     destination: &str,
 ) -> Result<()> {
     let runtime_config = &context.config;
+    let directory = context.directory.as_ref();
     let links = &context.links;
     let topology = &context.topology;
     let state = &context.state;
@@ -58,6 +59,7 @@ pub(crate) async fn open_configured_circuit(
         candidate_failures.retain(|_, failure| failure.retry_at > Instant::now());
         let resolution = resolve_destination(
             c,
+            directory,
             destination,
             links,
             topology,
@@ -144,7 +146,7 @@ pub(crate) async fn open_configured_circuit(
         {
             update_migration_status(
                 state,
-                c,
+                directory,
                 destination,
                 &preferred.ordered_path,
                 MigrationState::MigrationOverdue,
@@ -160,8 +162,9 @@ pub(crate) async fn open_configured_circuit(
             let circuit_id = circuit_opens.next_circuit_id().await;
             let ephemeral = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
             let ephemeral_public_key = PublicKey::from(&ephemeral).to_bytes();
-            let destination_key = identity::decode_public(&c.peers[destination].public_key)
-                .context("decoding circuit destination key")?;
+            let destination_key = directory
+                .peer_key(destination)
+                .context("resolving circuit destination key")?;
             let capacity_vector = candidate.path.capacity_vector.clone();
             // Advertise the configured upper ceiling in OPEN.  The current
             // verified path capacity remains the initial send budget, but it
@@ -178,9 +181,9 @@ pub(crate) async fn open_configured_circuit(
                 &ephemeral_public_key,
             );
             let request = crate::circuit::OpenRequest::new(
-                identity::node_id(&key.verifying_key()),
+                NodeId::of(&key.verifying_key()),
                 &key,
-                wire_identity(c, destination).expect("configured destination"),
+                NodeId::of(&destination_key),
                 path.clone(),
                 circuit_id,
                 ephemeral_public_key,
@@ -197,7 +200,7 @@ pub(crate) async fn open_configured_circuit(
                     config_generation: circuit_opens.config_generation(),
                     link_instance: link.instance(),
                     capacity_vector,
-                    route_overrides: c.route_overrides_for_wire(destination, path),
+                    route_overrides: c.route_overrides_for_wire(directory, destination, path),
                 })
                 .await
             {
@@ -207,10 +210,9 @@ pub(crate) async fn open_configured_circuit(
             let waiter = circuit_opens
                 .register_for_attempt(
                     &attempt,
-                    c.peers[destination].public_key.clone(),
+                    destination_key,
                     path.iter()
-                        .filter_map(|node| c.peer_by_identity(node))
-                        .map(|peer| peer.public_key.clone())
+                        .filter_map(|node| directory.peer_key_by_identity(node))
                         .collect(),
                     link.lifecycle_token(),
                 )
@@ -251,7 +253,7 @@ pub(crate) async fn open_configured_circuit(
                     circuit_opens
                         .migration_error(destination, reason.clone())
                         .await;
-                    log_migration_failure(c, destination, circuit_opens, &reason).await;
+                    log_migration_failure(directory, destination, circuit_opens, &reason).await;
                     if let Some((preferred, Some(started), _)) =
                         circuit_opens.migration_snapshot(destination).await
                     {
@@ -264,7 +266,7 @@ pub(crate) async fn open_configured_circuit(
                         };
                         update_migration_status(
                             state,
-                            c,
+                            directory,
                             destination,
                             &preferred.ordered_path,
                             state_name,
@@ -323,13 +325,7 @@ pub(crate) async fn open_configured_circuit(
                             .install_return(
                                 link.instance(),
                                 request.circuit_id,
-                                identity::decode_public(
-                                    &c.peers
-                                        .get(destination)
-                                        .expect("configured circuit destination")
-                                        .public_key,
-                                )
-                                .expect("validated circuit destination key"),
+                                destination_key,
                                 data_key,
                             )
                             .await;
@@ -377,7 +373,7 @@ pub(crate) async fn open_configured_circuit(
                     // not carry a failure budget from a retired circuit or
                     // an earlier migration attempt into this lease.
                     renewal_failure_grace = None;
-                    tracing::info!(dst = %destination, path = %display_path(c, path), "circuit OPEN acknowledged");
+                    tracing::info!(dst = %destination, path = %directory.display_path(path), "circuit OPEN acknowledged");
                     if let Some(circuit) = state
                         .write()
                         .await
@@ -386,17 +382,17 @@ pub(crate) async fn open_configured_circuit(
                         .iter_mut()
                         .find(|circuit| circuit.destination == destination)
                     {
-                        circuit.active_path = path.clone();
+                        circuit.active_path = path.iter().map(NodeId::to_string).collect();
                         circuit.active_path_names = path
                             .iter()
-                            .map(|identity| observable_name(c, identity))
+                            .map(|identity| directory.name(identity).map(str::to_owned))
                             .collect();
                         circuit.healthy = true;
                         circuit.migration_state = MigrationState::Stable;
-                        circuit.preferred_path = path.clone();
+                        circuit.preferred_path = path.iter().map(NodeId::to_string).collect();
                         circuit.preferred_path_names = path
                             .iter()
-                            .map(|identity| observable_name(c, identity))
+                            .map(|identity| directory.name(identity).map(str::to_owned))
                             .collect();
                         circuit.migration_started_at = None;
                         circuit.migration_last_error = None;
@@ -458,6 +454,7 @@ pub(crate) async fn open_configured_circuit(
                         let resolution_generation = topology.read().await.generation();
                         let resolution = resolve_destination(
                             c,
+                            directory,
                             destination,
                             links,
                             topology,
@@ -516,7 +513,7 @@ pub(crate) async fn open_configured_circuit(
                                             circuit_opens.begin_migration(destination).await;
                                         update_migration_status(
                                             state,
-                                            c,
+                                            directory,
                                             destination,
                                             preferred,
                                             MigrationState::MigrationPending,
@@ -526,8 +523,8 @@ pub(crate) async fn open_configured_circuit(
                                         .await;
                                         tracing::info!(
                                             dst = %destination,
-                                            current = %display_path(c, path),
-                                            preferred = %display_path(c, preferred),
+                                            current = %directory.display_path(path),
+                                            preferred = %directory.display_path(preferred),
                                             migration_started_at = started.map(|_| unix_timestamp_secs()).unwrap_or_default(),
                                             "preferred path ready; starting bounded circuit migration"
                                         );
@@ -674,7 +671,7 @@ pub(crate) async fn open_configured_circuit(
                         circuit_opens
                             .migration_error(destination, reason.clone())
                             .await;
-                        log_migration_failure(c, destination, circuit_opens, &reason).await;
+                        log_migration_failure(directory, destination, circuit_opens, &reason).await;
                         if let Some((preferred, Some(started), _)) =
                             circuit_opens.migration_snapshot(destination).await
                         {
@@ -687,7 +684,7 @@ pub(crate) async fn open_configured_circuit(
                             };
                             update_migration_status(
                                 state,
-                                c,
+                                directory,
                                 destination,
                                 &preferred.ordered_path,
                                 state_name,
@@ -737,7 +734,7 @@ pub(crate) async fn open_configured_circuit(
                         circuit_opens
                             .migration_error(destination, reason.clone())
                             .await;
-                        log_migration_failure(c, destination, circuit_opens, &reason).await;
+                        log_migration_failure(directory, destination, circuit_opens, &reason).await;
                         if let Some((preferred, Some(started), _)) =
                             circuit_opens.migration_snapshot(destination).await
                         {
@@ -750,7 +747,7 @@ pub(crate) async fn open_configured_circuit(
                             };
                             update_migration_status(
                                 state,
-                                c,
+                                directory,
                                 destination,
                                 &preferred.ordered_path,
                                 state_name,

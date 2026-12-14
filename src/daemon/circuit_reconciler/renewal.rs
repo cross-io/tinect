@@ -40,7 +40,7 @@ pub(crate) enum RenewalResult {
 }
 
 pub(crate) async fn renew_active_circuit_once(
-    config: &Config,
+    directory: &NodeDirectory,
     destination: &str,
     links: &LinkRegistry,
     circuit_opens: &dataplane::CircuitOpenManager,
@@ -49,7 +49,7 @@ pub(crate) async fn renew_active_circuit_once(
     let Some(active) = circuit_opens.active_for_destination(destination).await else {
         return false;
     };
-    let Some(peer) = config.peers.get(destination) else {
+    let Some(destination_key) = directory.peer_key(destination) else {
         return false;
     };
     let Some(link) = registered_link_by_instance(links, active.link_instance) else {
@@ -67,12 +67,11 @@ pub(crate) async fn renew_active_circuit_once(
             .register(
                 active.link_instance,
                 active.circuit_id,
-                peer.public_key.clone(),
+                destination_key,
                 active
                     .path
                     .iter()
-                    .filter_map(|node| config.peer_by_identity(node))
-                    .map(|peer| peer.public_key.clone())
+                    .filter_map(|node| directory.peer_key_by_identity(node))
                     .collect(),
                 Some(counter),
                 link.lifecycle_token(),
@@ -172,7 +171,7 @@ pub(crate) async fn renew_active_circuit_with_grace(
     }
 
     let renewed = renew_active_circuit_once(
-        context.config.as_ref(),
+        context.directory.as_ref(),
         destination,
         &context.links,
         &context.circuit_opens,

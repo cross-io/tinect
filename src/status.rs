@@ -362,7 +362,7 @@ pub fn decode_status(bytes: &[u8]) -> Result<Status, wire::Error> {
             0 => MigrationState::Stable,
             1 => MigrationState::MigrationPending,
             2 => MigrationState::MigrationOverdue,
-            _ => return Err(wire::Error::Bool),
+            _ => return Err(wire::Error::Invalid("migration state")),
         };
         let mut preferred_path = Vec::new();
         for _ in 0..input.u16()? {
@@ -1309,7 +1309,7 @@ mod tests {
         status.u8(3); // invalid migration state
         assert!(matches!(
             decode_status(&status.finish()),
-            Err(wire::Error::Bool)
+            Err(wire::Error::Invalid("migration state"))
         ));
 
         let mut routes = encode_routes(&[]).unwrap();

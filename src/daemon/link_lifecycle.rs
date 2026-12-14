@@ -8,10 +8,10 @@ use super::link_helpers::{
 };
 use super::support::{mark_current_link, mark_unbound_link, resolve_quic_endpoint, wire_paths};
 use crate::{
-    carrier, circuit::Router, config::Config, daemon::runtime::Runtime, identity,
+    carrier, circuit::Router, config::Config, daemon::runtime::Runtime, identity::NodeDirectory,
     task::DaemonSupervisor,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 
 pub(crate) async fn start_links(
@@ -19,6 +19,7 @@ pub(crate) async fn start_links(
     runtime: &Runtime,
     supervisor: DaemonSupervisor,
     key: &Arc<ed25519_dalek::SigningKey>,
+    directory: &NodeDirectory,
 ) -> Result<(Arc<Router>, std::net::SocketAddr)> {
     let links = runtime.links.clone();
     let state = runtime.state.clone();
@@ -40,48 +41,40 @@ pub(crate) async fn start_links(
     let peers = c.peers.clone();
     let accept_connections = c.accept_connections;
     let accept_repair_rate = crate::config::repair_rate_milli(c.repair_rate);
-    let local_id = c.id.clone();
     let accept_key = key.clone();
     let accept_state = state.clone();
     let accept_links = links.clone();
     let accept_supervisor = supervisor.clone();
     let transit = crate::policy::TransitPolicy::new(
         c.allow_transit,
-        c.peers
-            .iter()
-            .map(|(name, peer)| {
+        directory
+            .peers()
+            .map(|(name, identity, _)| {
                 (
-                    c.peer_identity(name).expect("validated peer key"),
-                    Some(peer.allows_transit(c.allow_transit)),
+                    identity,
+                    Some(c.peers[name].allows_transit(c.allow_transit)),
                 )
             })
             .collect(),
     );
-    let local_identity = identity::node_id(&key.verifying_key());
-    let mut router = Router::with_paths(local_identity, transit, links.clone(), wire_paths(c));
+    let mut router = Router::with_paths(
+        directory.local(),
+        transit,
+        links.clone(),
+        wire_paths(c, directory),
+    );
     router.set_secure_dataplane(secure_dataplane_required(c));
     let router = Arc::new(router);
     router
         .set_relay_permissions(
-            c.peers
-                .iter()
-                .map(|(name, peer)| {
-                    (
-                        c.peer_identity(name).expect("validated peer key"),
-                        peer.allows_relay(),
-                    )
-                })
+            directory
+                .peers()
+                .map(|(name, identity, _)| (identity, c.peers[name].allows_relay()))
                 .collect(),
         )
         .await;
     router
-        .set_known_sources(
-            c.peers
-                .values()
-                .filter_map(|peer| identity::decode_public(&peer.public_key).ok())
-                .map(|key| identity::node_id(&key))
-                .collect(),
-        )
+        .set_known_sources(directory.peers().map(|(_, identity, _)| identity).collect())
         .await;
     let accept_router = router.clone();
     let accept_runtime = runtime.clone();
@@ -96,7 +89,6 @@ pub(crate) async fn start_links(
                     carrier_protocol,
                     &peers,
                     accept_connections,
-                    &local_id,
                     accept_key.as_ref(),
                     accept_repair_rate,
                 ),
@@ -156,9 +148,10 @@ pub(crate) async fn start_links(
         let endpoint_url = endpoint_url.clone();
         let outbound_protocol =
             crate::config::CarrierEndpoint::parse(&endpoint_url, "peer endpoint")?.protocol;
-        let public_key = peer.public_key.clone();
+        let public_key = directory
+            .peer_key(&peer_name)
+            .with_context(|| format!("peer {peer_name} has no valid public key"))?;
         let outbound_key = key.clone();
-        let local_id = c.id.clone();
         let outbound_state = state.clone();
         let outbound_links = links.clone();
         let outbound_router = router.clone();
@@ -242,7 +235,6 @@ pub(crate) async fn start_links(
                                 outbound_protocol,
                                 &peer_name,
                                 &public_key,
-                                &local_id,
                                 outbound_key.as_ref(),
                                 &link_health,
                                 active_repair_rate,
@@ -369,6 +361,7 @@ mod tests {
     use crate::daemon::{
         physical_dispatch::spawn_physical_dispatcher, route_snapshot::build_route_snapshot,
     };
+    use crate::identity;
     use crate::physical::PhysicalPayload;
     use crate::test_support::{LinkPair, LinkPairSpec, wait_until};
     use ed25519_dalek::SigningKey;
@@ -431,7 +424,6 @@ mod tests {
         addr: std::net::SocketAddr,
         server_key: &SigningKey,
         dial_key: &SigningKey,
-        local_id: &str,
     ) -> (
         quinn::Endpoint,
         std::result::Result<carrier::Link, carrier::CarrierError>,
@@ -452,8 +444,7 @@ mod tests {
             addr,
             CarrierProtocol::Quic,
             "b",
-            &identity::encode_public(&server_key.verifying_key()),
-            local_id,
+            &server_key.verifying_key(),
             dial_key,
             &health,
             0,
@@ -468,7 +459,15 @@ mod tests {
         let mut config = crate::test_support::minimal_config();
         config.listen = "http://127.0.0.1:0".into();
         let runtime = Runtime::new(config.clone()).unwrap();
-        let error = match start_links(&config, &runtime, DaemonSupervisor::default(), &key).await {
+        let error = match start_links(
+            &config,
+            &runtime,
+            DaemonSupervisor::default(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        {
             Ok(_) => panic!("an unknown listen scheme must fail"),
             Err(error) => error,
         };
@@ -486,7 +485,14 @@ mod tests {
         let mut config = crate::test_support::minimal_config();
         config.listen = format!("quic://127.0.0.1:{port}");
         let runtime = Runtime::new(config.clone()).unwrap();
-        let result = start_links(&config, &runtime, DaemonSupervisor::default(), &key).await;
+        let result = start_links(
+            &config,
+            &runtime,
+            DaemonSupervisor::default(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await;
         drop(blocker);
         assert!(result.is_err(), "binding an in-use port must fail");
     }
@@ -502,7 +508,15 @@ mod tests {
         );
         config.connect_to = vec!["b".into()];
         let runtime = Runtime::new(config.clone()).unwrap();
-        let error = match start_links(&config, &runtime, DaemonSupervisor::default(), &key).await {
+        let error = match start_links(
+            &config,
+            &runtime,
+            DaemonSupervisor::default(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        {
             Ok(_) => panic!("an unknown peer endpoint scheme must fail"),
             Err(error) => error,
         };
@@ -525,9 +539,15 @@ mod tests {
         config.connect_to = vec!["b".into()];
         let runtime = Runtime::new(config.clone()).unwrap();
         let supervisor = DaemonSupervisor::default();
-        let (_router, listen_addr) = start_links(&config, &runtime, supervisor.clone(), &key)
-            .await
-            .unwrap();
+        let (_router, listen_addr) = start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             listen_addr.ip(),
             std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
@@ -557,9 +577,15 @@ mod tests {
         config.peers.insert("dest".into(), dest_peer);
         let runtime = Runtime::new(config.clone()).unwrap();
         let supervisor = DaemonSupervisor::default();
-        let (_router, listen_addr) = start_links(&config, &runtime, supervisor.clone(), &key)
-            .await
-            .unwrap();
+        let (_router, listen_addr) = start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             listen_addr.ip(),
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
@@ -588,9 +614,15 @@ mod tests {
         )];
         let runtime = Runtime::new(config.clone()).unwrap();
         let supervisor = DaemonSupervisor::default();
-        start_links(&config, &runtime, supervisor.clone(), &key)
-            .await
-            .unwrap();
+        start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        .unwrap();
         wait_until(
             || async { link_last_error(&runtime, "b").await.is_some() },
             Duration::from_secs(15),
@@ -623,9 +655,15 @@ mod tests {
             .lock()
             .insert("b".into(), pair.client_link.clone());
         let supervisor = DaemonSupervisor::default();
-        start_links(&config, &runtime, supervisor.clone(), &key)
-            .await
-            .unwrap();
+        start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        .unwrap();
         wait_until(
             || async { registered_link(&runtime, "b").is_none() },
             Duration::from_secs(10),
@@ -666,9 +704,15 @@ mod tests {
             .lock()
             .insert("b".into(), pair.client_link.clone());
         let supervisor = DaemonSupervisor::default();
-        start_links(&config, &runtime, supervisor.clone(), &key)
-            .await
-            .unwrap();
+        start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        .unwrap();
         // While the healthy link is registered no dial failure is recorded;
         // the status keeps its initial "carrier not connected" placeholder.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -699,9 +743,15 @@ mod tests {
             .insert("a".into(), peer_config(&key_a, Vec::new()));
         let runtime_b = Runtime::new(config_b.clone()).unwrap();
         let supervisor_b = DaemonSupervisor::default();
-        let (_router_b, addr_b) = start_links(&config_b, &runtime_b, supervisor_b.clone(), &key_b)
-            .await
-            .unwrap();
+        let (_router_b, addr_b) = start_links(
+            &config_b,
+            &runtime_b,
+            supervisor_b.clone(),
+            &key_b,
+            &config_b.node_directory(&key_b.verifying_key()),
+        )
+        .await
+        .unwrap();
 
         let mut config_a = loopback_config("a");
         config_a.peers.insert(
@@ -711,9 +761,15 @@ mod tests {
         config_a.connect_to = vec!["b".into()];
         let runtime_a = Runtime::new(config_a.clone()).unwrap();
         let supervisor_a = DaemonSupervisor::default();
-        start_links(&config_a, &runtime_a, supervisor_a.clone(), &key_a)
-            .await
-            .unwrap();
+        start_links(
+            &config_a,
+            &runtime_a,
+            supervisor_a.clone(),
+            &key_a,
+            &config_a.node_directory(&key_a.verifying_key()),
+        )
+        .await
+        .unwrap();
 
         wait_until(
             || async {
@@ -774,18 +830,24 @@ mod tests {
             .insert("a".into(), peer_config(&key_a, Vec::new()));
         let runtime = Runtime::new(config.clone()).unwrap();
         let supervisor = DaemonSupervisor::default();
-        let (_router, addr) = start_links(&config, &runtime, supervisor.clone(), &key_b)
-            .await
-            .unwrap();
+        let (_router, addr) = start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &key_b,
+            &config.node_directory(&key_b.verifying_key()),
+        )
+        .await
+        .unwrap();
 
         // An unknown identity is rejected without killing the accept loop.
         let stranger = identity::generate();
-        let (stranger_endpoint, rejected) = dial_peer(addr, &key_b, &stranger, "stranger").await;
+        let (stranger_endpoint, rejected) = dial_peer(addr, &key_b, &stranger).await;
         assert!(rejected.is_err(), "unknown peer must be rejected");
         stranger_endpoint.close(0u32.into(), b"done");
 
         // A configured peer is still accepted afterwards.
-        let (client_endpoint, accepted) = dial_peer(addr, &key_b, &key_a, "a").await;
+        let (client_endpoint, accepted) = dial_peer(addr, &key_b, &key_a).await;
         let link = accepted.unwrap();
         wait_until(
             || async { registered_link(&runtime, "a").is_some() },
@@ -815,9 +877,15 @@ mod tests {
         config.connect_to = vec!["b".into()];
         let runtime = Runtime::new(config.clone()).unwrap();
         let supervisor = DaemonSupervisor::default();
-        start_links(&config, &runtime, supervisor.clone(), &key)
-            .await
-            .unwrap();
+        start_links(
+            &config,
+            &runtime,
+            supervisor.clone(),
+            &key,
+            &config.node_directory(&key.verifying_key()),
+        )
+        .await
+        .unwrap();
         wait_until(
             || async {
                 link_last_error(&runtime, "b")
@@ -843,6 +911,7 @@ mod tests {
             &runtime,
             supervisor.clone(),
             &Arc::new(identity::generate()),
+            &config.node_directory(&Arc::new(identity::generate()).verifying_key()),
         )
         .await
         .unwrap();
@@ -878,6 +947,7 @@ mod tests {
             &runtime,
             supervisor.clone(),
             &Arc::new(server_key.clone()),
+            &config.node_directory(&Arc::new(server_key.clone()).verifying_key()),
         )
         .await
         .unwrap();
@@ -897,8 +967,7 @@ mod tests {
             listen_addr,
             crate::config::CarrierProtocol::Quic,
             "server",
-            &identity::encode_public(&server_key.verifying_key()),
-            "client",
+            &server_key.verifying_key(),
             &client_key,
             &LinkHealthConfig::default(),
             0,
@@ -947,6 +1016,7 @@ mod tests {
             &runtime,
             supervisor.clone(),
             &Arc::new(identity::generate()),
+            &config.node_directory(&Arc::new(identity::generate()).verifying_key()),
         )
         .await
         .unwrap();
@@ -1001,8 +1071,8 @@ mod tests {
                 server_link.instance(),
                 (
                     vec![
-                        config.local_identity().unwrap(),
-                        identity::node_id(&source_key.verifying_key()),
+                        crate::test_support::directory(&config).local(),
+                        identity::NodeId::of(&source_key.verifying_key()),
                     ],
                     1200,
                 ),
@@ -1010,6 +1080,7 @@ mod tests {
             .await;
         let snapshot = build_route_snapshot(
             &config,
+            &crate::test_support::directory(&config),
             &runtime.links,
             &runtime.topology,
             &runtime.circuits.opens,
@@ -1048,6 +1119,7 @@ mod tests {
             &runtime,
             supervisor.clone(),
             &Arc::new(server_key.clone()),
+            &reconnect_config.node_directory(&Arc::new(server_key.clone()).verifying_key()),
         )
         .await
         .unwrap();

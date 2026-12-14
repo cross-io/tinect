@@ -1,7 +1,12 @@
 //! Topology-backed path and capacity proof resolution for circuit workers.
 
-use super::support::{link_inner_mtu, unix_now, wire_identity};
-use crate::{carrier, config::Config, topology::Topology};
+use super::support::{link_inner_mtu, unix_now};
+use crate::{
+    carrier,
+    config::Config,
+    identity::{NodeDirectory, NodeId},
+    topology::Topology,
+};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -16,7 +21,7 @@ pub(crate) struct PathEvidence {
 /// describe the same topology generation. Keeping them together also avoids
 /// taking two read locks for every candidate path.
 pub(crate) async fn path_evidence(
-    path: &[String],
+    path: &[NodeId],
     link: &carrier::Link,
     topology: &Arc<tokio::sync::RwLock<Topology>>,
 ) -> Option<PathEvidence> {
@@ -27,8 +32,8 @@ pub(crate) async fn path_evidence(
     let mut edges = Vec::with_capacity(path.len().saturating_sub(1));
     if let Some(first_hop) = path.get(1) {
         edges.push(crate::reconcile::CapacityEdge {
-            from: path[0].clone(),
-            to: first_hop.clone(),
+            from: path[0],
+            to: *first_hop,
             capacity: first_capacity,
             generation: first_generation,
         });
@@ -40,8 +45,8 @@ pub(crate) async fn path_evidence(
         let (capacity, generation) =
             snapshot.link_inner_mtu_with_generation(&edge[0], &edge[1], now)?;
         edges.push(crate::reconcile::CapacityEdge {
-            from: edge[0].clone(),
-            to: edge[1].clone(),
+            from: edge[0],
+            to: edge[1],
             capacity,
             generation,
         });
@@ -58,7 +63,7 @@ pub(crate) async fn path_evidence(
 }
 
 pub(crate) async fn path_proof_valid_until(
-    path: &[String],
+    path: &[NodeId],
     topology: &Arc<tokio::sync::RwLock<Topology>>,
 ) -> Option<u64> {
     let snapshot = topology.read().await;
@@ -74,9 +79,10 @@ pub(crate) async fn path_proof_valid_until(
 
 pub(crate) async fn resolve_paths(
     config: &Config,
+    directory: &NodeDirectory,
     destination: &str,
     topology: &Arc<tokio::sync::RwLock<Topology>>,
-) -> Vec<Vec<String>> {
+) -> Vec<Vec<NodeId>> {
     if let Some(peer) = config.peers.get(destination)
         && !peer.paths.is_empty()
     {
@@ -88,35 +94,18 @@ pub(crate) async fn resolve_paths(
                 configured
                     .path
                     .iter()
-                    .filter_map(|name| wire_identity(config, name))
+                    .filter_map(|name| directory.identity(name))
                     .collect()
             })
             .collect();
     }
-    let mut policy = config
+    let policy = config
         .path_policies
         .get(destination)
-        .cloned()
+        .map(|policy| policy.resolve(|name| directory.identity(name)))
         .unwrap_or_default();
-    policy.prefer_via = policy
-        .prefer_via
-        .iter()
-        .filter_map(|name| wire_identity(config, name))
-        .collect();
-    policy.require_via = policy
-        .require_via
-        .iter()
-        .filter_map(|name| wire_identity(config, name))
-        .collect();
-    policy.avoid = policy
-        .avoid
-        .iter()
-        .filter_map(|name| wire_identity(config, name))
-        .collect();
-    let Some(local) = wire_identity(config, &config.id) else {
-        return Vec::new();
-    };
-    let Some(destination) = wire_identity(config, destination) else {
+    let local = directory.local();
+    let Some(destination) = directory.identity(destination) else {
         return Vec::new();
     };
     topology
@@ -133,22 +122,22 @@ pub(crate) async fn resolve_paths(
 mod tests {
     use super::*;
     use crate::identity;
-    use crate::test_support::link_pair;
+    use crate::test_support::{directory, link_pair, node};
     use crate::topology::LinkMetric;
 
     fn lsa_for(
         origin_key: &ed25519_dalek::SigningKey,
-        node: &str,
+        node: NodeId,
         inner_mtu: u16,
         expires_at: u64,
     ) -> crate::topology::LinkStateAdvertisement {
         crate::topology::LinkStateAdvertisement::new(
-            identity::node_id(&origin_key.verifying_key()),
+            identity::NodeId::of(&origin_key.verifying_key()),
             origin_key,
             1,
             expires_at,
             vec![LinkMetric {
-                node: node.to_owned(),
+                node,
                 cost: 1,
                 inner_mtu,
             }],
@@ -186,11 +175,34 @@ mod tests {
     async fn manual_paths_filter_short_paths_and_translate_names_to_wire_ids() {
         let config = config_with_identity();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
-        let paths = resolve_paths(&config, "exit", &topology).await;
+        let paths = resolve_paths(&config, &directory(&config), "exit", &topology).await;
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].len(), 2);
-        assert_eq!(paths[0][0], config.local_identity().unwrap());
+        assert_eq!(paths[0][0], directory(&config).local());
         assert_eq!(paths[0][1], config.peer_identity("exit").unwrap());
+    }
+
+    #[tokio::test]
+    async fn resolution_never_rereads_the_identity_key_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("node.key");
+        let key = identity::generate();
+        identity::save_secret(&key_path, &key).unwrap();
+        let mut config = config_with_identity();
+        config.identity_key = None;
+        config.identity_key_path = Some(key_path.to_string_lossy().into_owned());
+        let directory = config.node_directory(&config.load_identity().unwrap().verifying_key());
+        // A key file that disappears after startup must not change paths.
+        std::fs::remove_file(&key_path).unwrap();
+        let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
+        let paths = resolve_paths(&config, &directory, "exit", &topology).await;
+        assert_eq!(
+            paths,
+            vec![vec![
+                NodeId::of(&key.verifying_key()),
+                config.peer_identity("exit").unwrap()
+            ]]
+        );
     }
 
     #[tokio::test]
@@ -198,13 +210,17 @@ mod tests {
         let config = config_with_identity();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         assert!(
-            resolve_paths(&config, "missing", &topology)
+            resolve_paths(&config, &directory(&config), "missing", &topology)
                 .await
                 .is_empty()
         );
         let mut config = config;
         config.peers.get_mut("exit").unwrap().paths.clear();
-        assert!(resolve_paths(&config, "exit", &topology).await.is_empty());
+        assert!(
+            resolve_paths(&config, &directory(&config), "exit", &topology)
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -213,8 +229,8 @@ mod tests {
         let local_key = identity::decode_secret(config.identity_key.as_deref().unwrap()).unwrap();
         let relay_key = identity::generate();
         let exit_key = identity::decode_public(&config.peers["exit"].public_key).unwrap();
-        let relay = identity::node_id(&relay_key.verifying_key());
-        let exit = identity::node_id(&exit_key);
+        let relay = identity::NodeId::of(&relay_key.verifying_key());
+        let exit = identity::NodeId::of(&exit_key);
         config.peers.insert(
             "relay".into(),
             crate::config::Peer {
@@ -233,7 +249,7 @@ mod tests {
                 max_hops: Some(4),
             },
         );
-        let local = config.local_identity().unwrap();
+        let local = directory(&config).local();
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let now = unix_now();
         topology
@@ -241,12 +257,12 @@ mod tests {
             .await
             .apply(
                 crate::topology::LinkStateAdvertisement::new(
-                    local.clone(),
+                    local,
                     &local_key,
                     1,
                     now + 60,
                     vec![crate::topology::LinkMetric {
-                        node: relay.clone(),
+                        node: relay,
                         cost: 1,
                         inner_mtu: 1200,
                     }],
@@ -259,12 +275,12 @@ mod tests {
             .await
             .apply(
                 crate::topology::LinkStateAdvertisement::new(
-                    relay.clone(),
+                    relay,
                     &relay_key,
                     1,
                     now + 60,
                     vec![crate::topology::LinkMetric {
-                        node: exit.clone(),
+                        node: exit,
                         cost: 1,
                         inner_mtu: 1100,
                     }],
@@ -273,7 +289,7 @@ mod tests {
             )
             .unwrap();
 
-        let paths = resolve_paths(&config, "exit", &topology).await;
+        let paths = resolve_paths(&config, &directory(&config), "exit", &topology).await;
         assert_eq!(paths, vec![vec![local, relay, exit]]);
     }
 
@@ -283,21 +299,21 @@ mod tests {
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let now = unix_now();
         let relay_key = identity::generate();
-        let relay = identity::node_id(&relay_key.verifying_key());
-        let exit = "11".repeat(16);
+        let relay = identity::NodeId::of(&relay_key.verifying_key());
+        let exit = NodeId::from_bytes([0x11; 16]);
         let expires_at = now + 60;
         topology
             .write()
             .await
-            .apply(lsa_for(&relay_key, &exit, 1100, expires_at), now)
+            .apply(lsa_for(&relay_key, exit, 1100, expires_at), now)
             .unwrap();
-        let path = vec!["local".into(), relay.clone(), exit];
+        let path = vec![node("local"), relay, exit];
 
         let evidence = path_evidence(&path, &pair.server_link, &topology)
             .await
             .expect("topology-backed evidence");
         assert_eq!(evidence.capacity_vector.edges.len(), 2);
-        assert_eq!(evidence.capacity_vector.edges[0].from, "local");
+        assert_eq!(evidence.capacity_vector.edges[0].from, node("local"));
         assert_eq!(evidence.capacity_vector.edges[0].to, relay);
         assert_eq!(evidence.capacity_vector.edges[1].from, relay);
         assert_eq!(evidence.capacity_vector.edges[1].capacity, 1100);
@@ -316,20 +332,20 @@ mod tests {
     async fn path_proof_valid_until_folds_edge_expiries() {
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let now = unix_now();
-        let a = "aa".repeat(16);
+        let a = NodeId::from_bytes([0xaa; 16]);
         let relay_key = identity::generate();
-        let relay = identity::node_id(&relay_key.verifying_key());
-        let exit = "bb".repeat(16);
+        let relay = identity::NodeId::of(&relay_key.verifying_key());
+        let exit = NodeId::from_bytes([0xbb; 16]);
         let expires_at = now + 90;
         topology
             .write()
             .await
-            .apply(lsa_for(&relay_key, &exit, 1100, expires_at), now)
+            .apply(lsa_for(&relay_key, exit, 1100, expires_at), now)
             .unwrap();
 
         // Paths with fewer than three hops have no downstream edge to fold.
         assert_eq!(
-            path_proof_valid_until(&[a.clone(), relay.clone()], &topology).await,
+            path_proof_valid_until(&[a, relay], &topology).await,
             Some(u64::MAX)
         );
         assert_eq!(
@@ -338,7 +354,7 @@ mod tests {
         );
         // The relay -> exit proof expires with the advertisement.
         assert_eq!(
-            path_proof_valid_until(&[a.clone(), relay.clone(), exit.clone()], &topology).await,
+            path_proof_valid_until(&[a, relay, exit], &topology).await,
             Some(expires_at)
         );
         // A missing downstream edge has no proof at all.

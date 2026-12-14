@@ -1,7 +1,7 @@
-use super::support::{observable_node_names, unix_now};
+use super::support::unix_now;
 use crate::{
-    config::Config,
     daemon::runtime::{LinkRegistry, SharedDaemonState, SharedTopology},
+    identity::NodeDirectory,
     observability::Observability,
     status::DaemonState,
     task::DaemonSupervisor,
@@ -14,7 +14,7 @@ pub(crate) async fn refresh_status_snapshot(
     links: &LinkRegistry,
     topology: &SharedTopology,
     observability: &Observability,
-    node_names: &HashMap<String, String>,
+    directory: &NodeDirectory,
     rendered_topology_generation: &mut Option<u64>,
     supervisor: &DaemonSupervisor,
 ) {
@@ -27,8 +27,9 @@ pub(crate) async fn refresh_status_snapshot(
         let graph = topology.read().await;
         let now = unix_now();
         let generation = graph.generation();
-        let dot = (*rendered_topology_generation != Some(generation))
-            .then(|| graph.dot_with_names(now, |identity| node_names.get(identity).cloned()));
+        let dot = (*rendered_topology_generation != Some(generation)).then(|| {
+            graph.dot_with_names(now, |identity| directory.name(identity).map(str::to_owned))
+        });
         *rendered_topology_generation = Some(generation);
         (dot, graph.node_count(now), generation)
     };
@@ -59,10 +60,9 @@ pub(crate) async fn start_status_refresh(
     links: crate::daemon::runtime::LinkRegistry,
     topology: Arc<tokio::sync::RwLock<Topology>>,
     observability: Arc<Observability>,
-    config: Config,
+    directory: Arc<NodeDirectory>,
     supervisor: DaemonSupervisor,
 ) {
-    let node_names = observable_node_names(&config);
     let status_supervisor = supervisor.clone();
     supervisor
         .spawn(async move {
@@ -100,7 +100,7 @@ pub(crate) async fn start_status_refresh(
                     &links,
                     &topology,
                     &observability,
-                    &node_names,
+                    &directory,
                     &mut rendered_topology_generation,
                     &status_supervisor,
                 )
@@ -128,13 +128,13 @@ mod tests {
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
-        let node_names = observable_node_names(&config);
+        let directory = crate::test_support::directory(&config);
 
         let refresher_state = state.clone();
         let refresher_links = links.clone();
         let refresher_topology = topology.clone();
         let refresher_observability = Arc::new(Observability::new(0));
-        let refresher_names = node_names.clone();
+        let refresher_directory = directory.clone();
         let refresher_supervisor = supervisor.clone();
         let refresher = tokio::spawn(async move {
             let mut rendered = None;
@@ -160,7 +160,7 @@ mod tests {
                     &refresher_links,
                     &refresher_topology,
                     &refresher_observability,
-                    &refresher_names,
+                    &refresher_directory,
                     &mut rendered,
                     &refresher_supervisor,
                 )
@@ -199,14 +199,14 @@ mod tests {
         let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
-        let node_names = observable_node_names(&config);
+        let directory = crate::test_support::directory(&config);
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let refresher_state = state.clone();
         let refresher_links = links.clone();
         let refresher_topology = topology.clone();
         let refresher_observability = Arc::new(Observability::new(0));
-        let refresher_names = node_names.clone();
+        let refresher_directory = directory.clone();
         let refresher_supervisor = supervisor.clone();
         let refresher_count = refreshes.clone();
         let refresher = tokio::spawn(async move {
@@ -240,7 +240,7 @@ mod tests {
                     &refresher_links,
                     &refresher_topology,
                     &refresher_observability,
-                    &refresher_names,
+                    &refresher_directory,
                     &mut rendered,
                     &refresher_supervisor,
                 )
@@ -288,14 +288,14 @@ mod tests {
         )])));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
-        let node_names = observable_node_names(&config);
+        let directory = crate::test_support::directory(&config);
         let mut rendered = None;
         refresh_status_snapshot(
             &state,
             &links,
             &topology,
             &Arc::new(Observability::new(0)),
-            &node_names,
+            &directory,
             &mut rendered,
             &supervisor,
         )
@@ -327,7 +327,7 @@ mod tests {
             links.clone(),
             topology.clone(),
             observability.clone(),
-            config,
+            crate::test_support::directory(&config),
             supervisor.clone(),
         )
         .await;

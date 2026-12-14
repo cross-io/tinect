@@ -5,19 +5,20 @@
 //! model tests.  In particular, topology freshness and capacity versions are
 //! represented separately from the circuit identity.
 
+use crate::identity::NodeId;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CircuitIdentity {
     pub destination: String,
-    pub ordered_path: Vec<String>,
+    pub ordered_path: Vec<NodeId>,
     pub first_hop_link_instance: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapacityEdge {
-    pub from: String,
-    pub to: String,
+    pub from: NodeId,
+    pub to: NodeId,
     pub capacity: u16,
     pub generation: u64,
 }
@@ -40,7 +41,7 @@ impl CapacityVector {
         })
     }
 
-    pub fn matches_path(&self, path: &[String]) -> bool {
+    pub fn matches_path(&self, path: &[NodeId]) -> bool {
         self.edges.len() == path.len().saturating_sub(1)
             && self
                 .edges
@@ -87,7 +88,7 @@ impl CapacityVector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPath {
     pub destination: String,
-    pub ordered_path: Vec<String>,
+    pub ordered_path: Vec<NodeId>,
     pub first_hop_link_instance: u64,
     pub candidate_rank: usize,
     /// Verified end-to-end capacity for complete user IP packets, excluding
@@ -139,19 +140,20 @@ impl DesiredResolution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::node;
 
     #[test]
     fn capacity_vector_is_not_part_of_circuit_identity() {
         let first = ResolvedPath {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "relay".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("relay"), node("exit")],
             first_hop_link_instance: 7,
             candidate_rank: 0,
             verified_inner_mtu: 1200,
             capacity_vector: CapacityVector {
                 edges: vec![CapacityEdge {
-                    from: "relay".into(),
-                    to: "exit".into(),
+                    from: node("relay"),
+                    to: node("exit"),
                     capacity: 1200,
                     generation: 1,
                 }],
@@ -182,32 +184,32 @@ mod tests {
     fn capacity_vector_rejects_older_generation_and_equal_generation_conflict() {
         let current = CapacityVector {
             edges: vec![CapacityEdge {
-                from: "a".into(),
-                to: "b".into(),
+                from: node("a"),
+                to: node("b"),
                 capacity: 1200,
                 generation: 4,
             }],
         };
         assert!(!current.accepts_update(&CapacityVector {
             edges: vec![CapacityEdge {
-                from: "a".into(),
-                to: "b".into(),
+                from: node("a"),
+                to: node("b"),
                 capacity: 1300,
                 generation: 3,
             }],
         }));
         assert!(!current.accepts_update(&CapacityVector {
             edges: vec![CapacityEdge {
-                from: "a".into(),
-                to: "b".into(),
+                from: node("a"),
+                to: node("b"),
                 capacity: 1300,
                 generation: 4,
             }],
         }));
         assert!(current.accepts_update(&CapacityVector {
             edges: vec![CapacityEdge {
-                from: "a".into(),
-                to: "b".into(),
+                from: node("a"),
+                to: node("b"),
                 capacity: 1300,
                 generation: 5,
             }],
@@ -222,10 +224,10 @@ mod tests {
     fn capacity_and_state_helpers_cover_empty_partial_and_changed_paths() {
         let empty = CapacityVector::default();
         assert_eq!(empty.capacity(), None);
-        assert!(empty.matches_path(&["a".into()]));
+        assert!(empty.matches_path(&[node("a")]));
         let edge = CapacityEdge {
-            from: "a".into(),
-            to: "b".into(),
+            from: node("a"),
+            to: node("b"),
             capacity: 1200,
             generation: 1,
         };
@@ -233,13 +235,13 @@ mod tests {
             edges: vec![edge.clone()],
         };
         assert_eq!(current.capacity(), Some(1200));
-        assert!(!current.matches_path(&["a".into(), "c".into()]));
+        assert!(!current.matches_path(&[node("a"), node("c")]));
         assert!(empty.accepts_update(&current));
         assert!(current.accepts_update(&current));
         assert!(!current.accepts_update(&CapacityVector {
             edges: vec![CapacityEdge {
-                from: "a".into(),
-                to: "c".into(),
+                from: node("a"),
+                to: node("c"),
                 capacity: 1200,
                 generation: 2,
             }],
@@ -247,7 +249,7 @@ mod tests {
 
         let path = ResolvedPath {
             destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
+            ordered_path: vec![node("source"), node("exit")],
             first_hop_link_instance: 1,
             candidate_rank: 0,
             verified_inner_mtu: 1200,

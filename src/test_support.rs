@@ -7,10 +7,10 @@ use crate::{
     carrier::{self, BareEndpoint, Link},
     config::{CarrierProtocol, Config, LinkHealthConfig, Peer, TunConfig},
     control::ControlMessage,
-    identity,
+    identity::{self, NodeDirectory, NodeId},
     link::{LinkError, LinkFuture, LinkHandle},
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -21,6 +21,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// The identity directory a daemon builds for `config` at startup. A config
+/// without a loadable key gets a stand-in local key derived from its id.
+pub(crate) fn directory(config: &Config) -> Arc<NodeDirectory> {
+    let local = config
+        .load_identity()
+        .map_or_else(|_| verifying_key(&config.id), |key| key.verifying_key());
+    Arc::new(config.node_directory(&local))
+}
 
 /// A minimal valid configuration: node `a` with a TUN and no peers.
 pub(crate) fn minimal_config() -> Config {
@@ -76,6 +85,26 @@ pub(crate) fn peer(public_key: impl Into<String>) -> Peer {
     }
 }
 
+/// A deterministic public key named by a test label.
+pub(crate) fn verifying_key(label: &str) -> VerifyingKey {
+    use sha2::{Digest, Sha256};
+    SigningKey::from_bytes(&Sha256::digest(label.as_bytes()).into()).verifying_key()
+}
+
+/// The node identity of [`verifying_key`]`(label)`.
+pub(crate) fn node(label: &str) -> NodeId {
+    NodeId::of(&verifying_key(label))
+}
+
+/// Decodes a lowercase hex test vector.
+pub(crate) fn unhex(text: &str) -> Vec<u8> {
+    assert_eq!(text.len() % 2, 0, "hex test vector has an odd length");
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex test vector"))
+        .collect()
+}
+
 /// Polls `condition` until it holds, panicking once `timeout` elapses.
 pub(crate) async fn wait_until<F, Fut>(mut condition: F, timeout: Duration, description: &str)
 where
@@ -108,7 +137,7 @@ pub(crate) fn privileged_network_namespace() -> Option<netns::NetworkNamespace> 
 /// Accepted forward frames and every attempted control message are recorded.
 pub(crate) struct TestLink {
     peer: String,
-    identity: String,
+    identity: NodeId,
     instance: u64,
     healthy: AtomicBool,
     forward_outcomes: Mutex<VecDeque<Result<(), LinkError>>>,
@@ -118,10 +147,10 @@ pub(crate) struct TestLink {
 }
 
 impl TestLink {
-    pub(crate) fn new(peer: impl Into<String>, identity: impl Into<String>, instance: u64) -> Self {
+    pub(crate) fn new(peer: impl Into<String>, identity: NodeId, instance: u64) -> Self {
         Self {
             peer: peer.into(),
-            identity: identity.into(),
+            identity,
             instance,
             healthy: AtomicBool::new(true),
             forward_outcomes: Mutex::default(),
@@ -167,8 +196,8 @@ impl LinkHandle for TestLink {
         &self.peer
     }
 
-    fn peer_identity(&self) -> &str {
-        &self.identity
+    fn peer_identity(&self) -> NodeId {
+        self.identity
     }
 
     fn instance(&self) -> u64 {
@@ -262,7 +291,7 @@ impl LinkPairSpec {
         let (server_endpoint, server_bare) = endpoint();
         let (client_endpoint, client_bare) = endpoint();
         let server_address = server_endpoint.local_addr().unwrap();
-        let server_public = identity::encode_public(&self.server_key.verifying_key());
+        let server_public = self.server_key.verifying_key();
         let client = Peer {
             accept_connections: Some(true),
             ..peer(identity::encode_public(&self.client_key.verifying_key()))
@@ -274,7 +303,6 @@ impl LinkPairSpec {
             self.protocol,
             &peers,
             false,
-            self.server_name,
             &self.server_key,
             self.repair_rate,
         );
@@ -285,7 +313,6 @@ impl LinkPairSpec {
             self.protocol,
             self.server_name,
             &server_public,
-            self.client_name,
             &self.client_key,
             &health,
             self.repair_rate,

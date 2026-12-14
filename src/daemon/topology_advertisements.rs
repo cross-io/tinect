@@ -2,7 +2,7 @@ use super::support::{link_inner_mtu, physical_idle_deadline, unix_now};
 use crate::{
     config::Config,
     control::ControlMessage,
-    identity,
+    identity::NodeId,
     physical::PhysicalPayload,
     status::DaemonState,
     task::DaemonSupervisor,
@@ -18,7 +18,7 @@ pub(crate) async fn start_topology_advertisements(
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     supervisor: DaemonSupervisor,
 ) {
-    let node_identity = identity::node_id(&key.verifying_key());
+    let node_identity = NodeId::of(&key.verifying_key());
     let key = key.clone();
     let node = config.clone();
     let keepalive_supervisor = supervisor.clone();
@@ -36,14 +36,14 @@ pub(crate) async fn start_topology_advertisements(
                     .cloned()
                     .collect::<Vec<_>>();
                 let advertisement = LinkStateAdvertisement::new(
-                    node_identity.clone(),
+                    node_identity,
                     &key,
                     sequence,
                     unix_now() + crate::timing::active().topology_advertisement_ttl_secs,
                     peers
                         .iter()
                         .map(|link| LinkMetric {
-                            node: link.peer_identity.clone(),
+                            node: link.peer_identity,
                             cost: 1,
                             inner_mtu: link_inner_mtu(link),
                         })
@@ -100,7 +100,7 @@ pub(crate) async fn start_topology_advertisements(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observability::Observability;
+    use crate::{identity, observability::Observability};
     use std::collections::HashMap;
 
     #[tokio::test]

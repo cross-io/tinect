@@ -401,16 +401,14 @@ pub(crate) async fn send_current_topology_snapshot(
 
 pub(crate) fn topology_sync_chunk_bytes(
     advertisements: &[LinkStateAdvertisement],
-) -> Result<(usize, usize)> {
+) -> (usize, usize) {
     let mut encoded = crate::wire::Writer::new();
     let mut neighbors = 0usize;
     for advertisement in advertisements {
-        advertisement
-            .encode_wire(&mut encoded)
-            .context("encoding topology snapshot accounting")?;
+        advertisement.encode_wire(&mut encoded);
         neighbors = neighbors.saturating_add(advertisement.neighbors.len());
     }
-    Ok((encoded.finish().len(), neighbors))
+    (encoded.finish().len(), neighbors)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -421,7 +419,7 @@ mod tests {
     use crate::daemon::control_handler::{ControlHandlerContext, spawn_control_handler};
     use crate::daemon::runtime::Runtime;
     use crate::daemon::support::RECENT_COMPLETED_TOPOLOGY_SNAPSHOTS;
-    use crate::identity;
+    use crate::identity::{self, NodeId};
     use crate::task::DaemonSupervisor;
     use crate::test_support::{LinkPair, link_pair};
     use crate::topology::LinkMetric;
@@ -431,18 +429,18 @@ mod tests {
     /// Only chunk accounting and outbox queuing inspect these advertisements.
     fn unsigned_lsa(seed: u64) -> LinkStateAdvertisement {
         LinkStateAdvertisement {
-            origin: format!("{seed:032x}"),
+            origin: NodeId::from_bytes((seed as u128).to_be_bytes()),
             sequence: 1,
             expires_at: u64::MAX,
             neighbors: Vec::new(),
-            public_key: String::new(),
-            signature: String::new(),
+            public_key: crate::test_support::verifying_key("unsigned"),
+            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
         }
     }
 
     fn lsa(seed: u64, neighbors: usize) -> LinkStateAdvertisement {
         let key = crate::identity::generate();
-        let origin = format!("{seed:032x}");
+        let origin = NodeId::from_bytes((seed as u128).to_be_bytes());
         LinkStateAdvertisement::new(
             origin,
             &key,
@@ -450,7 +448,7 @@ mod tests {
             100,
             (0..neighbors)
                 .map(|index| LinkMetric {
-                    node: format!("{index:032x}"),
+                    node: NodeId::from_bytes((index as u128).to_be_bytes()),
                     cost: 1,
                     inner_mtu: 1200,
                 })
@@ -462,7 +460,7 @@ mod tests {
     fn lsa_wire_len_matches_encode_wire() {
         let advertisement = lsa(1, 20);
         let mut writer = crate::wire::Writer::new();
-        advertisement.encode_wire(&mut writer).unwrap();
+        advertisement.encode_wire(&mut writer);
         assert_eq!(lsa_wire_len(&advertisement), writer.finish().len());
     }
 
@@ -516,10 +514,10 @@ mod tests {
     fn empty_snapshots_and_accounting_are_stable() {
         assert_eq!(topology_sync_chunks(Vec::new()).unwrap(), vec![Vec::new()]);
         let advertisements = vec![lsa(7, 3), lsa(8, 0)];
-        let (bytes, neighbors) = topology_sync_chunk_bytes(&advertisements).unwrap();
+        let (bytes, neighbors) = topology_sync_chunk_bytes(&advertisements);
         let mut writer = crate::wire::Writer::new();
         for advertisement in &advertisements {
-            advertisement.encode_wire(&mut writer).unwrap();
+            advertisement.encode_wire(&mut writer);
         }
         assert_eq!(bytes, writer.finish().len());
         assert_eq!(neighbors, 3);
@@ -827,7 +825,7 @@ mod tests {
             .insert("client".into(), server_link.clone());
         let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
         let router = Arc::new(Router::new(
-            identity::node_id(&server_key.verifying_key()),
+            identity::NodeId::of(&server_key.verifying_key()),
             transit,
             runtime.links.clone(),
         ));
@@ -903,7 +901,7 @@ mod tests {
         server_link.mark_topology_outbound_unsynchronized();
         assert!(!server_link.topology_ready());
         let delta = LinkStateAdvertisement::new(
-            identity::node_id(&client_key.verifying_key()),
+            identity::NodeId::of(&client_key.verifying_key()),
             &client_key,
             1,
             100,
@@ -1012,12 +1010,12 @@ mod tests {
             topology_link_pair_synced().await;
         let full = (0..carrier::MAX_PENDING_TOPOLOGY_DELTAS)
             .map(|index| LinkStateAdvertisement {
-                origin: format!("{index:032x}"),
+                origin: NodeId::from_bytes((index as u128).to_be_bytes()),
                 sequence: 1,
                 expires_at: 1,
                 neighbors: Vec::new(),
-                public_key: String::new(),
-                signature: String::new(),
+                public_key: crate::test_support::verifying_key("unsigned"),
+                signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
             })
             .collect::<Vec<_>>();
         assert!(server_link.queue_topology_deltas(full).await);
@@ -1026,12 +1024,12 @@ mod tests {
                 ("peer".into(), server_link.clone()),
             ])));
         let extra = LinkStateAdvertisement {
-            origin: "ffffffffffffffffffffffffffffffff".into(),
+            origin: NodeId::from_bytes([0xff; 16]),
             sequence: 1,
             expires_at: 1,
             neighbors: Vec::new(),
-            public_key: String::new(),
-            signature: String::new(),
+            public_key: crate::test_support::verifying_key("unsigned"),
+            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
         };
         // The incoming link is the client side of the connection; the
         // congested peer is the server side, so the fanout must not skip it.

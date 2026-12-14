@@ -9,12 +9,13 @@ use super::control_handler::{
     send_control_with_admission_retry,
 };
 use super::link_helpers::reconnect_jitter_seed;
-use super::support::{display_path, observable_name, unix_now, wire_identity};
+use super::support::unix_now;
 use crate::{
     config::Config,
     control::ControlMessage,
     daemon::runtime::{LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
-    dataplane, identity,
+    dataplane,
+    identity::{NodeDirectory, NodeId},
     status::{DaemonState, MigrationState},
     task::DaemonSupervisor,
 };
@@ -36,9 +37,10 @@ use x25519_dalek::{PublicKey, StaticSecret};
 pub(crate) async fn start(
     runtime: &Runtime,
     key: Arc<ed25519_dalek::SigningKey>,
+    directory: Arc<NodeDirectory>,
     supervisor: DaemonSupervisor,
 ) {
-    let context = CircuitReconcileContext::new(runtime, key, supervisor.clone());
+    let context = CircuitReconcileContext::new(runtime, key, directory, supervisor.clone());
     let opens = context.circuit_opens.clone();
     supervisor
         .spawn(async move {
@@ -103,6 +105,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
         let active = circuit_opens.active_for_destination(destination).await;
         let resolution = resolve_destination(
             c,
+            &context.directory,
             destination,
             links,
             topology,

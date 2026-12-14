@@ -1,19 +1,19 @@
 use super::support::{link_inner_mtu, physical_idle_deadline, unix_now};
-use std::sync::Arc;
-use tinect::{
+use crate::{
     config::Config,
     control::ControlMessage,
     identity,
     physical::PhysicalPayload,
-    runtime::DaemonSupervisor,
     status::DaemonState,
+    task::DaemonSupervisor,
     topology::{LinkMetric, LinkStateAdvertisement, Topology},
 };
+use std::sync::Arc;
 
 pub(crate) async fn start_topology_advertisements(
     config: &Config,
     key: &Arc<ed25519_dalek::SigningKey>,
-    links: tinect::runtime::LinkRegistry,
+    links: crate::daemon::runtime::LinkRegistry,
     topology: Arc<tokio::sync::RwLock<Topology>>,
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     supervisor: DaemonSupervisor,
@@ -32,7 +32,6 @@ pub(crate) async fn start_topology_advertisements(
                 sequence = sequence.wrapping_add(1);
                 let peers = links
                     .lock()
-                    .expect("link registry lock")
                     .values()
                     .cloned()
                     .collect::<Vec<_>>();
@@ -40,7 +39,7 @@ pub(crate) async fn start_topology_advertisements(
                     node_identity.clone(),
                     &key,
                     sequence,
-                    unix_now() + tinect::timing::active().topology_advertisement_ttl_secs,
+                    unix_now() + crate::timing::active().topology_advertisement_ttl_secs,
                     peers
                         .iter()
                         .map(|link| LinkMetric {
@@ -101,17 +100,17 @@ pub(crate) async fn start_topology_advertisements(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observability::Observability;
     use std::collections::HashMap;
-    use tinect::observability::Observability;
 
     #[tokio::test]
     async fn advertisement_worker_publishes_an_empty_local_snapshot() {
-        let config = crate::daemon::test_support::minimal_config();
+        let config = crate::test_support::minimal_config();
         let key = Arc::new(identity::generate());
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let supervisor = DaemonSupervisor::default();
 
@@ -138,83 +137,20 @@ mod tests {
 
     #[tokio::test]
     async fn advertisement_worker_publishes_link_metrics_and_queues_deltas() {
-        let client_key = identity::generate();
-        let server_key = identity::generate();
-        let server_public = identity::encode_public(&server_key.verifying_key());
-        let (server, server_bare) = tinect::carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let server_addr = server.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            tinect::carrier::accept_with_bare(
-                &server,
-                server_bare.as_ref(),
-                tinect::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, client_bare) = tinect::carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = Arc::new(
-            tinect::carrier::connect_with_link_health_and_bare(
-                &client,
-                client_bare.as_ref(),
-                server_addr,
-                tinect::config::CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &tinect::config::LinkHealthConfig::default(),
-            )
-            .await
-            .unwrap(),
-        );
-        server_task.await.unwrap();
+        let pair = crate::test_support::link_pair().await;
+        let link = pair.client_link.clone();
 
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.link_health.keepalive_secs = 1;
         config.link_health.idle_timeout_secs = 5;
         let key = Arc::new(identity::generate());
-        let links = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".into(),
             link.clone(),
         )])));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
         let supervisor = DaemonSupervisor::default();
         start_topology_advertisements(
@@ -231,7 +167,7 @@ mod tests {
         assert_eq!(link.take_topology_deltas().await.len(), 1);
 
         link.close("test complete");
-        client.close(0u32.into(), b"test complete");
+        pair.client_endpoint.close(0u32.into(), b"test complete");
         supervisor
             .shutdown(std::time::Duration::from_secs(1))
             .await

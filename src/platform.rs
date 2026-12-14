@@ -15,28 +15,23 @@ pub use conntrack::{ConntrackFlowKey, DirectConntrack};
 use forwarding::require_ip_forwarding;
 #[cfg(test)]
 use forwarding::validate_ip_forwarding;
-pub use plan::{network_plan, run_lifecycle_hooks, run_plan};
+pub use plan::{network_plan, run_lifecycle_hooks};
 pub use routes::{
     OverlayRouteOwnership, RouteInstallOwnership, RouteOperation, UnderlayRouteOwnership,
-    cleanup_overlay_routes, cleanup_owned_overlay_routes, cleanup_underlay_routes,
-    install_overlay_routes, spawn_route_cleanup, spawn_route_install,
+    cleanup_owned_overlay_routes, cleanup_underlay_routes, spawn_route_cleanup,
+    spawn_route_install,
 };
+#[cfg(all(test, target_os = "linux"))]
+pub use routes::{cleanup_overlay_routes, install_overlay_routes};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "platform_tests.rs"]
 mod integration_tests;
 
-#[cfg(unix)]
-unsafe fn libc_geteuid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() }
-}
-
-#[cfg(not(unix))]
-unsafe fn libc_geteuid() -> u32 {
-    1
+/// Returns the effective user ID of the current process.
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 #[cfg(target_os = "linux")]
@@ -764,14 +759,6 @@ pub fn cleanup_quicp_rst_guard(port: u16) -> Result<(), PlatformError> {
 #[cfg(target_os = "linux")]
 fn quicp_rst_table_name(port: u16) -> String {
     format!("tinect_quicp_rst_{port}")
-}
-#[cfg(not(target_os = "linux"))]
-pub fn install_quicp_rst_guard(_: u16, _: Option<u32>) -> Result<(), PlatformError> {
-    Err(PlatformError::Unsupported("quicp requires Linux".into()))
-}
-#[cfg(not(target_os = "linux"))]
-pub fn cleanup_quicp_rst_guard(_: u16) -> Result<(), PlatformError> {
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1877,7 +1864,7 @@ impl TunDevice {
 /// Creates and configures the Layer-3 device itself. Route and firewall
 /// manipulation remains separate, so teardown has a clear ownership boundary.
 pub fn create_tun(config: &TunConfig) -> Result<TunDevice, PlatformError> {
-    if unsafe { libc_geteuid() } != 0 {
+    if effective_uid() != 0 {
         return Err(PlatformError::Permission);
     }
     let address = config
@@ -3654,14 +3641,8 @@ mod generic_tests {
     }
 
     #[test]
-    fn empty_network_plan_command_returns_an_error() {
-        let error = run_plan(&[Vec::new()]).unwrap_err();
-        assert!(error.to_string().contains("empty command"));
-    }
-
-    #[test]
     fn create_tun_requires_root_privileges() {
-        if unsafe { libc_geteuid() } == 0 {
+        if effective_uid() == 0 {
             return;
         }
         let result = create_tun(&TunConfig {
@@ -3676,7 +3657,7 @@ mod generic_tests {
 
     #[test]
     fn create_tun_requires_an_address() {
-        if unsafe { libc_geteuid() } != 0 {
+        if effective_uid() != 0 {
             return;
         }
         let result = create_tun(&TunConfig {
@@ -3690,14 +3671,6 @@ mod generic_tests {
             panic!("create_tun without addresses must fail");
         };
         assert!(error.to_string().contains("requires an address"));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn quicp_rst_guard_is_unsupported_off_linux() {
-        let error = install_quicp_rst_guard(45678, Some(7)).unwrap_err();
-        assert!(error.to_string().contains("requires Linux"));
-        cleanup_quicp_rst_guard(45678).unwrap();
     }
 }
 
@@ -3762,7 +3735,7 @@ mod macos_tests {
 
     #[test]
     fn exit_network_install_failure_is_rolled_back_without_privileges() {
-        if unsafe { libc_geteuid() } == 0 {
+        if effective_uid() == 0 {
             // As root the pf anchor install would succeed and mutate host
             // firewall state; only the unprivileged failure path is tested.
             return;
@@ -3930,7 +3903,7 @@ mod tests {
 
     #[test]
     fn fake_tcp_socket_mark_is_configurable() {
-        if unsafe { libc::geteuid() } != 0 {
+        if effective_uid() != 0 {
             return;
         }
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -3942,12 +3915,9 @@ mod tests {
 
     #[test]
     fn raw_tcp_socket_covers_families_source_selection_and_polling() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
         let (socket, local) =
@@ -3993,11 +3963,11 @@ mod tests {
 
     #[test]
     fn quicp_rst_guard_install_cleanup_and_error_paths() {
-        if unsafe { libc::geteuid() } == 0 {
-            if std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none() {
+        if effective_uid() == 0 {
+            let Some(_network_namespace) = crate::test_support::privileged_network_namespace()
+            else {
                 return;
-            }
-            let _network_namespace = crate::test_support::NetworkNamespace::enter();
+            };
             install_quicp_rst_guard(45678, Some(7)).unwrap();
             cleanup_quicp_rst_guard(45678).unwrap();
             install_quicp_rst_guard(45679, None).unwrap();
@@ -4012,7 +3982,7 @@ mod tests {
 
     #[test]
     fn quicp_raw_socket_open_requires_netlink_privileges() {
-        if unsafe { libc::geteuid() } == 0 {
+        if effective_uid() == 0 {
             return;
         }
         // Port zero reserves an ephemeral UDP port first; the rst-guard
@@ -4023,7 +3993,7 @@ mod tests {
 
     #[test]
     fn healthy_set_manager_open_propagates_netlink_errors_without_privileges() {
-        if unsafe { libc::geteuid() } == 0 {
+        if effective_uid() == 0 {
             return;
         }
         let targets = NftHealthySetTargets {
@@ -4063,12 +4033,9 @@ mod tests {
 
     #[test]
     fn healthy_set_manager_rejects_existing_sets_with_incompatible_types() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let target = NftHealthySetTarget {
             table: "tinect_cov_mixed".into(),
             name: "mixed".into(),
@@ -4118,12 +4085,9 @@ mod tests {
 
     #[test]
     fn healthy_set_manager_reconciles_and_destroys_kernel_sets() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let targets = NftHealthySetTargets {
             v4: Some(NftHealthySetTarget {
                 table: "tinect_cov_healthy".into(),
@@ -4149,12 +4113,9 @@ mod tests {
 
     #[test]
     fn healthy_set_manager_reopens_and_reads_existing_kernel_sets() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let targets = NftHealthySetTargets {
             v4: Some(NftHealthySetTarget {
                 table: "tinect_cov_reopen".into(),
@@ -4202,12 +4163,9 @@ mod tests {
 
     #[test]
     fn apply_exit_network_installs_and_cleans_owned_tables() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let tun = TunConfig {
             enabled: true,
             name: "tinectcovexit".into(),
@@ -4234,12 +4192,9 @@ mod tests {
     /// table, chain and rule before this test can succeed.
     #[test]
     fn nftnl_exit_firewall_transaction_is_accepted_by_kernel() {
-        if unsafe { libc_geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         install_linux_exit_firewall(
             &TunConfig {
                 enabled: true,
@@ -4626,7 +4581,7 @@ mod tests {
 
     #[test]
     fn ensure_nft_table_fails_without_netlink_privileges() {
-        if unsafe { libc::geteuid() } == 0 {
+        if effective_uid() == 0 {
             // With privileges the missing table would be created on the host;
             // only the unprivileged failure path is exercised here.
             return;
@@ -4641,7 +4596,7 @@ mod tests {
 
     #[test]
     fn direct_firewall_and_nat_install_fail_without_netlink_privileges() {
-        if unsafe { libc::geteuid() } == 0 {
+        if effective_uid() == 0 {
             return;
         }
         let tun = TunConfig {
@@ -4761,12 +4716,9 @@ mod tests {
 
     #[tokio::test]
     async fn overlay_routes_pin_underlay_gateways_and_release_owned_routes() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = create_tun(&TunConfig {
             enabled: true,
             name: "tincovrt1".into(),
@@ -4932,12 +4884,9 @@ mod tests {
 
     #[tokio::test]
     async fn overlay_route_install_rolls_back_underlay_when_v6_gateway_is_unreachable() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = create_tun(&TunConfig {
             enabled: true,
             name: "tincovrb1".into(),
@@ -5002,12 +4951,9 @@ mod tests {
 
     #[tokio::test]
     async fn overlay_route_install_rolls_back_when_v4_underlay_gateway_is_unreachable() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = create_tun(&TunConfig {
             enabled: true,
             name: "tincovrb2".into(),
@@ -5070,12 +5016,9 @@ mod tests {
 
     #[tokio::test]
     async fn overlay_route_install_rolls_back_prefixes_when_an_overlay_add_fails() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = create_tun(&TunConfig {
             enabled: true,
             name: "tincovrb3".into(),
@@ -5142,12 +5085,9 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_restores_predecessors_after_tun_is_removed() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = create_tun(&TunConfig {
             enabled: true,
             name: "tincovrdx0".into(),
@@ -5195,12 +5135,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_install_retains_ownership_when_rollback_also_fails() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = create_tun(&TunConfig {
             enabled: true,
             name: "tincovrf0".into(),
@@ -5332,12 +5269,9 @@ mod tests {
 
     #[test]
     fn ensure_nft_table_parses_existing_tables_before_deciding() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let first = NftHealthySetTarget {
             table: "tinect_cov_exist".into(),
             name: "v4".into(),
@@ -5358,12 +5292,9 @@ mod tests {
 
     #[test]
     fn nft_kernel_rejects_overlong_table_and_set_names() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let long = "a".repeat(300);
         let error = ensure_nft_table(&NftHealthySetTarget {
             table: long.clone(),
@@ -5390,12 +5321,9 @@ mod tests {
 
     #[test]
     fn healthy_set_element_queries_round_trip_kernel_state() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let targets = NftHealthySetTargets {
             v4: Some(NftHealthySetTarget {
                 table: "tinect_cov_elems".into(),
@@ -5457,12 +5385,9 @@ mod tests {
 
     #[test]
     fn healthy_set_drop_tolerates_a_set_still_referenced_by_a_rule() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let target = NftHealthySetTarget {
             table: "tinect_cov_busy".into(),
             name: "v4".into(),
@@ -5512,12 +5437,9 @@ mod tests {
 
     #[test]
     fn quicp_rst_guard_install_replaces_a_conflicting_leftover_table() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let port = 45680_u16;
         // A leftover table holding a regular chain named "output" conflicts
         // with the guard's base chain; appending to it was rejected.
@@ -5539,12 +5461,9 @@ mod tests {
 
     #[test]
     fn failed_owned_table_install_removes_a_crash_left_table() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let table_name = "tinect_failed_install";
         // A crashed predecessor left the daemon-owned table behind.
         let name = CString::new(table_name).unwrap();
@@ -5563,12 +5482,9 @@ mod tests {
 
     #[tokio::test]
     async fn tun_mutations_report_missing_interfaces() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         // rtnetlink resolves the interface by name, so a missing TUN surfaces
         // as the kernel's ENODEV answer rather than an empty link listing.
         let error = set_tun_mtu("tincovnone", 1400).await.unwrap_err();
@@ -5585,12 +5501,9 @@ mod tests {
 
     #[test]
     fn direct_firewall_and_nat_propagate_builder_rejection() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         // A NUL in the TUN name makes the nft batch builders reject the
         // install; apply must propagate that instead of ignoring it.
         let tun = TunConfig {
@@ -5872,8 +5785,6 @@ mod builder_tests {
         run_checked("true", &[]).unwrap();
         assert!(run_checked("false", &[]).is_err());
         assert!(run_checked("command-that-does-not-exist", &[]).is_err());
-        run_plan(&[vec!["true".into()]]).unwrap();
-        assert!(run_plan(&[vec!["false".into()]]).is_err());
     }
 
     #[test]

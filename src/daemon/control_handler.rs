@@ -14,18 +14,19 @@ use super::support::{
     mark_link, topology_snapshot_ack_timeout, topology_snapshot_reassembly_timeout,
 };
 use super::topology_sync::*;
+use crate::link::LinkHandle;
+use crate::{
+    carrier,
+    circuit::Router,
+    control::ControlMessage,
+    daemon::runtime::{LinkRegistry, Runtime},
+    dataplane, identity,
+    task::DaemonSupervisor,
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
     time::Instant,
-};
-use tinect::link::LinkHandle;
-use tinect::{
-    carrier,
-    circuit::Router,
-    control::ControlMessage,
-    dataplane, identity,
-    runtime::{DaemonSupervisor, LinkRegistry, Runtime},
 };
 
 #[derive(Clone)]
@@ -227,7 +228,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     chunk_count,
                     advertisements,
                 } => match mode {
-                    tinect::control::TopologySyncMode::Delta => {
+                    crate::control::TopologySyncMode::Delta => {
                         // RFC-0016: the peer only flushes Deltas after its own
                         // full readiness, which already implies our inbound
                         // baseline was applied and ACKed. Gate only on the RX
@@ -264,7 +265,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             control_plane.opens.request_reconcile();
                         }
                     }
-                    tinect::control::TopologySyncMode::Snapshot => {
+                    crate::control::TopologySyncMode::Snapshot => {
                         // A message can win the select at the same instant
                         // as the reassembly deadline. Prune first so an
                         // expired ID is suppressed before its late chunk can
@@ -760,7 +761,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                     continue;
                                 }
                             };
-                            match tinect::crypto::open_key(
+                            match crate::crypto::open_key(
                                 identity.as_ref(),
                                 &source,
                                 circuit_id,
@@ -797,7 +798,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                         }
                         Err(error) => {
                             let retryable =
-                                matches!(error, tinect::circuit::RouterError::MissingNextHop(_));
+                                matches!(error, crate::circuit::RouterError::MissingNextHop(_));
                             tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "circuit OPEN rejected");
                             send_open_reject(
                                 link.as_ref(),
@@ -982,7 +983,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                     let broken = ControlMessage::circuit_broken(
                                         identity.as_ref(),
                                         circuit_id,
-                                        tinect::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+                                        crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
                                     );
                                     let _ = send_control_with_admission_retry(
                                         previous.as_ref(),
@@ -1006,7 +1007,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                                 tracing::warn!(peer_name = %link.peer, circuit_id = ?circuit_id, error = %error, "circuit RENEW acknowledgement send failed");
                             }
                         }
-                        Err(tinect::circuit::CircuitError::StaleRenewal) => {
+                        Err(crate::circuit::CircuitError::StaleRenewal) => {
                             // RFC-0046: older counters are idempotently
                             // ignored. Do not forward, re-ACK, or send a
                             // rejection: the source's waiter only accepts the
@@ -1017,7 +1018,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             let broken = ControlMessage::circuit_broken(
                                 identity.as_ref(),
                                 circuit_id,
-                                tinect::control::CIRCUIT_RENEW_REJECTED_REASON,
+                                crate::control::CIRCUIT_RENEW_REJECTED_REASON,
                             );
                             if let Err(send_error) =
                                 send_control_with_admission_retry(link.as_ref(), &broken).await
@@ -1067,7 +1068,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                             let broken = ControlMessage::circuit_broken(
                                 identity.as_ref(),
                                 circuit_id,
-                                tinect::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+                                crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
                             );
                             let _ = send_control_with_admission_retry(previous.as_ref(), &broken)
                                 .await;
@@ -1099,10 +1100,10 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                         tracing::debug!(peer_name = %link.peer, ?circuit_id, "ignored invalid circuit-broken notification");
                     } else if !matches!(
                         reason_code,
-                        tinect::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED
-                        | tinect::control::CIRCUIT_UNKNOWN_SESSION_REASON
-                        | tinect::control::CIRCUIT_RENEW_REJECTED_REASON
-                        | tinect::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE
+                        crate::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED
+                        | crate::control::CIRCUIT_UNKNOWN_SESSION_REASON
+                        | crate::control::CIRCUIT_RENEW_REJECTED_REASON
+                        | crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE
                     ) {
                         // `CircuitBroken` is transitively trusted: any
                         // on-path relay re-signs it, so the source cannot
@@ -1171,7 +1172,6 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
                     );
                     let current = links
                         .lock()
-                        .expect("link registry lock")
                         .get(&link.peer)
                         .is_some_and(|current| current.instance() == link.instance());
                     if current {
@@ -1195,7 +1195,7 @@ pub(crate) fn spawn_control_handler(link: Arc<carrier::Link>, context: ControlHa
         // task.  Remove only this instance: a reconnect may already have
         // replaced it in the registry while this old handler was unwinding.
         let removed = {
-            let mut registered = links.lock().expect("link registry lock");
+            let mut registered = links.lock();
             registered
                 .get(&link.peer)
                 .is_some_and(|current| current.instance() == link.instance())

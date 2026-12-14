@@ -1,7 +1,10 @@
 use super::*;
+use crate::observability::Observability;
+use crate::status;
+use crate::topology::Topology;
 
-fn identity(destination: &str, hop: u64) -> tinect::reconcile::CircuitIdentity {
-    tinect::reconcile::CircuitIdentity {
+fn identity(destination: &str, hop: u64) -> crate::reconcile::CircuitIdentity {
+    crate::reconcile::CircuitIdentity {
         destination: destination.into(),
         ordered_path: vec!["source".into(), destination.into()],
         first_hop_link_instance: hop,
@@ -10,10 +13,10 @@ fn identity(destination: &str, hop: u64) -> tinect::reconcile::CircuitIdentity {
 
 #[test]
 fn secure_dataplane_is_required_by_each_route_source() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     assert!(!secure_dataplane_required(&config));
 
-    config.direct = Some(tinect::config::DirectConfig {
+    config.direct = Some(crate::config::DirectConfig {
         fallback: false,
         dscp: 0,
         fwmark: None,
@@ -25,38 +28,33 @@ fn secure_dataplane_is_required_by_each_route_source() {
     config.direct = None;
     config
         .allowed_local_ports
-        .push(tinect::config::AllowedLocalPort {
-            allow: vec![tinect::config::PortSelector::All],
+        .push(crate::config::AllowedLocalPort {
+            allow: vec![crate::config::PortSelector::All],
             deny: Vec::new(),
-            r#for: tinect::config::RouteSourceSelector::Keyword("any_known".into()),
+            r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
         });
     assert!(secure_dataplane_required(&config));
 
     config.allowed_local_ports.clear();
-    config.allowed_routes.push(tinect::config::AllowedRoute {
+    config.allowed_routes.push(crate::config::AllowedRoute {
         allow: vec!["192.0.2.0/24".parse().unwrap()],
         deny: Vec::new(),
-        r#for: tinect::config::RouteSourceSelector::Keyword("any_known".into()),
+        r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
     });
     config
         .path_policies
-        .insert("exit".into(), tinect::topology::PathConstraint::default());
+        .insert("exit".into(), crate::topology::PathConstraint::default());
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&identity::generate().verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(
+                &identity::generate().verifying_key(),
+            ))
         },
     );
     assert!(secure_dataplane_required(&config));
@@ -85,7 +83,7 @@ fn renewal_failure_grace_uses_one_long_lease_and_then_expires() {
     let deadline = renewal_failure_grace_deadline(started);
     assert_eq!(
         deadline.duration_since(started),
-        tinect::circuit::circuit_lease()
+        crate::circuit::circuit_lease()
     );
     assert!(!renewal_failure_grace_expired(
         deadline,
@@ -102,7 +100,7 @@ async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
     opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([21; 16]),
+            crate::circuit::CircuitId([21; 16]),
             chacha20poly1305::Key::from([21; 32]),
             7,
             (vec!["source".into(), "exit".into()], 1200),
@@ -117,7 +115,7 @@ async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
     opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([22; 16]),
+            crate::circuit::CircuitId([22; 16]),
             chacha20poly1305::Key::from([22; 32]),
             7,
             (vec!["source".into(), "exit".into()], 1200),
@@ -133,12 +131,12 @@ async fn renewal_failure_grace_does_not_follow_a_replacement_lease() {
 
 #[tokio::test]
 async fn renewal_failure_grace_is_cleared_when_the_active_lease_is_gone() {
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
         CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
     let mut grace = Some(RenewalFailureGrace {
-        circuit_id: tinect::circuit::CircuitId([24; 16]),
+        circuit_id: crate::circuit::CircuitId([24; 16]),
         lease_epoch: 24,
         deadline: Instant::now(),
     });
@@ -156,11 +154,11 @@ async fn renewal_failure_grace_is_cleared_when_the_active_lease_is_gone() {
 
 #[tokio::test]
 async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
         CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
-    let circuit_id = tinect::circuit::CircuitId([25; 16]);
+    let circuit_id = crate::circuit::CircuitId([25; 16]);
     runtime
         .circuits
         .opens
@@ -179,7 +177,7 @@ async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
         .await
         .expect("active circuit");
     let mut grace = Some(RenewalFailureGrace {
-        circuit_id: tinect::circuit::CircuitId([26; 16]),
+        circuit_id: crate::circuit::CircuitId([26; 16]),
         lease_epoch: active.lease_epoch,
         deadline: Instant::now() + std::time::Duration::from_secs(60),
     });
@@ -211,28 +209,21 @@ async fn renewal_failure_grace_starts_for_an_unconfirmed_active_lease() {
 
 #[tokio::test]
 async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config.clone()).unwrap();
-    let circuit_id = tinect::circuit::CircuitId([27; 16]);
+    let circuit_id = crate::circuit::CircuitId([27; 16]);
     runtime
         .circuits
         .opens
@@ -266,7 +257,7 @@ async fn renewal_without_the_registered_first_hop_deactivates_the_lease() {
 
 #[tokio::test]
 async fn unconfigured_circuit_worker_exits_before_resolving_topology() {
-    let config = crate::daemon::test_support::minimal_config();
+    let config = crate::test_support::minimal_config();
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
@@ -281,12 +272,12 @@ async fn unconfigured_circuit_worker_exits_before_resolving_topology() {
 
 #[tokio::test]
 async fn expired_renewal_grace_performs_complete_local_revoke() {
-    let config = crate::daemon::test_support::minimal_config();
+    let config = crate::test_support::minimal_config();
     let runtime = Runtime::new(config).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
         CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
-    let circuit_id = tinect::circuit::CircuitId([23; 16]);
+    let circuit_id = crate::circuit::CircuitId([23; 16]);
     let circuit_key = chacha20poly1305::Key::from([23; 32]);
     runtime
         .circuits
@@ -309,7 +300,7 @@ async fn expired_renewal_grace_performs_complete_local_revoke() {
         .sessions
         .install_open(23, circuit_id, source.verifying_key(), circuit_key)
         .await;
-    let mut sender = tinect::crypto::SenderSession::from_key(circuit_id, circuit_key);
+    let mut sender = crate::crypto::SenderSession::from_key(circuit_id, circuit_key);
     let frame = sender.encrypt(b"payload").expect("session frame").to_vec();
     let active = runtime
         .circuits
@@ -338,7 +329,7 @@ async fn expired_renewal_grace_performs_complete_local_revoke() {
     );
     assert_eq!(
         runtime.circuits.sessions.open_data(23, &frame).await,
-        Err(tinect::crypto::CryptoError::UnknownSession)
+        Err(crate::crypto::CryptoError::UnknownSession)
     );
     assert!(
         runtime
@@ -381,7 +372,7 @@ fn nonretryable_rejection_wait_clears_on_path_change_or_expiry() {
 
 #[test]
 fn desired_resolution_reports_ready_or_cooling_down_candidates() {
-    let path = tinect::reconcile::ResolvedPath {
+    let path = crate::reconcile::ResolvedPath {
         destination: "exit".into(),
         ordered_path: vec!["source".into(), "exit".into()],
         first_hop_link_instance: 4,
@@ -393,11 +384,11 @@ fn desired_resolution_reports_ready_or_cooling_down_candidates() {
     let resolution = DestinationResolution {
         candidates: Vec::new(),
         preferred: None,
-        desired: tinect::reconcile::DesiredResolution {
+        desired: crate::reconcile::DesiredResolution {
             generation: 1,
             config_generation: 2,
             path: Some(path.clone()),
-            availability: tinect::reconcile::Availability::Ready,
+            availability: crate::reconcile::Availability::Ready,
             resolved_at: std::time::SystemTime::now(),
         },
     };
@@ -406,11 +397,11 @@ fn desired_resolution_reports_ready_or_cooling_down_candidates() {
     assert_eq!(ready.path.unwrap().ordered_path, path.ordered_path);
 
     let unavailable = DestinationResolution {
-        desired: tinect::reconcile::DesiredResolution {
+        desired: crate::reconcile::DesiredResolution {
             generation: 1,
             config_generation: 2,
             path: None,
-            availability: tinect::reconcile::Availability::TemporarilyUnavailable {
+            availability: crate::reconcile::Availability::TemporarilyUnavailable {
                 reason: "unavailable".into(),
                 retry_at: 100,
             },
@@ -420,30 +411,23 @@ fn desired_resolution_reports_ready_or_cooling_down_candidates() {
     };
     assert!(matches!(
         desired_resolution_for_candidate(&unavailable, None).availability,
-        tinect::reconcile::Availability::TemporarilyUnavailable { .. }
+        crate::reconcile::Availability::TemporarilyUnavailable { .. }
     ));
 }
 
 #[tokio::test]
 async fn configured_destination_without_a_ready_path_starts_one_worker() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -461,7 +445,7 @@ async fn configured_destination_without_a_ready_path_starts_one_worker() {
 
 #[tokio::test]
 async fn removed_destination_worker_exits_before_path_resolution() {
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let supervisor = DaemonSupervisor::default();
     let context =
         CircuitReconcileContext::new(&runtime, Arc::new(identity::generate()), supervisor.clone());
@@ -475,8 +459,8 @@ async fn removed_destination_worker_exits_before_path_resolution() {
 
 #[tokio::test]
 async fn renewal_rejects_missing_active_state_peer_and_link() {
-    let mut config = crate::daemon::test_support::minimal_config();
-    let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut config = crate::test_support::minimal_config();
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = dataplane::CircuitOpenManager::default();
     let key = identity::generate();
     assert!(!renew_active_circuit_once(&config, "exit", &links, &opens, &key).await);
@@ -484,26 +468,19 @@ async fn renewal_rejects_missing_active_state_peer_and_link() {
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([9; 16]),
+            crate::circuit::CircuitId([9; 16]),
             chacha20poly1305::Key::from([9; 32]),
             99,
             (vec!["a".into(), "exit".into()], 1200),
@@ -518,37 +495,30 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     let source_key = identity::generate();
     let destination_key = identity::generate();
     let destination_public = identity::encode_public(&destination_key.verifying_key());
-    let (server_endpoint, _) = tinect::carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::QuicFull,
+    let (server_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
+        crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let server_address = server_endpoint.local_addr().unwrap();
     let client_public = identity::encode_public(&source_key.verifying_key());
     let accept_peers = std::collections::BTreeMap::from([(
         "source".to_owned(),
-        tinect::config::Peer {
-            public_key: client_public,
-            endpoints: Vec::new(),
-            upstream_dns: None,
+        crate::config::Peer {
             accept_connections: Some(true),
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
+            ..crate::test_support::peer(client_public)
         },
     )]);
     let accept_key = destination_key.clone();
     let server_task = tokio::spawn(async move {
-        tinect::carrier::accept_with_bare(
+        crate::carrier::accept_with_bare(
             &server_endpoint,
             None,
-            tinect::config::CarrierProtocol::QuicFull,
+            crate::config::CarrierProtocol::QuicFull,
             &accept_peers,
             false,
             "destination",
@@ -557,26 +527,26 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
         .await
         .unwrap()
     });
-    let (client_endpoint, _) = tinect::carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::QuicFull,
+    let (client_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
+        crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let source_link = Arc::new(
-        tinect::carrier::connect_with_link_health_and_bare(
+        crate::carrier::connect_with_link_health_and_bare(
             &client_endpoint,
             None,
             server_address,
-            tinect::config::CarrierProtocol::QuicFull,
+            crate::config::CarrierProtocol::QuicFull,
             "destination",
             &destination_public,
             "source",
             &source_key,
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
         )
         .await
         .unwrap(),
@@ -585,35 +555,27 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     source_link.mark_topology_snapshot_received();
     source_link.mark_topology_snapshot_acknowledged();
 
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.id = "source".into();
     config.identity_key = Some(identity::encode_secret(&source_key));
     config.identity_key_path = None;
     config.peers.insert(
         "destination".into(),
-        tinect::config::Peer {
-            public_key: destination_public.clone(),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["source".into(), "destination".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(destination_public.clone())
         },
     );
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("destination".into(), source_link.clone());
-    let circuit_id = tinect::circuit::CircuitId([31; 16]);
+    let circuit_id = crate::circuit::CircuitId([31; 16]);
     runtime
         .circuits
         .opens
@@ -702,36 +664,29 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     let source_key = identity::generate();
     let destination_key = identity::generate();
     let destination_public = identity::encode_public(&destination_key.verifying_key());
-    let (server_endpoint, _) = tinect::carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::QuicFull,
+    let (server_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
+        crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let server_address = server_endpoint.local_addr().unwrap();
     let accept_peers = std::collections::BTreeMap::from([(
         "source".to_owned(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&source_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
+        crate::config::Peer {
             accept_connections: Some(true),
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
+            ..crate::test_support::peer(identity::encode_public(&source_key.verifying_key()))
         },
     )]);
     let accept_key = destination_key.clone();
     let server_task = tokio::spawn(async move {
-        tinect::carrier::accept_with_bare(
+        crate::carrier::accept_with_bare(
             &server_endpoint,
             None,
-            tinect::config::CarrierProtocol::QuicFull,
+            crate::config::CarrierProtocol::QuicFull,
             &accept_peers,
             false,
             "destination",
@@ -740,26 +695,26 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
         .await
         .unwrap()
     });
-    let (client_endpoint, _) = tinect::carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::QuicFull,
+    let (client_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
+        crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let source_link = Arc::new(
-        tinect::carrier::connect_with_link_health_and_bare(
+        crate::carrier::connect_with_link_health_and_bare(
             &client_endpoint,
             None,
             server_address,
-            tinect::config::CarrierProtocol::QuicFull,
+            crate::config::CarrierProtocol::QuicFull,
             "destination",
             &destination_public,
             "source",
             &source_key,
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
         )
         .await
         .unwrap(),
@@ -768,7 +723,7 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     source_link.mark_topology_snapshot_received();
     source_link.mark_topology_snapshot_acknowledged();
 
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.id = "source".into();
     config.identity_key = Some(identity::encode_secret(&source_key));
     config.identity_key_path = None;
@@ -778,27 +733,19 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     );
     config.peers.insert(
         "destination".into(),
-        tinect::config::Peer {
-            public_key: destination_public.clone(),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["source".into(), "destination".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(destination_public.clone())
         },
     );
     let runtime = Runtime::new(config).unwrap();
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("destination".into(), source_link.clone());
     let resolve_link = source_link.clone();
     let resolve_opens = runtime.circuits.opens.clone();
@@ -958,24 +905,17 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
 
 #[tokio::test]
 async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -987,7 +927,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([10; 16]),
+            crate::circuit::CircuitId([10; 16]),
             chacha20poly1305::Key::from([10; 32]),
             10,
             (vec!["a".into(), "exit".into()], 1200),
@@ -1008,7 +948,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
         .await
         .unwrap();
 
-    let removed_runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let removed_runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     let removed_supervisor = DaemonSupervisor::default();
     let removed_context = CircuitReconcileContext::new(
         &removed_runtime,
@@ -1020,7 +960,7 @@ async fn reconciliation_revokes_stale_generation_and_removed_destinations() {
         .opens
         .activate(
             "removed".into(),
-            tinect::circuit::CircuitId([11; 16]),
+            crate::circuit::CircuitId([11; 16]),
             chacha20poly1305::Key::from([11; 32]),
             11,
             (vec!["a".into(), "removed".into()], 1200),
@@ -1061,7 +1001,7 @@ fn secure_dataplane_is_required_by_route_imports_overrides_and_domains() {
             ),
         )
         .unwrap();
-    let loaded = tinect::config::Config::load(&path).unwrap();
+    let loaded = crate::config::Config::load(&path).unwrap();
     assert!(!loaded.route_imports().is_empty());
     assert!(!loaded.domain_site_ids().is_empty());
     assert!(secure_dataplane_required(&loaded));
@@ -1070,28 +1010,20 @@ fn secure_dataplane_is_required_by_route_imports_overrides_and_domains() {
     assert!(destinations.contains("domain-exit"));
 
     // Path override routes alone also require the secure dataplane.
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&route_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
-                override_routes: vec![{
-                    let mut override_route = tinect::config::RouteOverride::default();
-                    override_route.ip_cidr = Some("203.0.113.0/24".parse().unwrap());
-                    override_route.priority = Some(40);
-                    override_route
+                override_routes: vec![crate::config::RouteOverride {
+                    ip_cidr: Some("203.0.113.0/24".parse().unwrap()),
+                    priority: Some(40),
+                    ..Default::default()
                 }],
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&route_key.verifying_key()))
         },
     );
     assert!(!config.override_route_prefixes().is_empty());
@@ -1108,8 +1040,8 @@ fn nonretryable_rejection_wait_without_a_rejection_never_waits() {
 
 #[tokio::test]
 async fn desired_resolution_marks_a_candidate_ready_or_reports_cooldown() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let path = tinect::reconcile::ResolvedPath {
+    let pair = crate::test_support::link_pair().await;
+    let path = crate::reconcile::ResolvedPath {
         destination: "exit".into(),
         ordered_path: vec!["source".into(), "exit".into()],
         first_hop_link_instance: pair.server_link.instance(),
@@ -1125,11 +1057,11 @@ async fn desired_resolution_marks_a_candidate_ready_or_reports_cooldown() {
     let resolution = DestinationResolution {
         candidates: vec![candidate.clone()],
         preferred: Some(candidate.clone()),
-        desired: tinect::reconcile::DesiredResolution {
+        desired: crate::reconcile::DesiredResolution {
             generation: 1,
             config_generation: 1,
             path: None,
-            availability: tinect::reconcile::Availability::TemporarilyUnavailable {
+            availability: crate::reconcile::Availability::TemporarilyUnavailable {
                 reason: "no ready candidate".into(),
                 retry_at: 1,
             },
@@ -1150,7 +1082,7 @@ async fn desired_resolution_marks_a_candidate_ready_or_reports_cooldown() {
     assert!(cooling.path.is_none());
     assert!(matches!(
         cooling.availability,
-        tinect::reconcile::Availability::TemporarilyUnavailable { .. }
+        crate::reconcile::Availability::TemporarilyUnavailable { .. }
     ));
     pair.client_link.close("test complete");
     pair.server_link.close("test complete");
@@ -1159,24 +1091,17 @@ async fn desired_resolution_marks_a_candidate_ready_or_reports_cooldown() {
 
 #[tokio::test]
 async fn migration_status_updates_only_the_matching_circuit() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -1233,7 +1158,7 @@ async fn migration_status_updates_only_the_matching_circuit() {
 
 #[tokio::test]
 async fn migration_failure_logging_requires_a_started_migration() {
-    let config = crate::daemon::test_support::minimal_config();
+    let config = crate::test_support::minimal_config();
     let opens = dataplane::CircuitOpenManager::default();
     // No migration record at all: nothing to log.
     log_migration_failure(&config, "exit", &opens, "no migration").await;
@@ -1257,14 +1182,13 @@ async fn migration_failure_logging_requires_a_started_migration() {
 
 #[tokio::test]
 async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let pair = crate::test_support::link_pair().await;
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
-    let circuit_id = tinect::circuit::CircuitId([41; 16]);
+    let circuit_id = crate::circuit::CircuitId([41; 16]);
     let circuit_key = chacha20poly1305::Key::from([41; 32]);
     runtime
         .circuits
@@ -1325,7 +1249,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
             .await
             .is_none()
     );
-    let mut sender = tinect::crypto::SenderSession::from_key(circuit_id, circuit_key);
+    let mut sender = crate::crypto::SenderSession::from_key(circuit_id, circuit_key);
     let frame = sender.encrypt(b"payload").expect("session frame").to_vec();
     assert_eq!(
         runtime
@@ -1333,7 +1257,7 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
             .sessions
             .open_data(pair.server_link.instance(), &frame)
             .await,
-        Err(tinect::crypto::CryptoError::UnknownSession)
+        Err(crate::crypto::CryptoError::UnknownSession)
     );
     assert!(
         runtime
@@ -1359,13 +1283,13 @@ async fn hard_revoke_with_a_registered_link_sends_a_best_effort_close() {
 
 #[tokio::test]
 async fn renewal_without_a_configured_peer_keeps_the_lease() {
-    let config = crate::daemon::test_support::minimal_config();
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let config = crate::test_support::minimal_config();
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let opens = dataplane::CircuitOpenManager::default();
     opens
         .activate(
             "ghost".into(),
-            tinect::circuit::CircuitId([8; 16]),
+            crate::circuit::CircuitId([8; 16]),
             chacha20poly1305::Key::from([8; 32]),
             8,
             (vec!["a".into(), "ghost".into()], 1200),
@@ -1381,17 +1305,17 @@ async fn renewal_without_a_configured_peer_keeps_the_lease() {
 
 #[tokio::test]
 async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
     );
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
     let opens = dataplane::CircuitOpenManager::default();
-    let circuit_id = tinect::circuit::CircuitId([42; 16]);
+    let circuit_id = crate::circuit::CircuitId([42; 16]);
     opens
         .activate(
             "exit".into(),
@@ -1414,7 +1338,7 @@ async fn renewal_send_failure_on_a_closed_link_keeps_the_lease() {
 
 #[tokio::test]
 async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -1423,7 +1347,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         config.local_identity().unwrap(),
         config.peer_identity("exit").unwrap(),
     ];
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
@@ -1442,7 +1366,7 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
         supervisor: supervisor.clone(),
         source_key: Arc::new(identity::generate()),
     };
-    let circuit_id = tinect::circuit::CircuitId([47; 16]);
+    let circuit_id = crate::circuit::CircuitId([47; 16]);
     opens
         .activate(
             "exit".into(),
@@ -1542,24 +1466,17 @@ async fn renewal_rejection_clears_the_waiter_but_keeps_the_active_lease() {
 
 #[tokio::test]
 async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -1571,7 +1488,7 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([43; 16]),
+            crate::circuit::CircuitId([43; 16]),
             chacha20poly1305::Key::from([43; 32]),
             999,
             (vec!["a".into(), "exit".into()], 1200),
@@ -1586,7 +1503,7 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
     // A grace record belonging to a retired circuit must be dropped, not
     // charged against the current lease.
     let mut grace = Some(RenewalFailureGrace {
-        circuit_id: tinect::circuit::CircuitId([44; 16]),
+        circuit_id: crate::circuit::CircuitId([44; 16]),
         lease_epoch: active.lease_epoch,
         deadline: Instant::now() + std::time::Duration::from_secs(60),
     });
@@ -1611,7 +1528,7 @@ async fn failed_renewal_without_a_link_clears_the_grace_and_reports_inactive() {
 
 #[tokio::test]
 async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -1621,14 +1538,13 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     runtime
         .circuits
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([45; 16]),
+            crate::circuit::CircuitId([45; 16]),
             chacha20poly1305::Key::from([45; 32]),
             pair.server_link.instance(),
             (vec!["a".into(), "exit".into()], 1200),
@@ -1684,7 +1600,7 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
     // A grace record for a different circuit is cleared, then the
     // successful renewal is acknowledged.
     let mut grace = Some(RenewalFailureGrace {
-        circuit_id: tinect::circuit::CircuitId([46; 16]),
+        circuit_id: crate::circuit::CircuitId([46; 16]),
         lease_epoch: 0,
         deadline: Instant::now(),
     });
@@ -1706,24 +1622,17 @@ async fn renewal_with_grace_acknowledges_a_matching_signed_renewal() {
 
 #[tokio::test]
 async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -1735,7 +1644,7 @@ async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([12; 16]),
+            crate::circuit::CircuitId([12; 16]),
             chacha20poly1305::Key::from([12; 32]),
             999,
             (vec!["a".into(), "exit".into()], 1200),
@@ -1765,7 +1674,7 @@ async fn reconciliation_revokes_a_configured_destination_whose_proof_is_gone() {
 
 #[tokio::test]
 async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -1778,14 +1687,13 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     runtime
         .circuits
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([13; 16]),
+            crate::circuit::CircuitId([13; 16]),
             chacha20poly1305::Key::from([13; 32]),
             pair.server_link.instance(),
             (vec![local, exit], 1200),
@@ -1848,10 +1756,12 @@ async fn reconciliation_keeps_a_matching_active_circuit_and_clears_its_migration
 
 #[tokio::test]
 async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pending() {
-    let active_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let candidate_pair = crate::daemon::circuit_resolution::tests::link_pair_with_client_key(
-        active_pair.client_key.clone(),
-    )
+    let active_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::LinkPairSpec {
+        client_key: active_pair.client_key.clone(),
+        ..Default::default()
+    }
+    .connect()
     .await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
@@ -1865,7 +1775,7 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
         .mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut links = runtime.links.lock().unwrap();
+        let mut links = runtime.links.lock();
         links.insert("active".into(), active_pair.server_link.clone());
         links.insert("candidate".into(), candidate_pair.server_link.clone());
     }
@@ -1874,7 +1784,7 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([14; 16]),
+            crate::circuit::CircuitId([14; 16]),
             chacha20poly1305::Key::from([14; 32]),
             active_pair.server_link.instance(),
             (vec![local, exit], 1200),
@@ -1919,8 +1829,8 @@ async fn reconciliation_retains_a_live_circuit_while_a_new_preferred_path_is_pen
 
 #[tokio::test]
 async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease() {
-    let active_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let candidate_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let active_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::link_pair().await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
         vec![vec!["a", "exit"]],
@@ -1930,19 +1840,11 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
     let exit_identity = config.peer_identity("exit").unwrap();
     config.peers.insert(
         relay_name.into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&candidate_pair.client_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
-        },
+        crate::test_support::peer(identity::encode_public(
+            &candidate_pair.client_key.verifying_key(),
+        )),
     );
-    config.peers.get_mut("exit").unwrap().paths = vec![tinect::config::ConfiguredPath {
+    config.peers.get_mut("exit").unwrap().paths = vec![crate::config::ConfiguredPath {
         path: vec!["a".into(), relay_name.into(), "exit".into()],
         override_routes: Vec::new(),
         override_upstream_dns: None,
@@ -1961,7 +1863,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .mark_topology_snapshot_acknowledged();
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut links = runtime.links.lock().unwrap();
+        let mut links = runtime.links.lock();
         links.insert("active".into(), active_pair.server_link.clone());
         links.insert("candidate".into(), candidate_pair.server_link.clone());
     }
@@ -1970,12 +1872,12 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .write()
         .await
         .apply(
-            tinect::topology::LinkStateAdvertisement::new(
+            crate::topology::LinkStateAdvertisement::new(
                 relay_identity.clone(),
                 &candidate_pair.client_key,
                 1,
                 crate::daemon::support::unix_now().saturating_add(60),
-                vec![tinect::topology::LinkMetric {
+                vec![crate::topology::LinkMetric {
                     node: exit_identity.clone(),
                     cost: 1,
                     inner_mtu: 1200,
@@ -1990,7 +1892,7 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([15; 16]),
+            crate::circuit::CircuitId([15; 16]),
             chacha20poly1305::Key::from([15; 32]),
             active_pair.server_link.instance(),
             (vec![local_identity.clone(), exit_identity.clone()], 1200),
@@ -2118,24 +2020,17 @@ async fn reconciliation_migrates_to_a_ready_preferred_path_and_drains_old_lease(
 
 #[tokio::test]
 async fn reconciler_worker_reconciles_on_active_generation_changes() {
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     let peer_key = identity::generate();
     config.peers.insert(
         "exit".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&peer_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: vec![tinect::config::ConfiguredPath {
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
                 path: vec!["a".into(), "exit".into()],
                 override_routes: Vec::new(),
                 override_upstream_dns: None,
             }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
         },
     );
     let runtime = Runtime::new(config).unwrap();
@@ -2164,7 +2059,7 @@ async fn reconciler_worker_reconciles_on_active_generation_changes() {
 
 #[tokio::test(start_paused = true)]
 async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -2175,7 +2070,6 @@ async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
@@ -2201,7 +2095,7 @@ async fn open_send_failure_on_a_closed_link_quarantines_the_candidate() {
 
 #[tokio::test]
 async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -2212,7 +2106,6 @@ async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
@@ -2254,7 +2147,7 @@ async fn open_ack_waiter_cancellation_quarantines_the_candidate() {
 
 #[tokio::test(start_paused = true)]
 async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -2265,7 +2158,6 @@ async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let opens = runtime.circuits.opens.clone();
     let supervisor = DaemonSupervisor::default();
@@ -2302,9 +2194,7 @@ async fn open_ack_timeout_quarantines_the_candidate_and_retries() {
 
 /// Peer-side responder that acknowledges every OPEN/RENEW arriving on the
 /// client end of a link pair.
-fn spawn_client_ack_driver(
-    pair: &crate::daemon::circuit_resolution::tests::LinkPair,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_client_ack_driver(pair: &crate::test_support::LinkPair) -> tokio::task::JoinHandle<()> {
     let client_link = pair.client_link.clone();
     let client_key = pair.client_key.clone();
     tokio::spawn(async move {
@@ -2346,7 +2236,7 @@ fn spawn_client_ack_driver(
 /// Source-side resolver that publishes acknowledged OPEN/RENEW results
 /// into the open manager, mirroring the control-plane handler.
 fn spawn_server_resolve_driver(
-    pair: &crate::daemon::circuit_resolution::tests::LinkPair,
+    pair: &crate::test_support::LinkPair,
     opens: dataplane::CircuitOpenManager,
     destination_public: String,
 ) -> tokio::task::JoinHandle<()> {
@@ -2387,7 +2277,7 @@ fn spawn_server_resolve_driver(
 }
 
 /// Drain one link end without answering anything.
-fn spawn_drain_driver(link: &Arc<tinect::carrier::Link>) -> tokio::task::JoinHandle<()> {
+fn spawn_drain_driver(link: &Arc<crate::carrier::Link>) -> tokio::task::JoinHandle<()> {
     let link = link.clone();
     tokio::spawn(async move {
         loop {
@@ -2398,7 +2288,7 @@ fn spawn_drain_driver(link: &Arc<tinect::carrier::Link>) -> tokio::task::JoinHan
     })
 }
 
-fn close_pair(pair: &crate::daemon::circuit_resolution::tests::LinkPair) {
+fn close_pair(pair: &crate::test_support::LinkPair) {
     pair.server_link.close("test complete");
     pair.client_link.close("test complete");
     pair.client_endpoint.close(0u32.into(), b"test complete");
@@ -2451,7 +2341,7 @@ async fn wait_for_circuit_matching(
 async fn wait_for_swap_paused(
     opens: &dataplane::CircuitOpenManager,
     destination: &str,
-    retired: tinect::circuit::CircuitId,
+    retired: crate::circuit::CircuitId,
 ) -> dataplane::ActiveCircuit {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -2472,8 +2362,8 @@ async fn wait_for_swap_paused(
 /// A configured "exit" destination reachable directly through
 /// `active_pair` or through the `relay` node backed by `candidate_pair`.
 struct MigrationHarness {
-    active_pair: crate::daemon::circuit_resolution::tests::LinkPair,
-    candidate_pair: crate::daemon::circuit_resolution::tests::LinkPair,
+    active_pair: crate::test_support::LinkPair,
+    candidate_pair: crate::test_support::LinkPair,
     runtime: Runtime,
     local_identity: String,
     relay_identity: String,
@@ -2487,25 +2377,17 @@ async fn migration_harness(
     deadline_secs: u64,
     drain_timeout_secs: u64,
 ) -> MigrationHarness {
-    let active_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let candidate_pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let active_pair = crate::test_support::link_pair().await;
+    let candidate_pair = crate::test_support::link_pair().await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &active_pair.client_key,
         exit_paths,
     );
     config.peers.insert(
         "relay".into(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&candidate_pair.client_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
-        },
+        crate::test_support::peer(identity::encode_public(
+            &candidate_pair.client_key.verifying_key(),
+        )),
     );
     config.path_migration.readiness_stability_secs = readiness_stability_secs;
     config.path_migration.deadline_secs = deadline_secs;
@@ -2524,7 +2406,7 @@ async fn migration_harness(
     let local_identity = config.local_identity().unwrap();
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut links = runtime.links.lock().unwrap();
+        let mut links = runtime.links.lock();
         links.insert("active".into(), active_pair.server_link.clone());
         links.insert("candidate".into(), candidate_pair.server_link.clone());
     }
@@ -2546,12 +2428,12 @@ async fn advertise_relay(harness: &MigrationHarness, sequence: u64) {
         .write()
         .await
         .apply(
-            tinect::topology::LinkStateAdvertisement::new(
+            crate::topology::LinkStateAdvertisement::new(
                 harness.relay_identity.clone(),
                 &harness.candidate_pair.client_key,
                 sequence,
                 unix_now().saturating_add(60),
-                vec![tinect::topology::LinkMetric {
+                vec![crate::topology::LinkMetric {
                     node: harness.exit_identity.clone(),
                     cost: 1,
                     inner_mtu: 1200,
@@ -2572,7 +2454,7 @@ async fn activate_direct_circuit(
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([marker; 16]),
+            crate::circuit::CircuitId([marker; 16]),
             chacha20poly1305::Key::from([marker; 32]),
             harness.active_pair.server_link.instance(),
             (
@@ -2650,14 +2532,13 @@ async fn shutdown_harness(harness: &MigrationHarness, supervisor: &DaemonSupervi
 
 #[tokio::test]
 async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let pair = crate::test_support::link_pair().await;
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
-    let circuit_id = tinect::circuit::CircuitId([51; 16]);
+    let circuit_id = crate::circuit::CircuitId([51; 16]);
     runtime
         .circuits
         .opens
@@ -2712,7 +2593,7 @@ async fn hard_revoke_with_a_closed_link_reports_the_close_failure() {
 
 #[tokio::test]
 async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -2721,7 +2602,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
         config.local_identity().unwrap(),
         config.peer_identity("exit").unwrap(),
     ];
-    let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+    let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
         "client".to_owned(),
         pair.server_link.clone(),
     )])));
@@ -2729,7 +2610,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
     opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([52; 16]),
+            crate::circuit::CircuitId([52; 16]),
             chacha20poly1305::Key::from([52; 32]),
             pair.server_link.instance(),
             (active_path, 1200),
@@ -2784,7 +2665,7 @@ async fn renewal_retries_retryable_local_admission_rejections_then_succeeds() {
 
 #[tokio::test]
 async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -2797,7 +2678,6 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let server_instance = pair.server_link.instance();
@@ -2806,7 +2686,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([53; 16]),
+            crate::circuit::CircuitId([53; 16]),
             chacha20poly1305::Key::from([53; 32]),
             server_instance,
             (active_path.clone(), 1200),
@@ -2836,7 +2716,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
         responder_opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([54; 16]),
+                crate::circuit::CircuitId([54; 16]),
                 chacha20poly1305::Key::from([54; 32]),
                 server_instance,
                 (responder_path, 1200),
@@ -2909,7 +2789,7 @@ async fn renewed_lease_replaced_during_acknowledgement_reports_lease_changed() {
 
 #[tokio::test]
 async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         Vec::new(),
@@ -2922,7 +2802,6 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let server_instance = pair.server_link.instance();
@@ -2931,7 +2810,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         .opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([55; 16]),
+            crate::circuit::CircuitId([55; 16]),
             chacha20poly1305::Key::from([55; 32]),
             server_instance,
             (active_path.clone(), 1200),
@@ -2962,7 +2841,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
         responder_opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([56; 16]),
+                crate::circuit::CircuitId([56; 16]),
                 chacha20poly1305::Key::from([56; 32]),
                 server_instance,
                 (active_path, 1200),
@@ -2996,7 +2875,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
             .await
             .expect("replacement lease")
             .circuit_id,
-        tinect::circuit::CircuitId([56; 16])
+        crate::circuit::CircuitId([56; 16])
     );
     supervisor
         .shutdown(std::time::Duration::from_secs(1))
@@ -3007,7 +2886,7 @@ async fn failed_renewal_for_a_replaced_lease_reports_lease_changed() {
 
 #[tokio::test(start_paused = true)]
 async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let mut config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3019,7 +2898,6 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3074,7 +2952,7 @@ async fn active_worker_renews_rebuilds_and_follows_lifecycle_events() {
 
 #[tokio::test]
 async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3085,7 +2963,6 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3165,7 +3042,7 @@ async fn worker_discards_a_stale_open_acknowledgement_and_retries() {
 
 #[tokio::test]
 async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3176,7 +3053,6 @@ async fn a_pending_attempt_defers_duplicate_open_until_cancelled() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3428,7 +3304,7 @@ async fn migration_open_ack_timeout_marks_overdue_and_retains_old_lease() {
     opens
         .activate(
             "exit".into(),
-            tinect::circuit::CircuitId([59; 16]),
+            crate::circuit::CircuitId([59; 16]),
             chacha20poly1305::Key::from([59; 32]),
             harness.active_pair.server_link.instance(),
             (
@@ -3446,7 +3322,7 @@ async fn migration_open_ack_timeout_marks_overdue_and_retains_old_lease() {
     }
     assert!(
         opens
-            .is_active("exit", tinect::circuit::CircuitId([59; 16]))
+            .is_active("exit", crate::circuit::CircuitId([59; 16]))
             .await,
         "replacement lease survives the retired lease's failure budget"
     );
@@ -3587,12 +3463,12 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
                         .write()
                         .await
                         .apply(
-                            tinect::topology::LinkStateAdvertisement::new(
+                            crate::topology::LinkStateAdvertisement::new(
                                 relay_identity.clone(),
                                 &relay_key,
                                 sequence,
                                 unix_now().saturating_add(60),
-                                vec![tinect::topology::LinkMetric {
+                                vec![crate::topology::LinkMetric {
                                     node: exit_identity.clone(),
                                     cost: 1,
                                     inner_mtu: 1200,
@@ -3671,7 +3547,7 @@ async fn migration_open_rejection_waits_out_the_bounded_retry_before_reopening()
 
 #[tokio::test(start_paused = true)]
 async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3682,7 +3558,6 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let opens = runtime.circuits.opens.clone();
@@ -3697,7 +3572,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
     // Removing the first hop from the registry leaves no ready candidate;
     // the committed worker resets its migration readiness tracking and the
     // next renewal withdraws the unprovable lease.
-    runtime.links.lock().unwrap().remove("client");
+    runtime.links.lock().remove("client");
     opens.request_reconcile();
     let mut revoked = false;
     for _ in 0..60 {
@@ -3725,7 +3600,7 @@ async fn worker_revokes_the_lease_when_the_first_hop_link_leaves_the_registry() 
 
 #[tokio::test(start_paused = true)]
 async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
-    let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+    let pair = crate::test_support::link_pair().await;
     let config = crate::daemon::circuit_resolution::tests::config_with_client_peer(
         &pair.client_key,
         vec![vec!["a", "exit"]],
@@ -3736,7 +3611,6 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
     runtime
         .links
         .lock()
-        .unwrap()
         .insert("client".into(), pair.server_link.clone());
     let exit_public = runtime.config.peers["exit"].public_key.clone();
     let replacement_path = vec![
@@ -3788,7 +3662,7 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
                     client_opens
                         .activate(
                             "exit".into(),
-                            tinect::circuit::CircuitId([64; 16]),
+                            crate::circuit::CircuitId([64; 16]),
                             chacha20poly1305::Key::from([64; 32]),
                             server_instance,
                             (replacement_path.clone(), 1200),
@@ -3827,7 +3701,7 @@ async fn renewal_failure_for_a_replaced_lease_retires_the_worker_snapshot() {
     let reopened = loop {
         if let Some(active) = opens.active_for_destination("exit").await
             && active.circuit_id != committed.circuit_id
-            && active.circuit_id != tinect::circuit::CircuitId([64; 16])
+            && active.circuit_id != crate::circuit::CircuitId([64; 16])
         {
             break Some(active);
         }
@@ -3923,4 +3797,281 @@ async fn unbounded_readiness_stability_keeps_migration_pending() {
     drivers.2.abort();
     drivers.3.abort();
     shutdown_harness(&harness, &supervisor).await;
+}
+
+#[test]
+fn circuit_open_retry_is_bounded_and_destination_jittered() {
+    for attempt in [0, 1, 8, 9, 16, 100, u32::MAX] {
+        let delay = circuit_open_retry_delay("exit-a", attempt);
+        assert!((225..=5_500).contains(&delay.as_millis()));
+        assert_eq!(delay, circuit_open_retry_delay("exit-a", attempt));
+    }
+    assert_ne!(
+        circuit_open_retry_delay("exit-a", 5),
+        circuit_open_retry_delay("exit-b", 5)
+    );
+}
+
+#[test]
+fn candidate_failure_quarantine_is_bounded_and_expires() {
+    let identity = crate::reconcile::CircuitIdentity {
+        destination: "exit".into(),
+        ordered_path: vec!["source".into(), "relay".into(), "exit".into()],
+        first_hop_link_instance: 9,
+    };
+    let mut failures = HashMap::new();
+    record_candidate_failure(&mut failures, "exit", identity.clone());
+    let first_retry_at = failures.get(&identity).expect("first failure").retry_at;
+    assert!(first_retry_at > Instant::now());
+    assert_eq!(failures.get(&identity).expect("first failure").attempts, 1);
+    record_candidate_failure(&mut failures, "exit", identity.clone());
+    let second = failures.get(&identity).expect("second failure");
+    assert!(second.retry_at > first_retry_at);
+    assert_eq!(second.attempts, 2);
+    assert!(candidate_failure_delay("exit", u32::MAX) <= std::time::Duration::from_secs(61));
+}
+
+#[test]
+fn nonretryable_rejection_waits_only_for_the_same_circuit_identity() {
+    let now = Instant::now();
+    let identity = crate::reconcile::CircuitIdentity {
+        destination: "exit".into(),
+        ordered_path: vec!["source".into(), "exit".into()],
+        first_hop_link_instance: 7,
+    };
+    let mut rejection = Some((identity.clone(), now + std::time::Duration::from_secs(3)));
+    assert_eq!(
+        nonretryable_rejection_wait(&mut rejection, Some(&identity), now),
+        Some(std::time::Duration::from_secs(3)),
+    );
+    assert!(rejection.is_some());
+
+    let replacement = crate::reconcile::CircuitIdentity {
+        first_hop_link_instance: 8,
+        ..identity
+    };
+    assert_eq!(
+        nonretryable_rejection_wait(&mut rejection, Some(&replacement), now),
+        None,
+    );
+    assert!(rejection.is_none());
+
+    let mut expired = Some((replacement.clone(), now - std::time::Duration::from_secs(1)));
+    assert!(nonretryable_rejection_wait(&mut expired, Some(&replacement), now).is_none());
+    assert!(expired.is_none());
+}
+
+#[test]
+fn unix_timestamps_are_nonzero_and_monotonic_enough_for_status() {
+    assert!(unix_now() > 0);
+    assert!(unix_timestamp_secs() > 0);
+}
+
+#[test]
+fn secure_dataplane_and_destination_helpers_cover_empty_and_configured_modes() {
+    let mut config = crate::test_support::minimal_config();
+    assert!(!secure_dataplane_required(&config));
+    assert!(config.circuit_destinations().is_empty());
+
+    let peer_key = identity::generate();
+    config.peers.insert(
+        "exit".into(),
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
+                path: vec!["a".into(), "exit".into()],
+                override_routes: Vec::new(),
+                override_upstream_dns: None,
+            }],
+            ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
+        },
+    );
+    assert!(config.circuit_destinations().contains("exit"));
+    config
+        .allowed_local_ports
+        .push(crate::config::AllowedLocalPort {
+            allow: vec!["tcp(443)".parse().unwrap()],
+            deny: Vec::new(),
+            r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
+        });
+    assert!(secure_dataplane_required(&config));
+}
+
+#[tokio::test]
+async fn empty_configuration_does_not_start_circuit_workers() {
+    let config = crate::test_support::minimal_config();
+    let runtime = Runtime::new(config.clone()).unwrap();
+    let supervisor = DaemonSupervisor::default();
+    let context = crate::daemon::circuit_reconciler::CircuitReconcileContext::new(
+        &runtime,
+        Arc::new(identity::generate()),
+        supervisor.clone(),
+    );
+    open_configured_circuits(&context).await.unwrap();
+    assert_eq!(supervisor.task_count(), 0);
+    supervisor
+        .shutdown(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hard_revoke_cleans_local_lease_without_a_registered_link() {
+    let config = crate::test_support::minimal_config();
+    let runtime = Runtime::new(config.clone()).unwrap();
+    let circuit_id = crate::circuit::CircuitId([61; 16]);
+    let circuit_key = chacha20poly1305::Key::from([61; 32]);
+    runtime
+        .circuits
+        .opens
+        .activate(
+            "exit".into(),
+            circuit_id,
+            circuit_key,
+            61,
+            (vec!["source".into(), "exit".into()], 1200),
+        )
+        .await;
+    runtime
+        .circuits
+        .return_flows
+        .install_circuit(61, circuit_id, circuit_key);
+    let source = identity::generate();
+    runtime
+        .circuits
+        .sessions
+        .install_open(61, circuit_id, source.verifying_key(), circuit_key)
+        .await;
+    let mut sender = crate::crypto::SenderSession::from_key(circuit_id, circuit_key);
+    let frame = sender.encrypt(b"payload").expect("session frame").to_vec();
+    assert!(
+        runtime
+            .circuits
+            .sessions
+            .open_data(61, &frame)
+            .await
+            .is_ok()
+    );
+    assert!(
+        runtime
+            .circuits
+            .return_flows
+            .encrypt_dns_return(61, circuit_id, b"dns")
+            .is_some()
+    );
+    let active = runtime
+        .circuits
+        .opens
+        .active_for_destination("exit")
+        .await
+        .unwrap();
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let supervisor = DaemonSupervisor::default();
+    hard_revoke_active_circuit(
+        &runtime.circuits.opens,
+        &runtime.circuits.sessions,
+        &runtime.circuits.return_flows,
+        &runtime.circuits.circuit_dns,
+        "exit",
+        &active,
+        &links,
+        &identity::generate(),
+        &supervisor,
+        "test revocation",
+    )
+    .await;
+    assert!(
+        runtime
+            .circuits
+            .opens
+            .active_for_destination("exit")
+            .await
+            .is_none()
+    );
+    assert!(
+        runtime
+            .circuits
+            .return_flows
+            .encrypt_dns_return(61, circuit_id, b"dns")
+            .is_none()
+    );
+    assert_eq!(
+        runtime.circuits.sessions.open_data(61, &frame).await,
+        Err(crate::crypto::CryptoError::UnknownSession)
+    );
+    supervisor
+        .shutdown(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn migration_status_and_failure_logging_update_the_local_snapshot() {
+    let config = crate::test_support::minimal_config();
+    let state = Arc::new(tokio::sync::RwLock::new(
+        crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+    ));
+    state
+        .write()
+        .await
+        .status
+        .circuits
+        .push(status::CircuitStatus {
+            destination: "exit".into(),
+            destination_identity: None,
+            active_path: Vec::new(),
+            active_path_names: Vec::new(),
+            healthy: true,
+            migration_state: MigrationState::Stable,
+            preferred_path: Vec::new(),
+            preferred_path_names: Vec::new(),
+            migration_started_at: None,
+            migration_last_error: None,
+        });
+    update_migration_status(
+        &state,
+        &config,
+        "exit",
+        &["unknown".into()],
+        MigrationState::MigrationOverdue,
+        Some(123),
+        Some("failed".into()),
+    )
+    .await;
+    {
+        let daemon = state.read().await;
+        let circuit = &daemon.status.circuits[0];
+        assert_eq!(circuit.migration_state, MigrationState::MigrationOverdue);
+        assert_eq!(circuit.preferred_path, vec!["unknown"]);
+        assert_eq!(circuit.preferred_path_names, vec![None]);
+        assert_eq!(circuit.migration_started_at, Some(123));
+        assert_eq!(circuit.migration_last_error.as_deref(), Some("failed"));
+    }
+
+    let opens = dataplane::CircuitOpenManager::default();
+    let identity = crate::reconcile::CircuitIdentity {
+        destination: "exit".into(),
+        ordered_path: vec!["source".into(), "exit".into()],
+        first_hop_link_instance: 62,
+    };
+    assert!(matches!(
+        opens
+            .migration_readiness("exit", &identity, true, std::time::Duration::ZERO)
+            .await,
+        Some(dataplane::MigrationReadiness::Ready)
+    ));
+    opens.begin_migration("exit").await;
+    log_migration_failure(&config, "exit", &opens, "test failure").await;
+}
+
+#[tokio::test]
+async fn candidate_resolution_without_a_candidate_preserves_unavailable_state() {
+    let config = crate::test_support::minimal_config();
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
+    let resolution = resolve_destination(&config, "missing", &links, &topology, None, 0, 0).await;
+    let desired = desired_resolution_for_candidate(&resolution, None);
+    assert!(matches!(
+        desired.availability,
+        crate::reconcile::Availability::TemporarilyUnavailable { .. }
+    ));
 }

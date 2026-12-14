@@ -1,12 +1,13 @@
 use super::support::{observable_node_names, unix_now};
-use std::{collections::HashMap, sync::Arc};
-use tinect::{
+use crate::{
     config::Config,
+    daemon::runtime::{LinkRegistry, SharedDaemonState, SharedTopology},
     observability::Observability,
-    runtime::{DaemonSupervisor, LinkRegistry, SharedDaemonState, SharedTopology},
     status::DaemonState,
+    task::DaemonSupervisor,
     topology::Topology,
 };
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) async fn refresh_status_snapshot(
     state: &SharedDaemonState,
@@ -19,7 +20,6 @@ pub(crate) async fn refresh_status_snapshot(
 ) {
     let metrics = links
         .lock()
-        .expect("link registry lock")
         .iter()
         .map(|(peer, link)| (peer.clone(), link.metrics()))
         .collect::<HashMap<_, _>>();
@@ -56,7 +56,7 @@ pub(crate) async fn refresh_status_snapshot(
 
 pub(crate) async fn start_status_refresh(
     state: Arc<tokio::sync::RwLock<DaemonState>>,
-    links: tinect::runtime::LinkRegistry,
+    links: crate::daemon::runtime::LinkRegistry,
     topology: Arc<tokio::sync::RwLock<Topology>>,
     observability: Arc<Observability>,
     config: Config,
@@ -117,53 +117,15 @@ const STATUS_REFRESH_MIN_INTERVAL: std::time::Duration = std::time::Duration::fr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinect::identity;
-
-    fn minimal_config() -> Config {
-        Config {
-            id: "a".into(),
-            accept_connections: true,
-            allow_transit: true,
-            identity_key: None,
-            identity_key_path: Some("unused".into()),
-            listen: "quic://127.0.0.1:1".into(),
-            fake_tcp_reset_key: Default::default(),
-            fwmark: None,
-            managed_routes: true,
-            carrier_interface: None,
-            dns_servers: Default::default(),
-            fake_ip: None,
-            route_sets: Default::default(),
-            nft_healthy_set: None,
-            direct: None,
-            post_up: None,
-            pre_down: None,
-            tun: tinect::config::TunConfig {
-                enabled: true,
-                name: "tinea".into(),
-                addresses: vec!["10.64.0.1/32".parse().unwrap()],
-                mtu: 1280,
-                clamp_mss: true,
-            },
-            runtime: Default::default(),
-            link_health: Default::default(),
-            path_migration: Default::default(),
-            peers: Default::default(),
-            connect_to: Default::default(),
-            repair_rate: 0.0,
-            path_policies: Default::default(),
-            allowed_routes: Default::default(),
-            allowed_local_ports: Default::default(),
-        }
-    }
+    use crate::identity;
 
     #[tokio::test]
     async fn refresh_request_round_trip_completes_without_deadlock() {
-        let config = minimal_config();
+        let config = crate::test_support::minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let node_names = observable_node_names(&config);
@@ -230,11 +192,11 @@ mod tests {
 
     #[tokio::test]
     async fn high_frequency_refresh_requests_are_throttled() {
-        let config = minimal_config();
+        let config = crate::test_support::minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let supervisor = DaemonSupervisor::default();
         let node_names = observable_node_names(&config);
@@ -311,26 +273,16 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_attaches_live_link_metrics_to_status_links() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
-        let mut config = minimal_config();
+        let pair = crate::test_support::link_pair().await;
+        let mut config = crate::test_support::minimal_config();
         config.peers.insert(
             "client".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&pair.client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
+            crate::test_support::peer(identity::encode_public(&pair.client_key.verifying_key())),
         );
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -362,11 +314,11 @@ mod tests {
 
     #[tokio::test]
     async fn start_status_refresh_throttles_repeated_requests() {
-        let config = minimal_config();
+        let config = crate::test_support::minimal_config();
         let state = Arc::new(tokio::sync::RwLock::new(
-            tinect::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
+            crate::daemon::runtime::initial_daemon_state(&config, Arc::new(Observability::new(0))),
         ));
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let observability = Arc::new(Observability::new(0));
         let supervisor = DaemonSupervisor::default();

@@ -1,83 +1,28 @@
 use super::*;
 use crate::carrier::Link;
 use crate::circuit::CircuitId;
-use crate::config::{CarrierProtocol, LinkHealthConfig, Peer, TunConfig};
+use crate::config::{CarrierProtocol, TunConfig};
 use crate::identity;
-use crate::link::{LinkError, LinkFuture, LinkHandle, LinkRef};
-use crate::runtime::DaemonSupervisor;
-use std::collections::{BTreeMap, HashMap};
+use crate::link::{LinkError, LinkHandle, LinkRef};
+use crate::task::DaemonSupervisor;
+use crate::test_support::{LinkPairSpec, TestLink, wait_until};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 async fn connected_links() -> (Arc<Link>, Arc<Link>, quinn::Endpoint, quinn::Endpoint) {
-    let client_key = identity::generate();
-    let server_key = identity::generate();
-    let server_public = identity::encode_public(&server_key.verifying_key());
-    let (server_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
-        CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+    let pair = LinkPairSpec {
+        protocol: CarrierProtocol::QuicFull,
+        ..Default::default()
+    }
+    .connect()
+    .await;
+    (
+        pair.client_link,
+        pair.server_link,
+        pair.client_endpoint,
+        pair.server_endpoint,
     )
-    .unwrap();
-    let address = server_endpoint.local_addr().unwrap();
-    let peers = BTreeMap::from([(
-        "client".to_owned(),
-        Peer {
-            public_key: identity::encode_public(&client_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
-            accept_connections: Some(true),
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
-        },
-    )]);
-    let accept_key = server_key.clone();
-    let accept_endpoint = server_endpoint.clone();
-    let server_task = tokio::spawn(async move {
-        crate::carrier::accept_with_bare(
-            &accept_endpoint,
-            None,
-            CarrierProtocol::QuicFull,
-            &peers,
-            false,
-            "server",
-            &accept_key,
-        )
-        .await
-        .unwrap()
-    });
-    let (client_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
-        CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
-    let client_link = Arc::new(
-        crate::carrier::connect_with_link_health_and_bare(
-            &client_endpoint,
-            None,
-            address,
-            CarrierProtocol::QuicFull,
-            "server",
-            &server_public,
-            "client",
-            &client_key,
-            &LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap(),
-    );
-    let server_link = Arc::new(server_task.await.unwrap());
-    (client_link, server_link, client_endpoint, server_endpoint)
 }
 
 fn ipv4_packet() -> Vec<u8> {
@@ -164,10 +109,9 @@ impl FakeIpMode for TestFakeIpReturnRewriter {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secure_receive_covers_direction_and_admission_rejection_paths() {
-    if unsafe { libc::geteuid() } != 0 || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     let device = crate::platform::create_tun(&TunConfig {
         enabled: true,
         name: "tinectcvall".into(),
@@ -286,7 +230,7 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_opens: opens,
         return_flows,
@@ -471,10 +415,9 @@ async fn secure_receive_covers_direction_and_admission_rejection_paths() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secure_router_reads_tun_and_encrypts_selected_route() {
-    if unsafe { libc::geteuid() } != 0 || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     let device = crate::platform::create_tun(&TunConfig {
         enabled: true,
         name: "tinectcvrtr".into(),
@@ -504,7 +447,6 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
     let circuit_id = CircuitId([211; 16]);
     let data_key = chacha20poly1305::Key::from([212; 32]);
     let prefix = "192.0.2.0/24".parse().unwrap();
-    let destination_key = identity::generate();
     let route = SecureRoute {
         prefix,
         exit: "exit".into(),
@@ -512,9 +454,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         link: client_link.clone(),
         circuit_id,
         data_key,
-        destination_key: destination_key.verifying_key(),
         healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        mtu: 1200,
         lease_epoch: 1,
         send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -544,7 +484,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_dns: CircuitDnsClient::default(),
     };
@@ -747,60 +687,6 @@ async fn wait_for_payload(payloads: &mut mpsc::UnboundedReceiver<Vec<u8>>, expec
     .unwrap_or_else(|_| panic!("timed out waiting for payload {expected:?}"));
 }
 
-struct AdmissionRejectOnceLink {
-    attempts: std::sync::atomic::AtomicUsize,
-    healthy: std::sync::atomic::AtomicBool,
-    frames: mpsc::UnboundedSender<Vec<u8>>,
-}
-
-impl LinkHandle for AdmissionRejectOnceLink {
-    fn peer_name(&self) -> &str {
-        "test-exit"
-    }
-
-    fn peer_identity(&self) -> &str {
-        "test-exit-identity"
-    }
-
-    fn instance(&self) -> u64 {
-        1
-    }
-
-    fn is_healthy(&self) -> bool {
-        self.healthy.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn set_healthy(&self, healthy: bool) {
-        self.healthy
-            .store(healthy, std::sync::atomic::Ordering::Release);
-    }
-
-    fn should_log_dataplane_warning(&self) -> bool {
-        true
-    }
-
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn send_forward(&self, frame: &[u8]) -> Result<(), LinkError> {
-        if self
-            .attempts
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            == 0
-        {
-            return Err(LinkError::AdmissionRejected);
-        }
-        self.frames
-            .send(frame.to_vec())
-            .map_err(|_| LinkError::EndpointClosed)
-    }
-
-    fn send_control<'a>(&'a self, _message: &'a crate::control::ControlMessage) -> LinkFuture<'a> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 /// A local admission rejection drops only that encrypted frame. It must not
 /// mark the route unhealthy, and a subsequent frame must still be sent.
 #[tokio::test]
@@ -810,12 +696,11 @@ async fn secure_sender_drops_frames_on_admission_rejection_without_failing_route
     let circuit_id = CircuitId([231; 16]);
     let data_key = chacha20poly1305::Key::from([232; 32]);
     let fixture = spawn_sender_worker(&source, false);
-    let (frame_tx, mut frames) = mpsc::unbounded_channel();
-    let link: LinkRef = Arc::new(AdmissionRejectOnceLink {
-        attempts: std::sync::atomic::AtomicUsize::new(0),
-        healthy: std::sync::atomic::AtomicBool::new(false),
-        frames: frame_tx,
-    });
+    let link = Arc::new(
+        TestLink::new("test-exit", "test-exit-identity", 1)
+            .with_forward_outcomes([Err(LinkError::AdmissionRejected)]),
+    );
+    link.set_healthy(false);
 
     fixture
         .tx
@@ -830,20 +715,29 @@ async fn secure_sender_drops_frames_on_admission_rejection_without_failing_route
         .unwrap();
     wait_for_rejection(&fixture.metrics, "queue:admission_rejected").await;
     assert!(!fixture.healthy.load(std::sync::atomic::Ordering::Acquire));
-    assert!(frames.try_recv().is_err());
+    assert!(link.forwarded().is_empty());
 
     // Decrypt the next frame to prove the sender worker kept the session
     // usable and delivered the packet after the one-shot rejection.
     let marker = b"admission-recovered";
     fixture
         .tx
-        .send(queued_secure(marker, circuit_id, data_key, link, &fixture))
+        .send(queued_secure(
+            marker,
+            circuit_id,
+            data_key,
+            link.clone(),
+            &fixture,
+        ))
         .await
         .unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    wait_until(
+        || async { !link.forwarded().is_empty() },
+        Duration::from_secs(2),
+        "the frame after the admission rejection",
+    )
+    .await;
+    let frame = link.forwarded().remove(0);
     let mut receiver = crate::crypto::ReceiverSessions::default();
     receiver.install(circuit_id, source.verifying_key(), data_key);
     assert_eq!(receiver.open_data(&frame).unwrap().3, marker);
@@ -1016,11 +910,6 @@ async fn secure_sender_health_reset_timer_does_not_revive_a_closed_link() {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-fn skip_unless_privileged() -> bool {
-    (unsafe { libc::geteuid() }) != 0 || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-}
-
-#[cfg(target_os = "linux")]
 fn create_test_tun(name: &str, address: &str) -> crate::platform::TunDevice {
     crate::platform::create_tun(&TunConfig {
         enabled: true,
@@ -1140,7 +1029,7 @@ fn test_receive_context(
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_opens: CircuitOpenManager::default(),
         return_flows: crate::return_path::ReturnFlowTable::default(),
@@ -1161,7 +1050,7 @@ fn test_inbound_dispatch(identity: Arc<SigningKey>) -> InboundDispatch {
         circuit_router: Arc::new(crate::circuit::Router::new(
             "receiver",
             crate::policy::TransitPolicy::new(false, HashMap::new()),
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
         )),
         circuit_dns: CircuitDnsClient::default(),
     }
@@ -1216,10 +1105,9 @@ async fn query_fake_dns(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn single_link_tun_bridge_forwards_filters_and_stops() {
-    if skip_unless_privileged() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     let device = create_test_tun("tncvln1", "10.66.0.1/32");
     let tun_name = device.name().unwrap();
     let overlay_routes = vec!["10.66.0.0/24".parse().unwrap()];
@@ -1384,10 +1272,9 @@ async fn single_link_tun_bridge_forwards_filters_and_stops() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secure_receive_relays_frames_and_reports_unknown_sessions() {
-    if skip_unless_privileged() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     let device = create_test_tun("tncvr2", "10.68.0.1/32");
     let (client_link, server_link, client_endpoint, server_endpoint) = connected_links().await;
     let (relay_client, relay_server, relay_client_endpoint, relay_server_endpoint) =
@@ -1396,17 +1283,10 @@ async fn secure_receive_relays_frames_and_reports_unknown_sessions() {
 
     let relay_circuit = CircuitId([251; 16]);
     let relay_labels = RelayLabelTables::default();
-    let table = Arc::new(std::sync::RwLock::new(LabelTable::default()));
+    let table = Arc::new(parking_lot::RwLock::new(LabelTable::default()));
     let outgoing: crate::link::LinkRef = relay_client.clone();
-    table
-        .write()
-        .unwrap()
-        .install(relay_circuit, outgoing)
-        .unwrap();
-    relay_labels
-        .write()
-        .unwrap()
-        .insert(server_link.instance(), table);
+    table.write().install(relay_circuit, outgoing).unwrap();
+    relay_labels.write().insert(server_link.instance(), table);
 
     let metrics = Arc::new(Observability::new(0));
     let supervisor = DaemonSupervisor::default();
@@ -1502,10 +1382,9 @@ async fn secure_receive_relays_frames_and_reports_unknown_sessions() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
-    if skip_unless_privileged() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     let device = create_test_tun("tncvr2b", "10.67.0.1/32");
     let tun_name = device.name().unwrap();
     let overlay_routes = vec!["10.67.0.0/24".parse().unwrap()];
@@ -1738,10 +1617,9 @@ async fn secure_receive_dns_failures_and_fake_forward_return_tracking() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn secure_router_fallback_gates_and_return_flow_edges() {
-    if skip_unless_privileged() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     let device = create_test_tun("tncvr3", "10.64.0.1/32");
     let tun_name = device.name().unwrap();
     crate::platform::configure_tun_addresses(
@@ -1776,9 +1654,7 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
         link: client_link.clone(),
         circuit_id: CircuitId([circuit; 16]),
         data_key: chacha20poly1305::Key::from([key; 32]),
-        destination_key: identity::generate().verifying_key(),
         healthy: healthy.clone(),
-        mtu: 1200,
         lease_epoch: 1,
         send_gate: send_gate.clone(),
         send_budget: send_budget.clone(),
@@ -2100,10 +1976,9 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
-    if skip_unless_privileged() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
 
     // The upstream answers example.test and mc.test, then closes its port so
     // the dead.test query fails.
@@ -2313,10 +2188,9 @@ async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
-    if skip_unless_privileged() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     // The exit writes packets whose source address belongs to the source-side
     // TUN of this shared namespace; disable reverse-path filtering for the
     // cross-interface test topology.
@@ -2477,9 +2351,7 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         link: client_link.clone(),
         circuit_id,
         data_key,
-        destination_key: identity::generate().verifying_key(),
         healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        mtu: 1280,
         lease_epoch: 1,
         send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1500)),

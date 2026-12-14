@@ -1,11 +1,11 @@
 //! Per-Link physical data-plane workers.
 
+use crate::{carrier, dataplane, physical::PhysicalPayload, task::DaemonSupervisor};
 use std::{collections::HashMap, sync::Arc};
-use tinect::{carrier, dataplane, physical::PhysicalPayload, runtime::DaemonSupervisor};
 
 fn forward_frame(payload: PhysicalPayload) -> Option<Vec<u8>> {
     match payload {
-        PhysicalPayload::Forward(frame) if tinect::fec::is_recovery_probe(&frame) => None,
+        PhysicalPayload::Forward(frame) if crate::fec::is_recovery_probe(&frame) => None,
         PhysicalPayload::Forward(frame) => Some(frame),
         PhysicalPayload::Probe { .. }
         | PhysicalPayload::ProbeAck { .. }
@@ -88,7 +88,7 @@ pub(crate) fn spawn_physical_dispatcher(link: Arc<carrier::Link>, supervisor: Da
 
 pub(crate) fn spawn_relay_worker(
     link: Arc<carrier::Link>,
-    labels: Arc<std::sync::RwLock<tinect::circuit::LabelTable>>,
+    labels: Arc<parking_lot::RwLock<crate::circuit::LabelTable>>,
     identity: Arc<ed25519_dalek::SigningKey>,
     supervisor: DaemonSupervisor,
 ) {
@@ -100,9 +100,9 @@ pub(crate) fn spawn_relay_worker(
         };
         let mut reported_circuit_broken = HashMap::new();
         loop {
-            match tinect::dataplane::relay_once_with_feedback(&mut receiver, &labels).await {
+            match crate::dataplane::relay_once_with_feedback(&mut receiver, &labels).await {
                 Ok(Some(circuit_id)) => {
-                    if tinect::dataplane::should_report_circuit_broken_feedback(
+                    if crate::dataplane::should_report_circuit_broken_feedback(
                         &mut reported_circuit_broken,
                         circuit_id,
                         std::time::Instant::now(),
@@ -114,7 +114,7 @@ pub(crate) fn spawn_relay_worker(
                         let feedback_identity = identity.clone();
                         let feedback_tasks = feedback_supervisor.clone();
                         feedback_tasks.spawn_background(async move {
-                            tinect::dataplane::send_circuit_broken_feedback(
+                            crate::dataplane::send_circuit_broken_feedback(
                                 &feedback_link,
                                 feedback_identity.as_ref(),
                                 circuit_id,
@@ -124,18 +124,18 @@ pub(crate) fn spawn_relay_worker(
                     }
                 }
                 Ok(None) => {}
-                Err(tinect::carrier::CarrierError::DatagramTooLarge { size, limit }) => {
+                Err(crate::carrier::CarrierError::DatagramTooLarge { size, limit }) => {
                     tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, packet_bytes = size, datagram_limit = limit, "relay dropped packet exceeding outgoing QUIC DATAGRAM limit");
                 }
-                Err(tinect::carrier::CarrierError::AdmissionRejected) => {
+                Err(crate::carrier::CarrierError::AdmissionRejected) => {
                     tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, "relay datagram deferred by local priority admission");
                 }
-                Err(tinect::carrier::CarrierError::Protocol(error))
+                Err(crate::carrier::CarrierError::Protocol(error))
                     if error == "unknown circuit label" =>
                 {
                     tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, "discarded packet for unopened circuit");
                 }
-                Err(tinect::carrier::CarrierError::Protocol(error))
+                Err(crate::carrier::CarrierError::Protocol(error))
                     if error.starts_with("invalid forwarded frame:") =>
                 {
                     tracing::debug!(peer_name = %link.peer, peer_identity = %link.peer_identity, error, "discarded malformed opaque forward frame");
@@ -153,6 +153,7 @@ pub(crate) fn spawn_relay_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::LinkHandle;
 
     #[test]
     fn only_forward_payloads_are_published_to_the_relay_queue() {
@@ -161,7 +162,7 @@ mod tests {
             Some(vec![1, 2, 3])
         );
         assert_eq!(
-            forward_frame(PhysicalPayload::Forward(tinect::fec::recovery_probe_frame())),
+            forward_frame(PhysicalPayload::Forward(crate::fec::recovery_probe_frame())),
             None
         );
         for payload in [
@@ -194,9 +195,11 @@ mod tests {
 
     #[tokio::test]
     async fn physical_dispatcher_starts_workers_and_stops_when_the_link_closes() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair_with_fec(
-            tinect::identity::generate(),
-        )
+        let pair = crate::test_support::LinkPairSpec {
+            repair_rate: 100,
+            ..Default::default()
+        }
+        .connect()
         .await;
         let supervisor = DaemonSupervisor::default();
         // The FEC-enabled link owns a capacity monitor and all three FEC
@@ -214,16 +217,16 @@ mod tests {
 
     #[tokio::test]
     async fn relay_worker_returns_when_the_forward_receiver_is_already_claimed() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         assert!(pair.server_link.take_forward_receiver().await.is_some());
         let supervisor = DaemonSupervisor::default();
-        let labels = Arc::new(std::sync::RwLock::new(
-            tinect::circuit::LabelTable::default(),
+        let labels = Arc::new(parking_lot::RwLock::new(
+            crate::circuit::LabelTable::default(),
         ));
         spawn_relay_worker(
             pair.server_link.clone(),
             labels,
-            Arc::new(tinect::identity::generate()),
+            Arc::new(crate::identity::generate()),
             supervisor.clone(),
         );
         supervisor
@@ -232,55 +235,8 @@ mod tests {
             .unwrap();
     }
 
-    struct RecordingLink {
-        sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    }
-
-    impl tinect::link::LinkHandle for RecordingLink {
-        fn peer_name(&self) -> &str {
-            "recording"
-        }
-
-        fn peer_identity(&self) -> &str {
-            "recording-identity"
-        }
-
-        fn instance(&self) -> u64 {
-            1
-        }
-
-        fn is_healthy(&self) -> bool {
-            true
-        }
-
-        fn set_healthy(&self, _healthy: bool) {}
-
-        fn should_log_dataplane_warning(&self) -> bool {
-            true
-        }
-
-        fn is_closed(&self) -> bool {
-            false
-        }
-
-        fn send_forward(&self, frame: &[u8]) -> Result<(), tinect::link::LinkError> {
-            self.sent
-                .lock()
-                .expect("recording link lock")
-                .push(frame.to_vec());
-            Ok(())
-        }
-
-        fn send_control<'a>(
-            &'a self,
-            _message: &'a tinect::control::ControlMessage,
-        ) -> tinect::link::LinkFuture<'a> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    fn encrypted_frame(circuit_id: tinect::circuit::CircuitId) -> Vec<u8> {
-        let mut sender = tinect::crypto::SenderSession::from_key(
+    fn encrypted_frame(circuit_id: crate::circuit::CircuitId) -> Vec<u8> {
+        let mut sender = crate::crypto::SenderSession::from_key(
             circuit_id,
             chacha20poly1305::Key::from([7; 32]),
         );
@@ -289,43 +245,46 @@ mod tests {
 
     #[tokio::test]
     async fn relay_worker_forwards_bound_frames_and_reports_unknown_labels() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         let supervisor = DaemonSupervisor::default();
-        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recording: tinect::link::LinkRef = Arc::new(RecordingLink { sent: sent.clone() });
+        let recording = Arc::new(crate::test_support::TestLink::new(
+            "recording",
+            "recording-identity",
+            1,
+        ));
         assert_eq!(recording.peer_name(), "recording");
         assert_eq!(recording.peer_identity(), "recording-identity");
         assert_eq!(recording.instance(), 1);
         assert!(recording.is_healthy());
         recording
-            .send_control(&tinect::control::ControlMessage::Ping)
+            .send_control(&crate::control::ControlMessage::Ping)
             .await
             .unwrap();
-        let mut labels_table = tinect::circuit::LabelTable::default();
+        let mut labels_table = crate::circuit::LabelTable::default();
         labels_table
-            .install(tinect::circuit::CircuitId([5; 16]), recording)
+            .install(crate::circuit::CircuitId([5; 16]), recording.clone())
             .unwrap();
-        let labels = Arc::new(std::sync::RwLock::new(labels_table));
+        let labels = Arc::new(parking_lot::RwLock::new(labels_table));
         spawn_relay_worker(
             pair.server_link.clone(),
             labels,
-            Arc::new(tinect::identity::generate()),
+            Arc::new(crate::identity::generate()),
             supervisor.clone(),
         );
 
         // A bound label is relayed to the outgoing binding.
         pair.server_link
-            .publish_forward(encrypted_frame(tinect::circuit::CircuitId([5; 16])));
+            .publish_forward(encrypted_frame(crate::circuit::CircuitId([5; 16])));
         // An unknown label triggers circuit-broken feedback but keeps the
         // worker alive.
         pair.server_link
-            .publish_forward(encrypted_frame(tinect::circuit::CircuitId([6; 16])));
+            .publish_forward(encrypted_frame(crate::circuit::CircuitId([6; 16])));
         // A truncated frame is discarded as malformed.
         pair.server_link.publish_forward(vec![0; 15]);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            if sent.lock().expect("recording link lock").len() == 1 {
+            if recording.forwarded().len() == 1 {
                 break;
             }
             assert!(
@@ -342,7 +301,7 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_event_listener_stops_when_the_link_is_dropped() {
-        let pair = crate::daemon::circuit_resolution::tests::link_pair().await;
+        let pair = crate::test_support::link_pair().await;
         let supervisor = DaemonSupervisor::default();
         let opens = dataplane::CircuitOpenManager::default();
         spawn_capacity_event_listener(&pair.server_link, opens, supervisor.clone());

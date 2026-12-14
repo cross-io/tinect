@@ -7,9 +7,10 @@ existing responsibilities into smaller modules connected by explicit interfaces.
 ## Current implementation boundaries
 
 ```text
-main (CLI + startup orchestration)
+main (thin binary entry point)
+  -> cli::run (argument parsing, local management commands)
   -> daemon::application::up
-     -> Runtime + DaemonSupervisor
+     -> daemon::runtime::Runtime + task::DaemonSupervisor
 ├─ daemon::support (time, identity, path, endpoint, and Link-tag helpers)
         ├─ link_lifecycle / control_handler / topology_sync
         │    └─ carrier::Link
@@ -17,7 +18,7 @@ main (CLI + startup orchestration)
         │       ├─ PhysicalSession, PMTU, FEC, priority admission
 │ └─ platform::quicp (only fake-TCP raw socket)
         ├─ circuit_reconciler / path_resolution / route_snapshot
-        │    └─ config,topology,routing,reconcile,circuit
+        │    └─ config,topology,reconcile,circuit
 │ └─ LinkHandle (exposes only the minimal Link capabilities through a trait object)
         ├─ dataplane
         │    ├─ TUN, packet inspection, MSS clamp, route snapshot
@@ -42,8 +43,8 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   and encoding, end-to-end and hop-by-hop encryption, capacity calculations, FEC, send admission,
   and declarative reconciliation primitives. `physical` defines the Physical envelope but opens no
   sockets. `reconcile` owns no runtime tasks.
-- `policy`, `routing`, `topology`: Make policy and path-selection decisions. `policy` and `routing`
-  are mostly pure decision modules. `topology` signs LSAs, checks replay and expiration, calculates
+- `policy`, `topology`: Make policy and path-selection decisions. `policy` is a mostly pure
+  decision module. `topology` signs LSAs, checks replay and expiration, calculates
   capacity, and finds paths subject to constraints. It performs no host network I/O, though it
   currently uses `tokio::sync::Notify` to wake consumers when topology changes. Topology advertises
   node and directed-link costs and user-packet capacity, but not egress prefixes.
@@ -53,7 +54,7 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   instance or identity and to check health before sending control or forwarding messages. The
   daemon and carrier still manage physical Link lifecycles. The source's `CircuitOpenManager`, exit
   session, return-flow table, and Circuit DNS remain separate components assembled by the
-  `runtime::CircuitRuntime` facade.
+  `daemon::runtime::CircuitRuntime` facade.
 - `carrier`: Provides authenticated QUIC Links and a bearer abstraction. `carrier::error` centralizes
   transport errors, while `carrier::Link` adapts the transport to `LinkHandle`. It handles
   Hello/HelloAck, QUIC streams and DATAGRAMs, bare-UDP receive IDs, fake-TCP adaptation,
@@ -76,12 +77,17 @@ no Quinn, raw socket, FEC, or PMTU details are read.
   Ordinary QUIC, FakeIP DNS, and status sockets belong to `carrier`, `fake_ip`, and `status`,
   respectively. Runtime setup does not depend on the `ip` or `nft` commands. Lifecycle hooks are an
   explicit trusted-shell exception.
-- `runtime`, `daemon`: Compose and supervise the application. `Runtime` owns configuration, the DNS
-  resolver, Link registry, topology, status and observation handles, and `CircuitRuntime`.
-  `CircuitRuntime` is a facade; it does not merge internal managers, locks, or packet-processing
-  paths. `DaemonSupervisor` cancels, joins, and enforces shutdown deadlines for top-level tasks.
-  `runtime::TaskGroup` is used only by services with multiple long-lived subtasks; it currently
+- `cli`: The library's only public module. It parses arguments, runs key management,
+  configuration checks, and read-only management-socket queries, and hands `up` to the daemon.
+  `main.rs` only calls `cli::run`.
+- `task`: Low-level task ownership shared by every layer. `DaemonSupervisor` cancels, joins, and
+  enforces shutdown deadlines for top-level tasks.
+  `TaskGroup` is used only by services with multiple long-lived subtasks; it currently
   manages the FakeIP DNS listener. Services that already use a `JoinSet` are not wrapped again.
+- `daemon`: Composes and supervises the application. `daemon::runtime::Runtime` owns
+  configuration, the DNS resolver, Link registry, topology, status and observation handles, and
+  `CircuitRuntime`. `CircuitRuntime` is a facade; it does not merge internal managers, locks, or
+  packet-processing paths.
   `NetworkResources` retains the TUN handle until all workers stop, tracks residual route deletion
   and predecessor-restoration work, and collects detached operation results when the logical worker
   is cancelled. Partial route operations update the shared token before logical reconciliation
@@ -199,9 +205,11 @@ decryption, resource cleanup and ACL drift risks.
 
 What requires convergence is code ownership and interfaces, not protocol semantics:
 
-- The implicit daemon dependency of `main.rs` has been moved to the explicit `daemon::support`.
-  The entry only retains the CLI and startup orchestration to avoid sharing auxiliary logic and
-  reversely relying on the entry module.
+- The library owns the CLI and the daemon; `main.rs` is a thin entry point that calls
+  `cli::run`. Every other module is crate-private, so unused code is reported by the compiler.
+- Unit tests share one `#[cfg(test)]` `test_support` module (minimal config, peer builder,
+  scriptable `LinkHandle` double, loopback Link pair, polling helper, and the privileged
+  network-namespace gate) instead of per-module copies.
 - `circuit::Router`, relay binding and dataplane relay outgoing path have been changed to use
   minimal `Arc<dyn LinkHandle>`; this trait only exposes instance, peer identity/name, health
   status and control/forward sending. `LinkDirectory` is responsible for searching by peer or
@@ -213,8 +221,8 @@ What requires convergence is code ownership and interfaces, not protocol semanti
   state. You can let the core `TopologyDb`/`CircuitModel` only return state changes and put
   notifications, timers and workers into the runtime; in this way, testing and future offline
   tools no longer depend on Tokio, but the existing event-driven semantics are not changed.
-- `carrier/error.rs`, `dataplane/relay.rs`, `runtime/task_group.rs`,
-  `runtime/circuit_runtime.rs`, and `daemon/support.rs` have extracted responsibilities with low
+- `carrier/error.rs`, `dataplane/relay.rs`, `task/group.rs`,
+  `daemon/runtime/circuit_runtime.rs`, and `daemon/support.rs` have extracted responsibilities with low
   coupling. Carrier handshake, FEC, and PMTU code, along with the Linux/macOS platform code, remain
   grouped around their physical responsibilities. They should not be split into a shared facade
   solely to increase the file count. Further refactoring should follow ownership and testing
@@ -230,7 +238,7 @@ Ultimately four logical layers and an explicit privileged adaptation layer remai
 ```text
 core model
   config / route_sets / identity / crypto / wire / physical / mtu / fec
-  policy / routing / topology-db / circuit-model / reconcile
+  policy / topology-db / circuit-model / reconcile
 
 transport
   carrier / underlay / quicp / LinkHandle adapter

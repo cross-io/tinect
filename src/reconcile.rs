@@ -40,13 +40,6 @@ impl CapacityVector {
         })
     }
 
-    pub fn generation_for(&self, from: &str, to: &str) -> Option<u64> {
-        self.edges
-            .iter()
-            .find(|edge| edge.from == from && edge.to == to)
-            .map(|edge| edge.generation)
-    }
-
     pub fn matches_path(&self, path: &[String]) -> bool {
         self.edges.len() == path.len().saturating_sub(1)
             && self
@@ -122,15 +115,6 @@ pub enum Availability {
     HardRevoked { generation: u64, reason: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReconcileState {
-    NoActive,
-    Opening,
-    Stable,
-    Preparing,
-    Degraded,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesiredResolution {
     pub generation: u64,
@@ -145,49 +129,9 @@ impl DesiredResolution {
         self.path.as_ref().map(ResolvedPath::identity)
     }
 
+    #[cfg(test)]
     pub fn is_ready(&self) -> bool {
         matches!(self.availability, Availability::Ready)
-    }
-}
-
-pub fn next_state(
-    active_identity: Option<&CircuitIdentity>,
-    desired: &DesiredResolution,
-    active_proof_valid: bool,
-) -> ReconcileState {
-    let Some(active_identity) = active_identity else {
-        return if desired.is_ready() && desired.path.is_some() {
-            ReconcileState::Opening
-        } else {
-            ReconcileState::NoActive
-        };
-    };
-    if matches!(desired.availability, Availability::HardRevoked { .. }) {
-        return ReconcileState::NoActive;
-    }
-    if desired.identity().as_ref() == Some(active_identity) {
-        return match desired.availability {
-            Availability::Ready => ReconcileState::Stable,
-            Availability::ProofStale { .. } | Availability::TemporarilyUnavailable { .. } => {
-                if active_proof_valid {
-                    ReconcileState::Degraded
-                } else {
-                    ReconcileState::NoActive
-                }
-            }
-            Availability::HardRevoked { .. } => ReconcileState::NoActive,
-        };
-    }
-    match desired.availability {
-        Availability::Ready if desired.path.is_some() => ReconcileState::Preparing,
-        Availability::ProofStale { .. } | Availability::TemporarilyUnavailable { .. } => {
-            if active_proof_valid {
-                ReconcileState::Degraded
-            } else {
-                ReconcileState::NoActive
-            }
-        }
-        Availability::Ready | Availability::HardRevoked { .. } => ReconcileState::NoActive,
     }
 }
 
@@ -235,65 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_states_keep_capacity_changes_outside_identity_transitions() {
-        let path = ResolvedPath {
-            destination: "exit".into(),
-            ordered_path: vec!["source".into(), "exit".into()],
-            first_hop_link_instance: 1,
-            candidate_rank: 0,
-            verified_inner_mtu: 1200,
-            capacity_vector: CapacityVector::default(),
-            proof_valid_until: 100,
-        };
-        let resolution = DesiredResolution {
-            generation: 1,
-            config_generation: 1,
-            path: Some(path.clone()),
-            availability: Availability::Ready,
-            resolved_at: SystemTime::now(),
-        };
-        assert_eq!(
-            next_state(Some(&path.identity()), &resolution, true),
-            ReconcileState::Stable
-        );
-        let mut capacity_only = resolution.clone();
-        capacity_only.generation = 2;
-        capacity_only.path.as_mut().unwrap().verified_inner_mtu = 1400;
-        assert_eq!(
-            next_state(Some(&path.identity()), &capacity_only, true),
-            ReconcileState::Stable
-        );
-    }
-
-    #[test]
-    fn proof_stale_degrades_only_while_the_active_proof_is_valid() {
-        let path = ResolvedPath {
-            destination: "exit".into(),
-            ordered_path: vec!["source".into(), "relay".into(), "exit".into()],
-            first_hop_link_instance: 9,
-            candidate_rank: 0,
-            verified_inner_mtu: 1200,
-            capacity_vector: CapacityVector::default(),
-            proof_valid_until: 100,
-        };
-        let desired = DesiredResolution {
-            generation: 2,
-            config_generation: 1,
-            path: Some(path.clone()),
-            availability: Availability::ProofStale { valid_until: 100 },
-            resolved_at: SystemTime::now(),
-        };
-        assert_eq!(
-            next_state(Some(&path.identity()), &desired, true),
-            ReconcileState::Degraded
-        );
-        assert_eq!(
-            next_state(Some(&path.identity()), &desired, false),
-            ReconcileState::NoActive
-        );
-    }
-
-    #[test]
     fn capacity_vector_rejects_older_generation_and_equal_generation_conflict() {
         let current = CapacityVector {
             edges: vec![CapacityEdge {
@@ -337,7 +222,6 @@ mod tests {
     fn capacity_and_state_helpers_cover_empty_partial_and_changed_paths() {
         let empty = CapacityVector::default();
         assert_eq!(empty.capacity(), None);
-        assert_eq!(empty.generation_for("a", "b"), None);
         assert!(empty.matches_path(&["a".into()]));
         let edge = CapacityEdge {
             from: "a".into(),
@@ -349,7 +233,6 @@ mod tests {
             edges: vec![edge.clone()],
         };
         assert_eq!(current.capacity(), Some(1200));
-        assert_eq!(current.generation_for("a", "b"), Some(1));
         assert!(!current.matches_path(&["a".into(), "c".into()]));
         assert!(empty.accepts_update(&current));
         assert!(current.accepts_update(&current));
@@ -380,56 +263,16 @@ mod tests {
             resolved_at: SystemTime::now(),
         };
         assert!(ready.is_ready());
-        assert_eq!(ready.identity(), Some(identity.clone()));
-        assert_eq!(next_state(None, &ready, false), ReconcileState::Opening);
+        assert_eq!(ready.identity(), Some(identity));
         let temporary = DesiredResolution {
             path: None,
             availability: Availability::TemporarilyUnavailable {
                 reason: "no topology".into(),
                 retry_at: 9,
             },
-            ..ready.clone()
+            ..ready
         };
         assert!(!temporary.is_ready());
         assert_eq!(temporary.identity(), None);
-        assert_eq!(
-            next_state(None, &temporary, false),
-            ReconcileState::NoActive
-        );
-        assert_eq!(
-            next_state(
-                Some(&identity),
-                &DesiredResolution {
-                    path: None,
-                    availability: Availability::HardRevoked {
-                        generation: 2,
-                        reason: "closed".into(),
-                    },
-                    ..ready.clone()
-                },
-                true,
-            ),
-            ReconcileState::NoActive
-        );
-        let changed = CircuitIdentity {
-            first_hop_link_instance: 2,
-            ..identity.clone()
-        };
-        assert_eq!(
-            next_state(Some(&changed), &ready, true),
-            ReconcileState::Preparing
-        );
-        let changed_stale = DesiredResolution {
-            availability: Availability::ProofStale { valid_until: 5 },
-            ..ready
-        };
-        assert_eq!(
-            next_state(Some(&changed), &changed_stale, true),
-            ReconcileState::Degraded
-        );
-        assert_eq!(
-            next_state(Some(&changed), &changed_stale, false),
-            ReconcileState::NoActive
-        );
     }
 }

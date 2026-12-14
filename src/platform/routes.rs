@@ -38,12 +38,10 @@ pub struct UnderlayRouteOwnership {
 }
 
 impl UnderlayRouteOwnership {
-    #[doc(hidden)]
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty()
     }
 
-    #[doc(hidden)]
     pub fn extend(&mut self, other: Self) {
         for route in other.routes {
             if !self.routes.contains(&route) {
@@ -114,19 +112,17 @@ impl OverlayRouteOwnership {
         }
     }
 
-    #[doc(hidden)]
     pub fn prefixes(&self) -> &[IpNet] {
         &self.prefixes
     }
 
-    #[doc(hidden)]
+    #[cfg(any(not(target_os = "linux"), test))]
     pub fn owns_prefix(&self, prefix: &IpNet) -> bool {
         self.prefixes.contains(prefix)
     }
 
     /// Whether the kernel still needs Tinect's route removed. Restoration-only
     /// debt is not an active route and must be cleaned before reinstalling.
-    #[doc(hidden)]
     pub fn needs_tun_delete(&self, prefix: &IpNet) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -141,12 +137,10 @@ impl OverlayRouteOwnership {
     /// A failed installation can leave routes that were never committed to
     /// the active route set. Retry their cleanup before reinstalling them, so
     /// the fresh snapshot cannot mistake our own route for an administrator's.
-    #[doc(hidden)]
     pub fn has_uncommitted(&self, active: &std::collections::HashSet<IpNet>) -> bool {
         self.prefixes.iter().any(|prefix| !active.contains(prefix))
     }
 
-    #[doc(hidden)]
     pub fn take_uncommitted(&mut self, active: &std::collections::HashSet<IpNet>) -> Self {
         let pending = self
             .prefixes
@@ -445,6 +439,7 @@ pub async fn cleanup_owned_overlay_routes(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 pub async fn cleanup_overlay_routes(
     tun_name: &str,
     ownership: &OverlayRouteOwnership,
@@ -478,7 +473,6 @@ impl RouteOperation {
     }
 }
 
-#[doc(hidden)]
 pub fn spawn_route_install(
     tun_name: &str,
     prefixes: &[IpNet],
@@ -496,7 +490,6 @@ pub fn spawn_route_install(
     RouteOperation(receiver)
 }
 
-#[doc(hidden)]
 pub fn spawn_route_cleanup(tun_name: &str, ownership: OverlayRouteOwnership) -> RouteOperation {
     let tun_name = tun_name.to_owned();
     let (sender, receiver) = tokio::sync::watch::channel(None);

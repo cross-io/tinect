@@ -16,7 +16,7 @@ pub fn network_plan(
     if !tun.enabled {
         return Ok(Vec::new());
     }
-    if require_root && unsafe { geteuid() } != 0 {
+    if require_root && super::effective_uid() != 0 {
         return Err(PlatformError::Permission);
     }
     let mut plan = Vec::new();
@@ -102,24 +102,6 @@ pub fn network_plan(
     Ok(plan)
 }
 
-pub fn run_plan(plan: &[Vec<String>]) -> Result<(), PlatformError> {
-    for args in plan {
-        let Some((bin, rest)) = args.split_first() else {
-            return Err(PlatformError::Command(
-                "network plan contains an empty command".into(),
-            ));
-        };
-        let status = Command::new(bin)
-            .args(rest)
-            .status()
-            .map_err(|error| PlatformError::Command(error.to_string()))?;
-        if !status.success() {
-            return Err(PlatformError::Command(args.join(" ")));
-        }
-    }
-    Ok(())
-}
-
 /// Runs configured lifecycle hooks in order. Their side effects remain owned
 /// by the operator; failures are collected so cleanup commands all run.
 pub fn run_lifecycle_hooks(
@@ -147,19 +129,6 @@ pub fn run_lifecycle_hooks(
             failures.join("; ")
         )))
     }
-}
-
-#[cfg(unix)]
-unsafe fn geteuid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() }
-}
-
-#[cfg(not(unix))]
-unsafe fn geteuid() -> u32 {
-    1
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

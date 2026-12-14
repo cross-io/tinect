@@ -88,95 +88,26 @@ pub trait LinkDirectory: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct FakeLink {
-        peer: String,
-        identity: String,
-        instance: u64,
-        healthy: AtomicBool,
-        fail_forward: AtomicBool,
-        fail_control: AtomicBool,
-    }
-
-    impl FakeLink {
-        fn new(instance: u64) -> Self {
-            Self {
-                peer: "relay".into(),
-                identity: "relay-identity".into(),
-                instance,
-                healthy: AtomicBool::new(true),
-                fail_forward: AtomicBool::new(false),
-                fail_control: AtomicBool::new(false),
-            }
-        }
-    }
-
-    impl LinkHandle for FakeLink {
-        fn peer_name(&self) -> &str {
-            &self.peer
-        }
-
-        fn peer_identity(&self) -> &str {
-            &self.identity
-        }
-
-        fn instance(&self) -> u64 {
-            self.instance
-        }
-
-        fn is_healthy(&self) -> bool {
-            self.healthy.load(Ordering::Acquire)
-        }
-
-        fn set_healthy(&self, healthy: bool) {
-            self.healthy.store(healthy, Ordering::Release);
-        }
-
-        fn should_log_dataplane_warning(&self) -> bool {
-            true
-        }
-
-        fn is_closed(&self) -> bool {
-            false
-        }
-
-        fn send_forward(&self, _frame: &[u8]) -> Result<(), LinkError> {
-            if self.fail_forward.load(Ordering::Acquire) {
-                Err(LinkError::AdmissionRejected)
-            } else {
-                Ok(())
-            }
-        }
-
-        fn send_control<'a>(&'a self, _message: &'a ControlMessage) -> LinkFuture<'a> {
-            let result = if self.fail_control.load(Ordering::Acquire) {
-                Err(LinkError::ControlStreamTimeout)
-            } else {
-                Ok(())
-            };
-            Box::pin(async move { result })
-        }
-    }
+    use crate::test_support::TestLink;
 
     #[tokio::test]
     async fn fake_handle_exposes_only_small_link_capabilities() {
-        let link = FakeLink::new(7);
+        let link = TestLink::new("relay", "relay-identity", 7)
+            .with_forward_outcomes([Ok(()), Err(LinkError::AdmissionRejected)])
+            .with_control_outcomes([Ok(()), Err(LinkError::ControlStreamTimeout)]);
         let ping = ControlMessage::Ping;
         assert_eq!(link.peer_name(), "relay");
         assert_eq!(link.peer_identity(), "relay-identity");
         assert_eq!(link.instance(), 7);
         assert!(link.is_healthy());
         assert!(link.send_forward(&[1, 2, 3]).is_ok());
-        link.fail_forward.store(true, Ordering::Release);
         assert_eq!(link.send_forward(&[]), Err(LinkError::AdmissionRejected));
         link.send_control(&ping).await.unwrap();
-        link.fail_control.store(true, Ordering::Release);
         assert_eq!(
             link.send_control(&ping).await,
             Err(LinkError::ControlStreamTimeout)
         );
-        link.healthy.store(false, Ordering::Release);
+        link.set_healthy(false);
         assert!(!link.is_healthy());
     }
 }

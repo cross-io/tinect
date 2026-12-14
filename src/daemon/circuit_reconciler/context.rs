@@ -8,7 +8,7 @@ pub(crate) struct CircuitReconcileContext {
     pub(crate) state: SharedDaemonState,
     pub(crate) circuit_opens: dataplane::CircuitOpenManager,
     pub(crate) sessions: dataplane::SessionManager,
-    pub(crate) return_flows: tinect::return_path::ReturnFlowTable,
+    pub(crate) return_flows: crate::return_path::ReturnFlowTable,
     pub(crate) circuit_dns: dataplane::CircuitDnsClient,
     pub(crate) supervisor: DaemonSupervisor,
     pub(crate) source_key: Arc<ed25519_dalek::SigningKey>,

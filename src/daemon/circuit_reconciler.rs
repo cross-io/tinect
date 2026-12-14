@@ -10,19 +10,20 @@ use super::control_handler::{
 };
 use super::link_helpers::reconnect_jitter_seed;
 use super::support::{display_path, observable_name, unix_now, wire_identity};
+use crate::{
+    config::Config,
+    control::ControlMessage,
+    daemon::runtime::{LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
+    dataplane, identity,
+    status::{DaemonState, MigrationState},
+    task::DaemonSupervisor,
+};
 use anyhow::{Context, Result};
 use getrandom::{SysRng, rand_core::UnwrapErr};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
     time::Instant,
-};
-use tinect::{
-    config::Config,
-    control::ControlMessage,
-    dataplane, identity,
-    runtime::{DaemonSupervisor, LinkRegistry, Runtime, SharedDaemonState, SharedTopology},
-    status::{DaemonState, MigrationState},
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -55,7 +56,6 @@ pub(crate) async fn start(
                 let current_links: HashSet<String> = context
                     .links
                     .lock()
-                    .expect("link registry lock")
                     .keys()
                     .cloned()
                     .collect();
@@ -133,7 +133,7 @@ pub(crate) async fn open_configured_circuits(context: &CircuitReconcileContext) 
             .await;
             continue;
         }
-        let active_identity = tinect::reconcile::CircuitIdentity {
+        let active_identity = crate::reconcile::CircuitIdentity {
             destination: destination.clone(),
             ordered_path: active.path.clone(),
             first_hop_link_instance: active.link_instance,

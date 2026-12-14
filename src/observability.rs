@@ -1,12 +1,10 @@
 //! Bounded, local-only observability primitives for the data plane.
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
     hash::{Hash, Hasher},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -134,18 +132,14 @@ impl Observability {
         );
     }
     pub fn circuit_tx(&self, circuit: &str, bytes: usize) {
-        let mut all = self.circuits[shard_for(circuit)]
-            .lock()
-            .expect("circuit metrics lock");
+        let mut all = self.circuits[shard_for(circuit)].lock();
         update_traffic_counter(&mut all, circuit, |counter| {
             counter.tx_packets += 1;
             counter.tx_bytes += bytes as u64;
         });
     }
     pub fn circuit_rx(&self, circuit: &str, bytes: usize) {
-        let mut all = self.circuits[shard_for(circuit)]
-            .lock()
-            .expect("circuit metrics lock");
+        let mut all = self.circuits[shard_for(circuit)].lock();
         update_traffic_counter(&mut all, circuit, |counter| {
             counter.rx_packets += 1;
             counter.rx_bytes += bytes as u64;
@@ -153,9 +147,7 @@ impl Observability {
     }
     pub fn reject(&self, reason: impl AsRef<str>) {
         let reason = reason.as_ref();
-        let mut all = self.acl_rejections[shard_for(reason)]
-            .lock()
-            .expect("ACL metrics lock");
+        let mut all = self.acl_rejections[shard_for(reason)].lock();
         if let Some(count) = all.get_mut(reason) {
             *count += 1;
         } else {
@@ -169,7 +161,7 @@ impl Observability {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let mut packets = self.packets.lock().expect("pcap lock");
+        let mut packets = self.packets.lock();
         if packets.len() == self.packet_limit {
             packets.pop_front();
         }
@@ -182,7 +174,7 @@ impl Observability {
     pub fn snapshot(&self) -> Snapshot {
         let mut circuits = BTreeMap::new();
         for shard in &self.circuits {
-            for (circuit, counter) in shard.lock().expect("circuit metrics lock").iter() {
+            for (circuit, counter) in shard.lock().iter() {
                 let merged: &mut TrafficCounters = circuits.entry(circuit.clone()).or_default();
                 merged.tx_packets += counter.tx_packets;
                 merged.tx_bytes += counter.tx_bytes;
@@ -192,7 +184,7 @@ impl Observability {
         }
         let mut acl_rejections = BTreeMap::new();
         for shard in &self.acl_rejections {
-            for (reason, count) in shard.lock().expect("ACL metrics lock").iter() {
+            for (reason, count) in shard.lock().iter() {
                 let merged: &mut u64 = acl_rejections.entry(reason.clone()).or_default();
                 *merged += *count;
             }
@@ -218,7 +210,7 @@ impl Observability {
     /// PCAP v2.4, little endian, DLT_RAW (101): each record begins with an IP
     /// header and can be opened directly by Wireshark or tcpdump.
     pub fn pcap(&self) -> Vec<u8> {
-        let packets = self.packets.lock().expect("pcap lock");
+        let packets = self.packets.lock();
         let mut output =
             Vec::with_capacity(24 + packets.iter().map(|p| 16 + p.bytes.len()).sum::<usize>());
         output.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());

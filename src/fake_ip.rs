@@ -5,7 +5,7 @@ use crate::{
     observability::Observability,
     packet::{Direction, TransportIds},
     route_sets::{RouteSetRegistry, SetId},
-    runtime::TaskGroup,
+    task::TaskGroup,
 };
 use anyhow::{Context, Result, anyhow};
 use hickory_proto::{
@@ -15,12 +15,12 @@ use hickory_proto::{
         rdata::{A, AAAA},
     },
 };
-use ipnet::IpNet;
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -57,7 +57,6 @@ impl InflightQuery {
     fn register(queries: &InflightDns, key: DnsQueryKey) -> Self {
         let lock = queries
             .lock()
-            .expect("FakeIP in-flight query lock")
             .entry(key.clone())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone();
@@ -75,7 +74,7 @@ impl InflightQuery {
 
 impl Drop for InflightQuery {
     fn drop(&mut self) {
-        let mut queries = self.queries.lock().expect("FakeIP in-flight query lock");
+        let mut queries = self.queries.lock();
         if queries
             .get(&self.key)
             .is_some_and(|lock| Arc::ptr_eq(lock, &self.lock))
@@ -103,6 +102,7 @@ pub fn fake_ip_envelope_len(fake_destination: IpAddr) -> usize {
 ///
 /// The TUN MTU is shared by ordinary and FakeIP traffic, so a node with
 /// domain routes must reserve the largest enabled address form globally.
+#[cfg(any(target_os = "linux", test))]
 pub fn max_fake_ip_envelope_len(disable_ipv6: bool) -> usize {
     if disable_ipv6 {
         fake_ip_envelope_len(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
@@ -300,7 +300,7 @@ impl FakeIpRuntime {
     }
 
     pub fn install_overlay_dns(&self, sender: mpsc::Sender<OverlayDnsRequest>) {
-        *self.overlay_dns.lock().expect("FakeIP overlay DNS lock") = Some(sender);
+        *self.overlay_dns.lock() = Some(sender);
     }
 
     pub fn matches_domain(&self, domain: &str) -> bool {
@@ -312,7 +312,7 @@ impl FakeIpRuntime {
     }
 
     pub fn route_hint_for_fake(&self, address: IpAddr) -> Option<FakeRouteHint> {
-        let mut state = self.state.lock().expect("FakeIP state lock");
+        let mut state = self.state.lock();
         let now = Instant::now();
         let mapping = state.mappings.get_mut(&address)?;
         if mapping.expires <= now {
@@ -325,7 +325,8 @@ impl FakeIpRuntime {
         })
     }
 
-    pub fn fake_prefixes(&self) -> Vec<IpNet> {
+    #[cfg(any(target_os = "linux", test))]
+    pub fn fake_prefixes(&self) -> Vec<ipnet::IpNet> {
         let mut result = vec![self.config.ipv4_pool];
         if !self.config.disable_ipv6 {
             result.push(self.config.ipv6_pool);
@@ -333,13 +334,9 @@ impl FakeIpRuntime {
         result
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn max_envelope_len(&self) -> usize {
         max_fake_ip_envelope_len(self.config.disable_ipv6)
-    }
-
-    pub fn is_fake_destination(&self, packet: &[u8]) -> bool {
-        packet_addresses(packet)
-            .is_some_and(|(_, destination)| self.contains_fake_address(destination))
     }
 
     pub fn contains_fake_address(&self, address: IpAddr) -> bool {
@@ -373,7 +370,7 @@ impl FakeIpRuntime {
             return false;
         };
         let now = Instant::now();
-        let mut state = self.state.lock().expect("FakeIP state lock");
+        let mut state = self.state.lock();
         let force_prune = state.source_flows.len() >= self.config.max_entries;
         prune_if_due(&mut state, now, force_prune);
         let Some(mapping) = state.mappings.get_mut(&fake) else {
@@ -503,7 +500,7 @@ impl FakeIpRuntime {
             return false;
         };
         let now = Instant::now();
-        let mut state = self.state.lock().expect("FakeIP state lock");
+        let mut state = self.state.lock();
         prune_if_due(&mut state, now, false);
         let wire = WireFlowKey {
             real_destination: real_source,
@@ -824,7 +821,7 @@ impl FakeIpRuntime {
         preferred_route: Option<RoutePreference>,
     ) -> Option<IpAddr> {
         let now = Instant::now();
-        let mut state = self.state.lock().expect("FakeIP state lock");
+        let mut state = self.state.lock();
         let force_prune = state.mappings.len() >= self.config.max_entries;
         prune_if_due(&mut state, now, force_prune);
         let key = (domain.to_owned(), ipv6);
@@ -897,7 +894,6 @@ impl FakeIpRuntime {
         let sender = self
             .overlay_dns
             .lock()
-            .expect("FakeIP overlay DNS lock")
             .clone()
             .ok_or_else(|| anyhow!("FakeIP overlay DNS resolver is not ready"))?;
         let (response_tx, response_rx) = oneshot::channel();
@@ -928,7 +924,7 @@ impl FakeIpRuntime {
         key: &DnsQueryKey,
         request_id: u16,
     ) -> Option<(Message, Option<RoutePreference>)> {
-        let mut state = self.state.lock().expect("FakeIP state lock");
+        let mut state = self.state.lock();
         let cached = state.dns_cache.get(key)?;
         if cached.expires <= Instant::now() {
             state.dns_cache.remove(key);
@@ -958,7 +954,7 @@ impl FakeIpRuntime {
                 self.config.max_cache_ttl_secs,
             );
         let now = Instant::now();
-        let mut state = self.state.lock().expect("FakeIP state lock");
+        let mut state = self.state.lock();
         let new_entry = !state.dns_cache.contains_key(&key);
         if new_entry && state.dns_cache.len() >= self.config.max_entries {
             state.dns_cache.retain(|_, cached| cached.expires > now);
@@ -1257,11 +1253,11 @@ mod tests {
         tokio::task::yield_now().await;
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
-        assert_eq!(queries.lock().unwrap().len(), 1);
+        assert_eq!(queries.lock().len(), 1);
 
         drop(first_guard);
         drop(first);
-        assert!(queries.lock().unwrap().is_empty());
+        assert!(queries.lock().is_empty());
     }
 
     #[tokio::test]
@@ -1714,7 +1710,6 @@ mod tests {
         runtime
             .state
             .lock()
-            .unwrap()
             .source_flows
             .get_mut(&key)
             .unwrap()
@@ -1728,21 +1723,13 @@ mod tests {
         runtime
             .state
             .lock()
-            .unwrap()
             .mappings
             .get_mut(&fake)
             .unwrap()
             .real
             .clear();
         assert!(!runtime.translate_outbound(&mut empty_real));
-        runtime
-            .state
-            .lock()
-            .unwrap()
-            .mappings
-            .get_mut(&fake)
-            .unwrap()
-            .real = vec![real];
+        runtime.state.lock().mappings.get_mut(&fake).unwrap().real = vec![real];
 
         let mut wrong_family = vec![0_u8; 48];
         wrong_family[0] = 0x60;
@@ -1774,7 +1761,6 @@ mod tests {
         runtime
             .state
             .lock()
-            .unwrap()
             .mappings
             .get_mut(&fake)
             .unwrap()
@@ -1785,7 +1771,6 @@ mod tests {
         runtime
             .state
             .lock()
-            .unwrap()
             .mappings
             .get_mut(&fake)
             .unwrap()
@@ -1801,14 +1786,8 @@ mod tests {
         let mut no_source_packet = udp_packet([10, 0, 0, 1], [198, 18, 0, 20], 40_002);
         assert!(!no_source_runtime.translate_outbound(&mut no_source_packet));
 
-        runtime
-            .state
-            .lock()
-            .unwrap()
-            .mappings
-            .get_mut(&fake)
-            .unwrap()
-            .real = vec!["2001:db8::20".parse().unwrap()];
+        runtime.state.lock().mappings.get_mut(&fake).unwrap().real =
+            vec!["2001:db8::20".parse().unwrap()];
         let mut family_mismatch = udp_packet([10, 0, 0, 1], [198, 18, 0, 20], 40_003);
         assert!(!runtime.translate_outbound(&mut family_mismatch));
 
@@ -1829,7 +1808,6 @@ mod tests {
         flow_runtime
             .state
             .lock()
-            .unwrap()
             .source_flows
             .values_mut()
             .next()
@@ -1851,7 +1829,6 @@ mod tests {
         cache_runtime
             .state
             .lock()
-            .unwrap()
             .dns_cache
             .get_mut(&("other.test".into(), 1))
             .unwrap()
@@ -2109,7 +2086,7 @@ mod tests {
         let runtime = runtime();
         let fake: IpAddr = "198.18.0.9".parse().unwrap();
         let real: IpAddr = "192.0.2.9".parse().unwrap();
-        runtime.state.lock().unwrap().mappings.insert(
+        runtime.state.lock().mappings.insert(
             fake,
             Mapping {
                 domain: "target.test".into(),
@@ -2184,7 +2161,7 @@ mod tests {
     }
 
     fn install_mapping(runtime: &FakeIpRuntime, fake: IpAddr, real: IpAddr) {
-        runtime.state.lock().unwrap().mappings.insert(
+        runtime.state.lock().mappings.insert(
             fake,
             Mapping {
                 domain: "target.test".into(),
@@ -2338,14 +2315,6 @@ mod tests {
         assert_eq!(v6_runtime.fake_prefixes().len(), 2);
         assert_eq!(v6_runtime.max_envelope_len(), 18);
         assert!(v6_runtime.contains_fake_address("fd74:696e:6563:7400::9".parse().unwrap()));
-        let mut packet = vec![0u8; 24];
-        packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&24u16.to_be_bytes());
-        packet[9] = 17;
-        packet[12..16].copy_from_slice(&[10, 64, 0, 1]);
-        packet[16..20].copy_from_slice(&[198, 18, 0, 9]);
-        assert!(v6_runtime.is_fake_destination(&packet));
-        assert!(!v6_runtime.is_fake_destination(&[0, 1, 2]));
 
         let v4_only = runtime();
         assert_eq!(
@@ -2360,7 +2329,7 @@ mod tests {
     fn route_hint_for_expired_mapping_is_none() {
         let runtime = runtime();
         let fake: IpAddr = "198.18.0.7".parse().unwrap();
-        runtime.state.lock().unwrap().mappings.insert(
+        runtime.state.lock().mappings.insert(
             fake,
             Mapping {
                 domain: "expired.test".into(),
@@ -2443,7 +2412,7 @@ mod tests {
         let mut outbound = udp_packet([10, 0, 0, 8], [198, 18, 0, 15], 40_004);
         assert!(runtime.translate_outbound(&mut outbound));
         {
-            let mut state = runtime.state.lock().unwrap();
+            let mut state = runtime.state.lock();
             let source_key = *state.wire_flows.values().next().unwrap();
             let flow = state.source_flows.get_mut(&source_key).unwrap();
             flow.expires = Instant::now() - Duration::from_secs(1);
@@ -2496,7 +2465,7 @@ mod tests {
     fn route_hint_for_live_mapping_refreshes_expiry() {
         let runtime = runtime();
         let fake: IpAddr = "198.18.0.8".parse().unwrap();
-        runtime.state.lock().unwrap().mappings.insert(
+        runtime.state.lock().mappings.insert(
             fake,
             Mapping {
                 domain: "live.test".into(),
@@ -2523,7 +2492,7 @@ mod tests {
         assert!(runtime.translate_outbound(&mut outbound));
         // Drop the source-flow record while keeping the wire-flow lookup.
         {
-            let mut state = runtime.state.lock().unwrap();
+            let mut state = runtime.state.lock();
             let source_key = *state.wire_flows.values().next().unwrap();
             state.source_flows.remove(&source_key);
         }
@@ -2961,7 +2930,7 @@ mod tests {
         let response =
             Message::from_vec(&runtime.answer(&query.to_vec().unwrap()).await.unwrap()).unwrap();
         assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
-        assert!(runtime.state.lock().unwrap().mappings.is_empty());
+        assert!(runtime.state.lock().mappings.is_empty());
 
         // A matched ANY query is answered with NODATA locally.
         let mut query = Message::query();
@@ -2983,7 +2952,7 @@ mod tests {
         let response =
             Message::from_vec(&runtime.answer(&query.to_vec().unwrap()).await.unwrap()).unwrap();
         assert!(matches!(&response.answers[0].data, RData::A(_)));
-        assert!(runtime.state.lock().unwrap().mappings.is_empty());
+        assert!(runtime.state.lock().mappings.is_empty());
 
         // An exhausted FakeIP pool fails closed with SERVFAIL.
         let mut exhausted = FakeIpRuntime::new(
@@ -3042,7 +3011,6 @@ mod tests {
         runtime
             .state
             .lock()
-            .unwrap()
             .dns_cache
             .get_mut(&("old.test".into(), 1))
             .unwrap()
@@ -3074,7 +3042,7 @@ mod tests {
         // Occupy the first candidate the allocator will probe so the scan has
         // to skip it. Pin the prune clock so the orphan entry survives.
         {
-            let mut state = runtime.state.lock().unwrap();
+            let mut state = runtime.state.lock();
             state.wire_flows.insert(
                 WireFlowKey {
                     real_destination: real,
@@ -3137,7 +3105,7 @@ mod tests {
         assert!(runtime.translate_outbound(&mut first));
 
         {
-            let mut state = runtime.state.lock().unwrap();
+            let mut state = runtime.state.lock();
             let wire_source: IpAddr = "10.64.0.1".parse().unwrap();
             let orphan = SourceFlowKey {
                 source: "10.9.9.9".parse().unwrap(),

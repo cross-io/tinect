@@ -15,14 +15,14 @@ pub(crate) async fn open_configured_circuit(
     let mut opened = false;
     let mut retry_attempt = 0u32;
     let mut candidate_failures =
-        HashMap::<tinect::reconcile::CircuitIdentity, CandidateFailure>::new();
+        HashMap::<crate::reconcile::CircuitIdentity, CandidateFailure>::new();
     let mut last_topology_generation = None;
     // A topology Delta can be accepted without changing the selected path.
     // Keep a non-retryable rejection's deadline across those notifications;
     // otherwise every advertisement turns an exponential backoff into a
     // tight OPEN/logging loop. A changed identity still retries immediately.
     let mut nonretryable_rejection =
-        None::<(tinect::reconcile::CircuitIdentity, std::time::Instant)>;
+        None::<(crate::reconcile::CircuitIdentity, std::time::Instant)>;
     // Preserve the long lease across transient control-plane failures, but
     // keep the source-side failure mode bounded when every Renew/feedback is
     // lost and no authenticated DATA refresh can prove the circuit alive.
@@ -169,16 +169,15 @@ pub(crate) async fn open_configured_circuit(
             // the conservative startup capacity into the circuit ceiling
             // would permanently strand the active route at that value.
             let path_inner_mtu = c.tun.mtu;
-            let shared =
-                ephemeral.diffie_hellman(&tinect::crypto::public_x25519(&destination_key)?);
-            let data_key = tinect::crypto::derive_key(
+            let shared = ephemeral.diffie_hellman(&crate::crypto::public_x25519(&destination_key)?);
+            let data_key = crate::crypto::derive_key(
                 shared.as_bytes(),
                 &key.verifying_key(),
                 &destination_key,
                 circuit_id,
                 &ephemeral_public_key,
             );
-            let request = tinect::circuit::OpenRequest::new(
+            let request = crate::circuit::OpenRequest::new(
                 identity::node_id(&key.verifying_key()),
                 &key,
                 wire_identity(c, destination).expect("configured destination"),
@@ -190,7 +189,7 @@ pub(crate) async fn open_configured_circuit(
                 .begin_attempt_with_capacity(dataplane::OpenAttemptInput {
                     destination: destination.to_owned(),
                     circuit_id: request.circuit_id,
-                    identity: tinect::reconcile::CircuitIdentity {
+                    identity: crate::reconcile::CircuitIdentity {
                         destination: destination.to_owned(),
                         ordered_path: path.clone(),
                         first_hop_link_instance: link.instance(),
@@ -412,7 +411,7 @@ pub(crate) async fn open_configured_circuit(
                     // frequent topology or lifecycle events must not postpone
                     // it forever by rebuilding a relative sleep every round.
                     let mut next_renewal =
-                        std::time::Instant::now() + tinect::circuit::circuit_renew_interval();
+                        std::time::Instant::now() + crate::circuit::circuit_renew_interval();
                     loop {
                         let config = runtime_config.as_ref();
                         if !config.circuit_destinations().contains(destination) {
@@ -493,7 +492,7 @@ pub(crate) async fn open_configured_circuit(
                             let preferred_resolution = &preferred_candidate.path;
                             let preferred = &preferred_resolution.ordered_path;
                             let preferred_identity = preferred_resolution.identity();
-                            let active_identity = tinect::reconcile::CircuitIdentity {
+                            let active_identity = crate::reconcile::CircuitIdentity {
                                 destination: destination.to_owned(),
                                 ordered_path: path.clone(),
                                 first_hop_link_instance: link.instance(),
@@ -557,7 +556,7 @@ pub(crate) async fn open_configured_circuit(
                                     next_renewal,
                                 )) => {
                                     next_renewal = std::time::Instant::now()
-                                        + tinect::circuit::circuit_renew_interval();
+                                        + crate::circuit::circuit_renew_interval();
                                 }
                                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => continue,
                                 _ = circuit_opens.wait_active_change(active_generation) => {
@@ -577,7 +576,7 @@ pub(crate) async fn open_configured_circuit(
                                     next_renewal,
                                 )) => {
                                     next_renewal = std::time::Instant::now()
-                                        + tinect::circuit::circuit_renew_interval();
+                                        + crate::circuit::circuit_renew_interval();
                                 }
                                 _ = circuit_opens.wait_active_change(active_generation) => {
                                     if !circuit_opens.is_active(destination, request.circuit_id).await {

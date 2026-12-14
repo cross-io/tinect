@@ -10,11 +10,12 @@ use crate::{
     link::LinkRef,
     packet::{AH, Direction, Transport, TransportIds},
 };
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -88,7 +89,7 @@ impl ReturnFlowTable {
         circuit_id: CircuitId,
         key: chacha20poly1305::Key,
     ) {
-        let mut state = self.state.lock().expect("return-flow state lock");
+        let mut state = self.state.lock();
         state.keys.entry((link_instance, circuit_id)).or_insert(key);
     }
 
@@ -98,7 +99,7 @@ impl ReturnFlowTable {
         circuit_id: CircuitId,
         payload: &[u8],
     ) -> Option<Vec<u8>> {
-        let mut state = self.state.lock().expect("return-flow state lock");
+        let mut state = self.state.lock();
         let key = *state.keys.get(&(link_instance, circuit_id))?;
         state
             .dns_senders
@@ -110,7 +111,7 @@ impl ReturnFlowTable {
     }
 
     pub fn encrypt_return(&self, target: &ReturnTarget, packet: &[u8]) -> Option<Vec<u8>> {
-        let mut state = self.state.lock().expect("return-flow state lock");
+        let mut state = self.state.lock();
         let lookup = (target.link.instance(), target.circuit_id);
         let key = *state.keys.get(&lookup)?;
         state
@@ -155,7 +156,7 @@ impl ReturnFlowTable {
             circuit_id,
         };
         let now = Instant::now();
-        let mut state = self.state.lock().expect("return-flow state lock");
+        let mut state = self.state.lock();
         prune(&mut state, now);
         if let Some(reverse_key) = state.forward.get(&forward).copied()
             && let Some(flow) = state.reverse.get_mut(&reverse_key)
@@ -232,7 +233,7 @@ impl ReturnFlowTable {
             local_id: ids.local,
         };
         let now = Instant::now();
-        let mut state = self.state.lock().expect("return-flow state lock");
+        let mut state = self.state.lock();
         prune(&mut state, now);
         if state.reverse.is_empty() {
             self.active.store(false, Ordering::Release);
@@ -253,7 +254,7 @@ impl ReturnFlowTable {
     }
 
     pub fn remove_link(&self, link_instance: u64) {
-        let mut state = self.state.lock().expect("return-flow state lock");
+        let mut state = self.state.lock();
         state
             .reverse
             .retain(|_, flow| flow.forward.link_instance != link_instance);
@@ -275,7 +276,7 @@ impl ReturnFlowTable {
     }
 
     pub fn remove_circuit(&self, link_instance: u64, circuit_id: CircuitId) {
-        let mut state = self.state.lock().expect("return-flow state lock");
+        let mut state = self.state.lock();
         state.reverse.retain(|_, flow| {
             flow.forward.link_instance != link_instance || flow.forward.circuit_id != circuit_id
         });
@@ -350,72 +351,13 @@ mod tests {
     use crate::carrier::Link;
 
     async fn connected_full_quic_links() -> (Arc<Link>, Arc<Link>) {
-        let client_key = crate::identity::generate();
-        let server_key = crate::identity::generate();
-        let server_public = crate::identity::encode_public(&server_key.verifying_key());
-        let (server, _) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let address = server.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            crate::config::Peer {
-                public_key: crate::identity::encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            crate::carrier::accept_with_bare(
-                &server,
-                None,
-                crate::config::CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = Arc::new(
-            crate::carrier::connect_with_link_health_and_bare(
-                &client,
-                None,
-                address,
-                crate::config::CarrierProtocol::QuicFull,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &crate::config::LinkHealthConfig::default(),
-            )
-            .await
-            .unwrap(),
-        );
-        let server_link = Arc::new(server_task.await.unwrap());
-        (client_link, server_link)
+        let pair = crate::test_support::LinkPairSpec {
+            protocol: crate::config::CarrierProtocol::QuicFull,
+            ..Default::default()
+        }
+        .connect()
+        .await;
+        (pair.client_link, pair.server_link)
     }
 
     fn read_u16(packet: &[u8], offset: usize) -> Option<u16> {
@@ -463,11 +405,11 @@ mod tests {
         let circuit_id = CircuitId([7; 16]);
         let key = chacha20poly1305::Key::from([9; 32]);
         table.install_circuit(11, circuit_id, key);
-        assert!(table.state.lock().unwrap().dns_senders.is_empty());
+        assert!(table.state.lock().dns_senders.is_empty());
         let frame = table
             .encrypt_dns_return(11, circuit_id, b"response")
             .unwrap();
-        assert_eq!(table.state.lock().unwrap().dns_senders.len(), 1);
+        assert_eq!(table.state.lock().dns_senders.len(), 1);
         let source = crate::identity::generate();
         let mut receiver = crate::crypto::ReceiverSessions::default();
         receiver.install_return(circuit_id, source.verifying_key(), key);
@@ -488,7 +430,7 @@ mod tests {
                 .is_some()
         );
         {
-            let mut state = table.state.lock().unwrap();
+            let mut state = table.state.lock();
             state.senders.insert(
                 (12, circuit_id),
                 crate::crypto::SenderSession::return_from_key(circuit_id, key),
@@ -500,7 +442,7 @@ mod tests {
 
         table.remove_link(12);
 
-        let state = table.state.lock().unwrap();
+        let state = table.state.lock();
         assert!(state.keys.is_empty());
         assert!(state.senders.is_empty());
         assert!(state.dns_senders.is_empty());
@@ -665,7 +607,7 @@ mod tests {
         let table = ReturnFlowTable::default();
         let circuit_id = CircuitId([43; 16]);
         {
-            let mut state = table.state.lock().unwrap();
+            let mut state = table.state.lock();
             for index in 0..MAX_RETURN_FLOWS {
                 state.reverse.insert(
                     FlowTuple {

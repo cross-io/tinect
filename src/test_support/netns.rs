@@ -16,7 +16,7 @@ pub(crate) struct NetworkNamespace {
 }
 
 impl NetworkNamespace {
-    pub(crate) fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         let original = File::open("/proc/self/ns/net")
             .expect("open the current network namespace before entering the test namespace");
         if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {

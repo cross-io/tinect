@@ -3,8 +3,8 @@
 //! Keeping ownership and rollback here makes the composition root responsible
 //! for wiring components, not for reproducing platform cleanup sequencing.
 
+use crate::{config::Config, platform, task::DaemonSupervisor};
 use std::{collections::HashSet, sync::Arc};
-use tinect::{config::Config, platform, runtime::DaemonSupervisor};
 
 /// Detached platform work whose result must join the resource ledger even if
 /// the logical route worker is cancelled before it can await the result.
@@ -40,7 +40,7 @@ impl RouteOperationReceipt {
 
 #[derive(Clone)]
 pub(crate) struct RouteOperations {
-    pending: Arc<std::sync::Mutex<Vec<Arc<PendingRouteOperation>>>>,
+    pending: Arc<parking_lot::Mutex<Vec<Arc<PendingRouteOperation>>>>,
     ownership: Arc<tokio::sync::RwLock<platform::OverlayRouteOwnership>>,
 }
 
@@ -84,7 +84,7 @@ impl RouteOperations {
             }),
             ownership: self.ownership.clone(),
         };
-        let mut pending = self.pending.lock().expect("route operation lock");
+        let mut pending = self.pending.lock();
         pending.retain(|operation| {
             !operation
                 .consumed
@@ -95,7 +95,7 @@ impl RouteOperations {
     }
 
     fn take_pending(&self) -> Vec<RouteOperationReceipt> {
-        std::mem::take(&mut *self.pending.lock().expect("route operation lock"))
+        std::mem::take(&mut *self.pending.lock())
             .into_iter()
             .map(|pending| RouteOperationReceipt {
                 pending,
@@ -105,10 +105,7 @@ impl RouteOperations {
     }
 
     fn requeue(&self, receipt: RouteOperationReceipt) {
-        self.pending
-            .lock()
-            .expect("route operation lock")
-            .push(receipt.pending);
+        self.pending.lock().push(receipt.pending);
     }
 }
 
@@ -366,8 +363,8 @@ mod tests {
 
     #[test]
     fn managed_overlay_prefixes_are_sorted_and_deduplicated() {
-        let mut config = crate::daemon::test_support::minimal_config();
-        config.fake_ip = Some(tinect::config::FakeIpConfig {
+        let mut config = crate::test_support::minimal_config();
+        config.fake_ip = Some(crate::config::FakeIpConfig {
             listen: "127.0.0.1:5354".parse().unwrap(),
             upstream_dns: vec![serde_yaml::from_str("1.1.1.1").unwrap()],
             disable_ipv6: false,
@@ -388,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_and_rollback_without_owned_resources_are_safe() {
-        let config = crate::daemon::test_support::minimal_config();
+        let config = crate::test_support::minimal_config();
         let mut resources = NetworkResources::default();
         resources.cleanup().await.unwrap();
 
@@ -400,13 +397,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn network_resources_keep_tun_alive_until_cleanup() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        };
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctown0".into(),
             addresses: vec!["10.69.0.1/32".parse().unwrap()],
@@ -487,13 +481,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn managed_overlay_route_sync_commits_additions_and_removals() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        };
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tinectcvnet".into(),
             addresses: vec!["10.64.0.1/32".parse().unwrap()],
@@ -554,13 +545,10 @@ mod tests {
     #[tokio::test]
     async fn cleanup_collects_route_operation_after_caller_cancellation() {
         use futures_util::TryStreamExt as _;
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        };
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctcnc0".into(),
             addresses: vec!["10.92.0.1/32".parse().unwrap()],
@@ -612,13 +600,10 @@ mod tests {
     #[tokio::test]
     async fn cleanup_retries_before_releasing_routes_and_tun() {
         use futures_util::TryStreamExt as _;
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
-        let device = platform::create_tun(&tinect::config::TunConfig {
+        };
+        let device = platform::create_tun(&crate::config::TunConfig {
             enabled: true,
             name: "tnctrecl0".into(),
             addresses: vec!["10.91.0.1/32".parse().unwrap()],

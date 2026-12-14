@@ -22,10 +22,6 @@ pub use direct::DirectConfig;
 pub use endpoint::{CarrierEndpoint, CarrierProtocol};
 pub use fake_ip::{DnsServer, FakeIpConfig};
 
-/// Local topology LSAs are renewed by the link-health scheduler before this
-/// lifetime elapses. Keep this shared with validation so a configuration
-/// cannot make a healthy topology disappear between renewals.
-pub const TOPOLOGY_ADVERTISEMENT_TTL_SECS: u64 = 50;
 /// Default shared key for fake-TCP RST authentication. Operators should set a
 /// distinct private value when fake-TCP RST teardown is enabled across an
 /// untrusted path.
@@ -3133,7 +3129,8 @@ paths:
         configured.link_health.idle_timeout_secs = 10;
         assert!(configured.validate().is_err());
         configured.link_health.idle_timeout_secs = 60;
-        configured.link_health.keepalive_secs = TOPOLOGY_ADVERTISEMENT_TTL_SECS;
+        configured.link_health.keepalive_secs =
+            crate::timing::active().topology_advertisement_ttl_secs;
         assert!(configured.validate().is_err());
         configured.link_health.keepalive_secs = 10;
         configured.link_health.reconnect_interval_secs = 0;

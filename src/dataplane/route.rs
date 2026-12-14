@@ -10,9 +10,7 @@ pub struct SecureRoute {
     pub link: LinkRef,
     pub circuit_id: CircuitId,
     pub data_key: chacha20poly1305::Key,
-    pub destination_key: VerifyingKey,
     pub healthy: Arc<std::sync::atomic::AtomicBool>,
-    pub mtu: u16,
     pub lease_epoch: u64,
     pub send_gate: Arc<std::sync::atomic::AtomicBool>,
     pub send_budget: Arc<AtomicUsize>,
@@ -119,18 +117,18 @@ pub(super) struct CircuitDnsState {
 /// does not duplicate keys or pending responses.
 #[derive(Clone, Default)]
 pub struct CircuitDnsClient {
-    pub(super) state: Arc<std::sync::Mutex<CircuitDnsState>>,
+    pub(super) state: Arc<parking_lot::Mutex<CircuitDnsState>>,
 }
 
 /// Holds admission for one exit-side upstream query until processing ends.
 pub(super) struct CircuitDnsUpstreamPermit {
-    state: Arc<std::sync::Mutex<CircuitDnsState>>,
+    state: Arc<parking_lot::Mutex<CircuitDnsState>>,
     circuit: (u64, CircuitId),
 }
 
 impl Drop for CircuitDnsUpstreamPermit {
     fn drop(&mut self) {
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         state.upstream_in_flight_total = state.upstream_in_flight_total.saturating_sub(1);
         if let Some(count) = state.upstream_in_flight.get_mut(&self.circuit) {
             *count = count.saturating_sub(1);
@@ -146,23 +144,19 @@ impl Drop for CircuitDnsUpstreamPermit {
 /// future while a Circuit response is in flight (for example during DNS
 /// listener shutdown).
 pub(super) struct PendingDnsRegistration {
-    state: Arc<std::sync::Mutex<CircuitDnsState>>,
+    state: Arc<parking_lot::Mutex<CircuitDnsState>>,
     token: u64,
 }
 
 impl PendingDnsRegistration {
-    pub(super) fn new(state: Arc<std::sync::Mutex<CircuitDnsState>>, token: u64) -> Self {
+    pub(super) fn new(state: Arc<parking_lot::Mutex<CircuitDnsState>>, token: u64) -> Self {
         Self { state, token }
     }
 }
 
 impl Drop for PendingDnsRegistration {
     fn drop(&mut self) {
-        self.state
-            .lock()
-            .expect("Circuit DNS state lock")
-            .pending
-            .remove(&self.token);
+        self.state.lock().pending.remove(&self.token);
     }
 }
 
@@ -173,7 +167,7 @@ impl CircuitDnsClient {
         circuit_id: CircuitId,
     ) -> Option<CircuitDnsUpstreamPermit> {
         let circuit = (link_instance, circuit_id);
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         if state.upstream_in_flight_total >= MAX_UPSTREAM_DNS_QUERIES
             || state.upstream_in_flight.get(&circuit).copied().unwrap_or(0)
                 >= MAX_CIRCUIT_UPSTREAM_DNS_QUERIES
@@ -198,7 +192,7 @@ impl CircuitDnsClient {
             return Err("Circuit DNS candidate is no longer healthy".into());
         }
         let (token, receiver, frame) = {
-            let mut state = self.state.lock().expect("Circuit DNS state lock");
+            let mut state = self.state.lock();
             state.next_token = state.next_token.wrapping_add(1).max(1);
             let token = state.next_token;
             if state.pending.len() >= MAX_PENDING_DNS_QUERIES {
@@ -269,7 +263,7 @@ impl CircuitDnsClient {
         payload: &[u8],
     ) -> Result<(), String> {
         let (token, status, index, total, chunk) = decode_dns_response(payload)?;
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         let Some(pending) = state.pending.get_mut(&token) else {
             return Err("unknown or expired Circuit DNS token".into());
         };
@@ -322,7 +316,7 @@ impl CircuitDnsClient {
     }
 
     pub fn remove_link(&self, link_instance: u64) {
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         state
             .senders
             .retain(|(instance, _), _| *instance != link_instance);
@@ -330,7 +324,7 @@ impl CircuitDnsClient {
     }
 
     pub fn remove_circuit(&self, link_instance: u64, circuit_id: CircuitId) {
-        let mut state = self.state.lock().expect("Circuit DNS state lock");
+        let mut state = self.state.lock();
         state.senders.remove(&(link_instance, circuit_id));
         fail_pending(&mut state, |query| {
             query.link_instance == link_instance && query.circuit_id == circuit_id
@@ -444,6 +438,7 @@ impl RouteSnapshot {
             .chain(self.domain_bindings.iter().map(|route| &route.binding))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn has_healthy_domain_binding(&self) -> bool {
         !self.direct_domain_routes.is_empty()
             || self
@@ -452,6 +447,7 @@ impl RouteSnapshot {
                 .any(|route| route.binding.healthy.load(Ordering::Relaxed))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn healthy_prefixes(&self) -> impl Iterator<Item = IpNet> + '_ {
         self.bindings
             .iter()
@@ -728,70 +724,8 @@ mod tests {
     use super::*;
 
     async fn authenticated_test_link() -> (Arc<crate::carrier::Link>, quinn::Endpoint) {
-        let client_key = crate::identity::generate();
-        let server_key = crate::identity::generate();
-        let server_public = crate::identity::encode_public(&server_key.verifying_key());
-        let (server, server_bare) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let address = server.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            crate::config::Peer {
-                public_key: crate::identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            crate::carrier::accept_with_bare(
-                &server,
-                server_bare.as_ref(),
-                crate::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, client_bare) = crate::carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &crate::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = crate::carrier::connect_with_link_health_and_bare(
-            &client,
-            client_bare.as_ref(),
-            address,
-            crate::config::CarrierProtocol::Quic,
-            "server",
-            &server_public,
-            "client",
-            &client_key,
-            &crate::config::LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap();
-        let _server_link = server_task.await.unwrap();
-        (Arc::new(link), client)
+        let pair = crate::test_support::link_pair().await;
+        (pair.client_link, pair.client_endpoint)
     }
 
     #[test]
@@ -931,7 +865,7 @@ mod tests {
     fn dns_response_chunks_are_bounded_but_keep_state_for_recovery() {
         let client = CircuitDnsClient::default();
         let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             7,
             PendingDnsQuery {
                 link_instance: 1,
@@ -953,7 +887,7 @@ mod tests {
         // Range errors keep state: the DATAGRAM channel is unreliable, so a
         // corrupt chunk must not kill a query that later valid chunks can
         // still assemble. The waiter stays pending...
-        assert!(client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(client.state.lock().pending.contains_key(&7));
         assert!(receiver.try_recv().is_err());
         // ...and a subsequent error-status chunk still resolves it.
         assert!(
@@ -969,12 +903,12 @@ mod tests {
             receiver.blocking_recv().unwrap().unwrap_err(),
             "upstream failed"
         );
-        assert!(!client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(!client.state.lock().pending.contains_key(&7));
 
         // A chunk larger than the encoder ever emits is rejected the same
         // way: error reported, state kept.
         let (sender, _receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             8,
             PendingDnsQuery {
                 link_instance: 1,
@@ -993,7 +927,7 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(client.state.lock().unwrap().pending.contains_key(&8));
+        assert!(client.state.lock().pending.contains_key(&8));
     }
 
     #[test]
@@ -1001,7 +935,7 @@ mod tests {
         let client = CircuitDnsClient::default();
         let (sender, mut receiver) = oneshot::channel();
         let circuit_id = CircuitId([7; 16]);
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             7,
             PendingDnsQuery {
                 link_instance: 1,
@@ -1016,11 +950,11 @@ mod tests {
         let error = encode_dns_response(7, 1, 0, 1, b"wrong circuit");
         assert!(client.complete(1, CircuitId([8; 16]), &error).is_err());
         assert!(client.complete(2, circuit_id, &error).is_err());
-        assert!(client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(client.state.lock().pending.contains_key(&7));
         assert!(receiver.try_recv().is_err());
         client.complete(1, circuit_id, &success).unwrap();
         assert_eq!(receiver.blocking_recv().unwrap().unwrap(), b"answer");
-        assert!(!client.state.lock().unwrap().pending.contains_key(&7));
+        assert!(!client.state.lock().pending.contains_key(&7));
     }
 
     #[test]
@@ -1036,11 +970,11 @@ mod tests {
         assert!(client.try_acquire_upstream(1, circuit_id).is_some());
         drop(permits);
         drop(other);
-        assert!(client.state.lock().unwrap().upstream_in_flight.is_empty());
-        assert_eq!(client.state.lock().unwrap().upstream_in_flight_total, 0);
+        assert!(client.state.lock().upstream_in_flight.is_empty());
+        assert_eq!(client.state.lock().upstream_in_flight_total, 0);
 
         let client = CircuitDnsClient::default();
-        client.state.lock().unwrap().upstream_in_flight_total = MAX_UPSTREAM_DNS_QUERIES - 1;
+        client.state.lock().upstream_in_flight_total = MAX_UPSTREAM_DNS_QUERIES - 1;
         let permit = client.try_acquire_upstream(1, circuit_id).unwrap();
         assert!(client.try_acquire_upstream(2, CircuitId([8; 16])).is_none());
         drop(permit);
@@ -1051,7 +985,7 @@ mod tests {
     fn dns_completion_reassembles_errors_and_cleans_up_closed_circuits() {
         let client = CircuitDnsClient::default();
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             9,
             PendingDnsQuery {
                 link_instance: 1,
@@ -1090,7 +1024,7 @@ mod tests {
         );
 
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             10,
             PendingDnsQuery {
                 link_instance: 2,
@@ -1114,7 +1048,7 @@ mod tests {
         );
 
         let (sender, _receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             11,
             PendingDnsQuery {
                 link_instance: 3,
@@ -1168,7 +1102,7 @@ mod tests {
         ] {
             let (sender, receiver) = oneshot::channel();
             receivers.push(receiver);
-            client.state.lock().unwrap().pending.insert(
+            client.state.lock().pending.insert(
                 token,
                 PendingDnsQuery {
                     link_instance,
@@ -1197,9 +1131,7 @@ mod tests {
             link: link.clone(),
             circuit_id: CircuitId([id; 16]),
             data_key: chacha20poly1305::Key::from([id; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(healthy)),
-            mtu: 1200,
             lease_epoch: u64::from(id),
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -1321,9 +1253,7 @@ mod tests {
             link,
             circuit_id: CircuitId([31; 16]),
             data_key: chacha20poly1305::Key::from([31; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -1350,9 +1280,7 @@ mod tests {
             link: link.clone(),
             circuit_id: CircuitId([32; 16]),
             data_key: chacha20poly1305::Key::from([32; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),
@@ -1365,7 +1293,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!error.is_empty());
-        assert!(client.state.lock().unwrap().pending.is_empty());
+        assert!(client.state.lock().pending.is_empty());
         endpoint.close(0u32.into(), b"test complete");
     }
 
@@ -1407,9 +1335,7 @@ mod tests {
             link: link.clone(),
             circuit_id: CircuitId([id; 16]),
             data_key: chacha20poly1305::Key::from([id; 32]),
-            destination_key: crate::identity::generate().verifying_key(),
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: u64::from(id),
             send_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             send_budget: Arc::new(std::sync::atomic::AtomicUsize::new(1200)),

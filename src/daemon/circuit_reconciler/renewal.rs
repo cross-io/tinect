@@ -2,7 +2,7 @@
 
 use super::*;
 pub(crate) fn renewal_failure_grace_deadline(started: Instant) -> Instant {
-    started + tinect::circuit::circuit_lease()
+    started + crate::circuit::circuit_lease()
 }
 
 pub(crate) fn renewal_failure_grace_expired(deadline: Instant, now: Instant) -> bool {
@@ -11,7 +11,7 @@ pub(crate) fn renewal_failure_grace_expired(deadline: Instant, now: Instant) -> 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RenewalFailureGrace {
-    pub(crate) circuit_id: tinect::circuit::CircuitId,
+    pub(crate) circuit_id: crate::circuit::CircuitId,
     pub(crate) lease_epoch: u64,
     pub(crate) deadline: Instant,
 }

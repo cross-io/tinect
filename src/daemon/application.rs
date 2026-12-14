@@ -11,14 +11,11 @@ use super::route_snapshot::build_route_snapshot;
 #[cfg(target_os = "linux")]
 use super::support::healthy_route_prefixes;
 use super::support::{collect_underlay_endpoints, initial_tun_mtu};
+use crate::{
+    config::Config, daemon::runtime::Runtime, dataplane, platform, status, task::DaemonSupervisor,
+};
 use anyhow::{Context, Result};
 use std::{collections::HashSet, future::Future, path::PathBuf, sync::Arc};
-use tinect::{
-    config::Config,
-    dataplane, platform,
-    runtime::{DaemonSupervisor, Runtime},
-    status,
-};
 
 /// Wait for the platform shutdown signal without starting any network work.
 pub(crate) async fn shutdown_signal() {
@@ -55,7 +52,7 @@ async fn up_loaded(
     let dns = runtime.dns.clone();
     let supervisor = DaemonSupervisor::default();
     let fake_ip = c.fake_ip.clone().map(|config| {
-        Arc::new(tinect::fake_ip::FakeIpRuntime::new(
+        Arc::new(crate::fake_ip::FakeIpRuntime::new(
             config,
             c.route_sets.clone(),
             c.domain_site_ids(),
@@ -312,8 +309,8 @@ async fn up_loaded(
             let mut names = std::collections::HashMap::new();
             for (name, peer) in &c.peers {
                 names.insert(peer.public_key.clone(), name.clone());
-                if let Ok(key) = tinect::identity::decode_public(&peer.public_key) {
-                    names.insert(tinect::identity::node_id(&key), name.clone());
+                if let Ok(key) = crate::identity::decode_public(&peer.public_key) {
+                    names.insert(crate::identity::node_id(&key), name.clone());
                 }
             }
             dataplane::EgressPolicy {
@@ -340,12 +337,7 @@ async fn up_loaded(
             let router = dataplane::spawn_tun_router_secure(
                 device,
                 route_snapshot,
-                links
-                    .lock()
-                    .expect("link registry lock")
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                links.lock().values().cloned().collect::<Vec<_>>(),
                 local_identity.clone(),
                 dataplane::RouterEgress {
                     remote: egress.clone(),
@@ -537,7 +529,6 @@ async fn up_loaded(
                         router.replace_routes(snapshot).await;
                         let connected = refresh_links
                             .lock()
-                            .expect("link registry lock")
                             .values()
                             .cloned()
                             .collect::<Vec<_>>();
@@ -637,12 +628,7 @@ async fn up_loaded(
     }
     // Closing Links first wakes protocol readers and prevents a still-open
     // connection from outliving the network resources that shutdown releases.
-    let registered_links = links
-        .lock()
-        .expect("link registry lock")
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let registered_links = links.lock().values().cloned().collect::<Vec<_>>();
     for link in registered_links {
         link.close("daemon shutdown");
     }
@@ -673,7 +659,8 @@ async fn up_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinect::identity;
+    use crate::identity;
+    use crate::test_support::wait_until;
 
     /// Netlink answers follow the *calling thread's* network namespace, while
     /// `/sys/class/net` and `/proc/net` keep showing the test process's
@@ -786,7 +773,7 @@ mod tests {
     /// loopback listener, and the status socket inside a temporary directory.
     fn identity_config(socket_path: &std::path::Path) -> Config {
         let key = identity::generate();
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.listen = "quic://127.0.0.1:0".into();
@@ -798,7 +785,7 @@ mod tests {
     async fn disabled_tun_runs_startup_and_shutdown_without_network_devices() {
         let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.listen = "quic://127.0.0.1:0".into();
@@ -813,7 +800,7 @@ mod tests {
     async fn disabled_tun_starts_optional_metrics_and_fake_ip_workers() {
         let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.listen = "quic://127.0.0.1:0".into();
@@ -840,7 +827,7 @@ mod tests {
     #[tokio::test]
     async fn startup_reports_identity_and_listener_errors_before_network_setup() {
         let directory = tempfile::tempdir().unwrap();
-        let mut invalid_identity = crate::daemon::test_support::minimal_config();
+        let mut invalid_identity = crate::test_support::minimal_config();
         invalid_identity.identity_key = Some("not-a-private-key".into());
         invalid_identity.identity_key_path = None;
         invalid_identity.tun.enabled = false;
@@ -851,7 +838,7 @@ mod tests {
             .unwrap_err();
         assert!(identity_error.to_string().contains("identity"));
 
-        let mut invalid_listener = crate::daemon::test_support::minimal_config();
+        let mut invalid_listener = crate::test_support::minimal_config();
         invalid_listener.identity_key = Some(identity::encode_secret(&identity::generate()));
         invalid_listener.identity_key_path = None;
         invalid_listener.listen = "not-a-carrier://127.0.0.1:1".into();
@@ -886,7 +873,7 @@ mod tests {
     async fn tun_startup_rejects_missing_address_before_device_creation() {
         let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.listen = "quic://127.0.0.1:0".into();
@@ -895,7 +882,7 @@ mod tests {
             Some(directory.path().join("tun.sock").display().to_string());
         let error = up_loaded(config, false, async {}).await.unwrap_err();
         let message = error.to_string();
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::platform::effective_uid() == 0 {
             assert!(message.contains("TUN requires an address"), "{message}");
         } else {
             assert!(
@@ -908,16 +895,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_tun_lifecycle_configures_and_cleans_up_transit_only_node() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
         let peer_key = identity::generate();
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.listen = "quic://127.0.0.1:0".into();
@@ -927,16 +911,9 @@ mod tests {
             Some(directory.path().join("daemon.sock").display().to_string());
         config.peers.insert(
             "relay".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&peer_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
+            crate::config::Peer {
                 allow_transit: Some(true),
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
             },
         );
 
@@ -952,12 +929,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_secure_tun_lifecycle_starts_route_router_and_refreshers() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
         let peer_key = identity::generate();
@@ -974,7 +948,7 @@ mod tests {
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         config.managed_routes = true;
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1083,7 +1057,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.enabled = false;
-        config.nft_healthy_set = Some(tinect::config::NftHealthySetConfig {
+        config.nft_healthy_set = Some(crate::config::NftHealthySetConfig {
             prefix: Some("missing-separator".into()),
             ..Default::default()
         });
@@ -1095,16 +1069,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_nft_healthy_set_opens_and_releases_with_disabled_tun() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.enabled = false;
-        config.nft_healthy_set = Some(tinect::config::NftHealthySetConfig {
+        config.nft_healthy_set = Some(crate::config::NftHealthySetConfig {
             prefix: Some("tinectcov:healthy".into()),
             destroy_set: true,
             destroy_table: true,
@@ -1123,12 +1094,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_path_only_peer_does_not_own_tun() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let peer_key = identity::generate();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
@@ -1137,20 +1105,13 @@ mod tests {
         // node must not claim the TUN data plane at all.
         config.peers.insert(
             "exit".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&peer_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: vec![tinect::config::ConfiguredPath {
+            crate::config::Peer {
+                paths: vec![crate::config::ConfiguredPath {
                     path: vec!["a".into(), "exit".into()],
                     override_routes: Vec::new(),
                     override_upstream_dns: None,
                 }],
+                ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
             },
         );
 
@@ -1166,16 +1127,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_direct_fallback_rejects_zero_conntrack_zone_and_rolls_back() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvz".into();
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1191,12 +1149,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_fake_ip_bind_conflict_rolls_back() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         // Hold the FakeIP listen port so the bind fails after the TUN and
         // the secure router were already started, exercising the rollback.
@@ -1204,7 +1159,7 @@ mod tests {
         let port = blocker.local_addr().unwrap().port();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvf".into();
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1227,16 +1182,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_post_up_failure_runs_pre_down_and_rolls_back() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvh".into();
-        config.direct = Some(tinect::config::DirectConfig {
+        config.direct = Some(crate::config::DirectConfig {
             fallback: true,
             dscp: 46,
             fwmark: None,
@@ -1263,21 +1215,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_exit_acl_without_ip_forwarding_rolls_back() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
-            return;
-        }
         // A fresh namespace has forwarding disabled, so the exit-network
         // preflight rejects the configuration after the TUN is up.
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
+            return;
+        };
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcve".into();
-        config.allowed_routes.push(tinect::config::AllowedRoute {
+        config.allowed_routes.push(crate::config::AllowedRoute {
             allow: vec!["0.0.0.0/0".parse().unwrap()],
             deny: Vec::new(),
-            r#for: tinect::config::RouteSourceSelector::Keyword("any_known".into()),
+            r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
         });
 
         let error = up_loaded(config, false, async {}).await.unwrap_err();
@@ -1292,12 +1241,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_exit_lifecycle_logs_pre_down_failure_at_shutdown() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         // The forwarded-exit preflight reads per-namespace sysctls; enable
         // them only inside the isolated namespace so the host is untouched.
         std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
@@ -1305,10 +1251,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tinectcvx".into();
-        config.allowed_routes.push(tinect::config::AllowedRoute {
+        config.allowed_routes.push(crate::config::AllowedRoute {
             allow: vec!["0.0.0.0/0".parse().unwrap()],
             deny: Vec::new(),
-            r#for: tinect::config::RouteSourceSelector::Keyword("any_known".into()),
+            r#for: crate::config::RouteSourceSelector::Keyword("any_known".into()),
         });
         config.post_up = Some(vec!["true".into()].into());
         // A failing pre_down hook at shutdown must only be logged; the
@@ -1343,12 +1289,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_allocated_tun_name_direct_domain_route_and_healthy_set_lifecycle() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let key = identity::generate();
         let peer_key = identity::generate();
@@ -1371,9 +1314,8 @@ mod tests {
         // With no links there are no route bindings, so the refresh loop's
         // only MTU input is the initial capacity minus the FakeIP envelope
         // reserved for the healthy direct domain route.
-        let expected_mtu = initial_tun_mtu(&config).saturating_sub(
-            u16::try_from(tinect::fake_ip::max_fake_ip_envelope_len(true)).unwrap(),
-        );
+        let expected_mtu = initial_tun_mtu(&config)
+            .saturating_sub(u16::try_from(crate::fake_ip::max_fake_ip_envelope_len(true)).unwrap());
 
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let mut daemons = {
@@ -1455,12 +1397,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_two_node_circuits_drive_route_refresh_and_link_attach() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let key_a = identity::generate();
         let key_b = identity::generate();
@@ -1557,12 +1496,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_unrouted_tun_bridges_over_first_authenticated_link() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let key_a = identity::generate();
         let key_b = identity::generate();
@@ -1648,12 +1584,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_unrouted_tun_without_peers_warns_after_bounded_link_wait() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         // No routes, egress rules, direct fallback, or peers: the node owns
         // the TUN, waits the bounded peer window, logs that the un-routed
@@ -1690,12 +1623,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_duplicate_tun_address_rolls_back_after_device_creation() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let directory = tempfile::tempdir().unwrap();
         let mut config = identity_config(&directory.path().join("daemon.sock"));
         config.tun.name = "tincovdup".into();
@@ -1720,32 +1650,10 @@ mod tests {
             .port()
     }
 
-    fn peer_entry(public_key: String, endpoints: Vec<String>) -> tinect::config::Peer {
-        tinect::config::Peer {
-            public_key,
+    fn peer_entry(public_key: String, endpoints: Vec<String>) -> crate::config::Peer {
+        crate::config::Peer {
             endpoints,
-            upstream_dns: None,
-            accept_connections: None,
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
-        }
-    }
-
-    async fn wait_until<F, Fut>(mut condition: F, timeout: std::time::Duration, description: &str)
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = bool>,
-    {
-        let deadline = std::time::Instant::now() + timeout;
-        while !condition().await {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for {description}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            ..crate::test_support::peer(public_key)
         }
     }
 
@@ -1919,5 +1827,12 @@ mod tests {
 
         shutdown_b.notify_one();
         daemon_b.await.unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dry_run_up_renders_the_linux_plan_without_starting_network_io() {
+        let config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/client.yaml");
+        up(config, true).await.unwrap();
     }
 }

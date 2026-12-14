@@ -1,6 +1,9 @@
 use super::*;
-use std::sync::Mutex;
-use tinect::link::{LinkError, LinkFuture};
+use crate::daemon::circuit_reconciler::open_configured_circuit;
+use crate::link::LinkError;
+use crate::test_support::{LinkPair, LinkPairSpec, TestLink, link_pair};
+use crate::topology::LinkStateAdvertisement;
+use std::collections::HashSet;
 
 struct LiveControlHarness {
     client_key: ed25519_dalek::SigningKey,
@@ -11,7 +14,7 @@ struct LiveControlHarness {
     server_link: Arc<carrier::Link>,
     client_endpoint: quinn::Endpoint,
     runtime: Runtime,
-    supervisor: tinect::runtime::DaemonSupervisor,
+    supervisor: crate::task::DaemonSupervisor,
     router: Arc<Router>,
 }
 
@@ -19,7 +22,7 @@ impl LiveControlHarness {
     async fn new(repair_rate: u16) -> Self {
         Self::new_inner(
             repair_rate,
-            tinect::policy::TransitPolicy::new(false, HashMap::new()),
+            crate::policy::TransitPolicy::new(false, HashMap::new()),
             true,
         )
         .await
@@ -28,7 +31,7 @@ impl LiveControlHarness {
     /// Harness whose Router permits the client as a transit source, so a
     /// three-hop OPEN (or a self-relay back to the source) reaches the
     /// relay binding path instead of being denied by transit policy.
-    async fn new_with_transit(repair_rate: u16, transit: tinect::policy::TransitPolicy) -> Self {
+    async fn new_with_transit(repair_rate: u16, transit: crate::policy::TransitPolicy) -> Self {
         Self::new_inner(repair_rate, transit, true).await
     }
 
@@ -39,7 +42,7 @@ impl LiveControlHarness {
     async fn new_without_handler(repair_rate: u16) -> Self {
         Self::new_inner(
             repair_rate,
-            tinect::policy::TransitPolicy::new(false, HashMap::new()),
+            crate::policy::TransitPolicy::new(false, HashMap::new()),
             false,
         )
         .await
@@ -47,109 +50,45 @@ impl LiveControlHarness {
 
     async fn new_inner(
         repair_rate: u16,
-        transit: tinect::policy::TransitPolicy,
+        transit: crate::policy::TransitPolicy,
         spawn_handler: bool,
     ) -> Self {
-        crate::daemon::test_support::backdate_monotonic_epoch();
-        let client_key = identity::generate();
-        let server_key = identity::generate();
-        let server_public = identity::encode_public(&server_key.verifying_key());
-        let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let server_address = server_endpoint.local_addr().unwrap();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
-        )]);
-        let accept_key = server_key.clone();
-        let server_task = tokio::spawn(async move {
-            carrier::accept_with_bare_and_fec(
-                &server_endpoint,
-                server_bare.as_ref(),
-                tinect::config::CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &accept_key,
-                repair_rate,
-            )
-            .await
-            .unwrap()
-        });
-        let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = Arc::new(
-            carrier::connect_with_link_health_and_bare_and_fec(
-                &client_endpoint,
-                client_bare.as_ref(),
-                server_address,
-                tinect::config::CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &tinect::config::LinkHealthConfig::default(),
-                repair_rate,
-            )
-            .await
-            .unwrap(),
-        );
-        let server_link = Arc::new(server_task.await.unwrap());
+        let LinkPair {
+            client_link,
+            server_link,
+            client_key,
+            server_key,
+            client_endpoint,
+            ..
+        } = LinkPairSpec {
+            repair_rate,
+            ..Default::default()
+        }
+        .connect()
+        .await;
         let client_identity = identity::node_id(&client_key.verifying_key());
         let server_identity = identity::node_id(&server_key.verifying_key());
 
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.id = "server".into();
         config.peers.insert(
             "client".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
+            crate::config::Peer {
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&client_key.verifying_key()))
             },
         );
         let runtime = Runtime::new(config).unwrap();
         runtime
             .links
             .lock()
-            .expect("link registry lock")
             .insert("client".into(), server_link.clone());
         let router = Arc::new(Router::new(
             server_identity.clone(),
             transit,
             runtime.links.clone(),
         ));
-        let supervisor = tinect::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         if spawn_handler {
             spawn_control_handler(
                 server_link.clone(),
@@ -229,14 +168,7 @@ impl LiveControlHarness {
     async fn wait_until_client_unregistered(&self, timeout: std::time::Duration) {
         tokio::time::timeout(timeout, async {
             loop {
-                if self
-                    .runtime
-                    .links
-                    .lock()
-                    .expect("link registry lock")
-                    .get("client")
-                    .is_none()
-                {
+                if self.runtime.links.lock().get("client").is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -263,72 +195,9 @@ fn corrupt_signature(signature: &mut String) {
     signature.replace_range(..1, replacement);
 }
 
-struct ControlTestLink {
-    outcomes: Mutex<Vec<Result<(), LinkError>>>,
-    messages: Mutex<Vec<ControlMessage>>,
-}
-
-impl ControlTestLink {
-    fn new(outcomes: impl IntoIterator<Item = Result<(), LinkError>>) -> Self {
-        Self {
-            outcomes: Mutex::new(outcomes.into_iter().collect()),
-            messages: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn messages(&self) -> Vec<ControlMessage> {
-        self.messages.lock().expect("messages lock").clone()
-    }
-}
-
-impl LinkHandle for ControlTestLink {
-    fn peer_name(&self) -> &str {
-        "test-peer"
-    }
-
-    fn peer_identity(&self) -> &str {
-        "test-identity"
-    }
-
-    fn instance(&self) -> u64 {
-        7
-    }
-
-    fn is_healthy(&self) -> bool {
-        true
-    }
-
-    fn set_healthy(&self, _healthy: bool) {}
-
-    fn should_log_dataplane_warning(&self) -> bool {
-        true
-    }
-
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn send_forward(&self, _frame: &[u8]) -> Result<(), LinkError> {
-        Ok(())
-    }
-
-    fn send_control<'a>(&'a self, message: &'a ControlMessage) -> LinkFuture<'a> {
-        self.messages
-            .lock()
-            .expect("messages lock")
-            .push(message.clone());
-        let outcome = self
-            .outcomes
-            .lock()
-            .expect("outcomes lock")
-            .first()
-            .cloned()
-            .unwrap_or(Ok(()));
-        if !self.outcomes.lock().expect("outcomes lock").is_empty() {
-            let _ = self.outcomes.lock().expect("outcomes lock").remove(0);
-        }
-        Box::pin(async move { outcome })
-    }
+/// A control-plane test Link whose `send_control` outcomes are scripted.
+fn control_test_link(outcomes: impl IntoIterator<Item = Result<(), LinkError>>) -> TestLink {
+    TestLink::new("test-peer", "test-identity", 7).with_control_outcomes(outcomes)
 }
 
 #[test]
@@ -483,7 +352,7 @@ fn local_admission_errors_and_rejection_reasons_are_classified_precisely() {
 
 #[tokio::test]
 async fn control_admission_retry_retries_only_local_transient_failures() {
-    let link = ControlTestLink::new([
+    let link = control_test_link([
         Err(LinkError::AdmissionRejected),
         Err(LinkError::ControlStreamTimeout),
         Ok(()),
@@ -491,7 +360,7 @@ async fn control_admission_retry_retries_only_local_transient_failures() {
     send_control_with_admission_retry(&link, &ControlMessage::Ping)
         .await
         .unwrap();
-    let messages = link.messages();
+    let messages = link.controls();
     assert_eq!(messages.len(), 3);
     assert!(
         messages
@@ -499,21 +368,21 @@ async fn control_admission_retry_retries_only_local_transient_failures() {
             .all(|message| matches!(message, ControlMessage::Ping))
     );
 
-    let terminal = ControlTestLink::new([Err(LinkError::WouldBlock)]);
+    let terminal = control_test_link([Err(LinkError::WouldBlock)]);
     assert!(matches!(
         send_control_with_admission_retry(&terminal, &ControlMessage::Pong).await,
         Err(carrier::CarrierError::WouldBlock)
     ));
-    assert_eq!(terminal.messages().len(), 1);
+    assert_eq!(terminal.controls().len(), 1);
 }
 
 #[tokio::test]
 async fn open_reject_helpers_sign_and_send_retryable_rejections() {
     let identity = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-    let circuit_id = tinect::circuit::CircuitId([3; 16]);
-    let link = ControlTestLink::new([Ok(())]);
+    let circuit_id = crate::circuit::CircuitId([3; 16]);
+    let link = control_test_link([Ok(())]);
     send_retryable_open_reject(&link, &identity, circuit_id).await;
-    let messages = link.messages();
+    let messages = link.controls();
     let [
         ControlMessage::OpenReject {
             circuit_id: sent_id,
@@ -532,7 +401,7 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
     assert!(!public_key.is_empty());
     assert!(!signature.is_empty());
 
-    let failed = ControlTestLink::new([Err(LinkError::EndpointClosed)]);
+    let failed = control_test_link([Err(LinkError::EndpointClosed)]);
     send_open_reject(
         &failed,
         &identity,
@@ -541,12 +410,12 @@ async fn open_reject_helpers_sign_and_send_retryable_rejections() {
         OPEN_REJECT_REASON_GENERIC,
     )
     .await;
-    assert_eq!(failed.messages().len(), 1);
+    assert_eq!(failed.controls().len(), 1);
 }
 
 #[test]
 fn registered_link_lookup_handles_empty_registry() {
-    let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     assert!(registered_link_by_instance(&links, 42).is_none());
 }
 
@@ -556,27 +425,20 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let server_key = identity::generate();
     let server_public = identity::encode_public(&server_key.verifying_key());
     let (server_endpoint, _) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::QuicFull,
+        crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let server_address = server_endpoint.local_addr().unwrap();
     let peers = std::collections::BTreeMap::from([(
         "client".to_owned(),
-        tinect::config::Peer {
-            public_key: identity::encode_public(&client_key.verifying_key()),
-            endpoints: Vec::new(),
-            upstream_dns: None,
+        crate::config::Peer {
             accept_connections: Some(true),
-            allow_transit: None,
-            allow_relay: None,
-            bind_addresses: Vec::new(),
-            routes: Vec::new(),
-            paths: Vec::new(),
+            ..crate::test_support::peer(identity::encode_public(&client_key.verifying_key()))
         },
     )]);
     let accept_key = server_key.clone();
@@ -584,7 +446,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         carrier::accept_with_bare(
             &server_endpoint,
             None,
-            tinect::config::CarrierProtocol::QuicFull,
+            crate::config::CarrierProtocol::QuicFull,
             &peers,
             false,
             "server",
@@ -594,12 +456,12 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         .unwrap()
     });
     let (client_endpoint, _) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::QuicFull,
+        crate::config::CarrierProtocol::QuicFull,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let client_link = Arc::new(
@@ -607,12 +469,12 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
             &client_endpoint,
             None,
             server_address,
-            tinect::config::CarrierProtocol::QuicFull,
+            crate::config::CarrierProtocol::QuicFull,
             "server",
             &server_public,
             "client",
             &client_key,
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
         )
         .await
         .unwrap(),
@@ -621,18 +483,17 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     let server_identity = identity::node_id(&server_key.verifying_key());
     let client_identity = identity::node_id(&client_key.verifying_key());
 
-    let runtime = Runtime::new(crate::daemon::test_support::minimal_config()).unwrap();
+    let runtime = Runtime::new(crate::test_support::minimal_config()).unwrap();
     runtime
         .links
         .lock()
-        .expect("link registry lock")
         .insert("client".into(), server_link.clone());
     let router = Arc::new(Router::new(
         server_identity.clone(),
-        tinect::policy::TransitPolicy::new(false, HashMap::new()),
+        crate::policy::TransitPolicy::new(false, HashMap::new()),
         runtime.links.clone(),
     ));
-    let supervisor = tinect::runtime::DaemonSupervisor::default();
+    let supervisor = crate::task::DaemonSupervisor::default();
     spawn_control_handler(
         server_link.clone(),
         ControlHandlerContext {
@@ -681,7 +542,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     // the initial outbound Snapshot.  A completed Snapshot may be
     // retransmitted after a lost ACK, while a Delta can be applied once
     // the receive direction is synchronized.
-    let client_snapshot = tinect::topology::LinkStateAdvertisement::new(
+    let client_snapshot = crate::topology::LinkStateAdvertisement::new(
         client_identity.clone(),
         &client_key,
         1,
@@ -689,7 +550,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         Vec::new(),
     );
     let snapshot = ControlMessage::TopologySync {
-        mode: tinect::control::TopologySyncMode::Snapshot,
+        mode: crate::control::TopologySyncMode::Snapshot,
         sync_id: 700,
         chunk_index: 0,
         chunk_count: 1,
@@ -722,7 +583,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
 
     client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 702,
             chunk_index: 0,
             chunk_count: 257,
@@ -743,7 +604,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
 
     client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 704,
             chunk_index: 0,
             chunk_count: 1,
@@ -762,12 +623,12 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         ControlMessage::TopologySyncAck { sync_id: 704 }
     ));
 
-    let delta = tinect::topology::LinkStateAdvertisement::new(
+    let delta = crate::topology::LinkStateAdvertisement::new(
         client_identity.clone(),
         &client_key,
         2,
         crate::daemon::support::unix_now() + 60,
-        vec![tinect::topology::LinkMetric {
+        vec![crate::topology::LinkMetric {
             node: server_identity.clone(),
             cost: 1,
             inner_mtu: 1200,
@@ -775,7 +636,7 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     );
     client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Delta,
+            mode: crate::control::TopologySyncMode::Delta,
             sync_id: 701,
             chunk_index: 0,
             chunk_count: 1,
@@ -823,11 +684,11 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
     // is consumed locally, while an opaque Forward frame is handed to
     // the single-consumer dispatcher queue.
     client_link
-        .send_physical(tinect::physical::PhysicalPayload::Keepalive)
+        .send_physical(crate::physical::PhysicalPayload::Keepalive)
         .unwrap();
 
-    let circuit_id = tinect::circuit::CircuitId([121; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([121; 16]);
+    let open = crate::circuit::OpenRequest::new(
         client_identity.clone(),
         &client_key,
         server_identity.clone(),
@@ -887,8 +748,8 @@ async fn control_handler_processes_exit_lifecycle_and_rejects_invalid_open() {
         matches!(broken, ControlMessage::CircuitBroken { circuit_id: id, .. } if id == circuit_id)
     );
 
-    let invalid_id = tinect::circuit::CircuitId([123; 16]);
-    let mut invalid = tinect::circuit::OpenRequest::new(
+    let invalid_id = crate::circuit::CircuitId([123; 16]);
+    let mut invalid = crate::circuit::OpenRequest::new(
         client_identity,
         &client_key,
         server_identity,
@@ -992,7 +853,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
     harness.acknowledge_initial_snapshot().await;
 
     let client_public = identity::encode_public(&harness.client_key.verifying_key());
-    let circuit_id = tinect::circuit::CircuitId([41; 16]);
+    let circuit_id = crate::circuit::CircuitId([41; 16]);
 
     let ack_waiter = harness
         .runtime
@@ -1033,7 +894,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
             .await
     );
 
-    let rejected_id = tinect::circuit::CircuitId([42; 16]);
+    let rejected_id = crate::circuit::CircuitId([42; 16]);
     let reject_waiter = harness
         .runtime
         .circuits
@@ -1078,7 +939,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         }
     );
 
-    let renewal_id = tinect::circuit::CircuitId([43; 16]);
+    let renewal_id = crate::circuit::CircuitId([43; 16]);
     let renew_waiter = harness
         .runtime
         .circuits
@@ -1118,7 +979,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         dataplane::OpenResult::RenewAcknowledged { counter: 9 }
     );
 
-    let broken_id = tinect::circuit::CircuitId([44; 16]);
+    let broken_id = crate::circuit::CircuitId([44; 16]);
     harness
         .runtime
         .circuits
@@ -1142,7 +1003,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         .send_control(&ControlMessage::circuit_broken(
             &harness.server_key,
             broken_id,
-            tinect::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
         ))
         .await
         .unwrap();
@@ -1161,7 +1022,7 @@ async fn control_handler_resolves_waiters_and_invalidates_broken_source_circuits
         .send_control(&ControlMessage::circuit_broken(
             &harness.client_key,
             broken_id,
-            tinect::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
         ))
         .await
         .unwrap();
@@ -1198,8 +1059,8 @@ async fn control_handler_ignores_stale_renewals_and_tracks_fec_health_transition
     assert!(harness.server_link.fec_enabled());
     assert!(harness.server_link.is_healthy());
 
-    let circuit_id = tinect::circuit::CircuitId([45; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([45; 16]);
+    let open = crate::circuit::OpenRequest::new(
         harness.client_identity.clone(),
         &harness.client_key,
         harness.server_identity.clone(),
@@ -1250,7 +1111,7 @@ async fn control_handler_ignores_stale_renewals_and_tracks_fec_health_transition
     harness.assert_no_client_control().await;
 
     let saturated_report = |report_id| {
-        ControlMessage::FecReport(tinect::fec::FecReport {
+        ControlMessage::FecReport(crate::fec::FecReport {
             report_id,
             samples: 128,
             loss_ppm: 1_000_000,
@@ -1280,7 +1141,7 @@ async fn control_handler_ignores_stale_renewals_and_tracks_fec_health_transition
     .unwrap();
 
     let valid_report = |report_id| {
-        ControlMessage::FecReport(tinect::fec::FecReport {
+        ControlMessage::FecReport(crate::fec::FecReport {
             report_id,
             samples: 128,
             loss_ppm: 100_000,
@@ -1332,7 +1193,7 @@ async fn control_handler_ignores_stale_renewals_and_tracks_fec_health_transition
             reason_code,
             ..
         } if id == circuit_id
-            && reason_code == tinect::control::CIRCUIT_RENEW_REJECTED_REASON
+            && reason_code == crate::control::CIRCUIT_RENEW_REJECTED_REASON
     ));
 
     harness.shutdown().await;
@@ -1342,8 +1203,8 @@ fn test_lsa(
     origin: &str,
     key: &ed25519_dalek::SigningKey,
     sequence: u64,
-) -> tinect::topology::LinkStateAdvertisement {
-    tinect::topology::LinkStateAdvertisement::new(
+) -> crate::topology::LinkStateAdvertisement {
+    crate::topology::LinkStateAdvertisement::new(
         origin,
         key,
         sequence,
@@ -1381,7 +1242,7 @@ async fn control_handler_requests_recovery_when_delta_precedes_snapshot() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Delta,
+            mode: crate::control::TopologySyncMode::Delta,
             sync_id: 701,
             chunk_index: 0,
             chunk_count: 1,
@@ -1404,7 +1265,7 @@ async fn control_handler_invalidates_assembly_on_chunk_count_mismatch() {
     harness.acknowledge_initial_snapshot().await;
     let lsa = test_lsa(&harness.client_identity, &harness.client_key, 1);
     let chunk = |index: u16, count: u16| ControlMessage::TopologySync {
-        mode: tinect::control::TopologySyncMode::Snapshot,
+        mode: crate::control::TopologySyncMode::Snapshot,
         sync_id: 900,
         chunk_index: index,
         chunk_count: count,
@@ -1434,12 +1295,12 @@ async fn control_handler_requests_recovery_when_snapshot_apply_is_rejected() {
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
     // An LSA listing itself as a neighbor is rejected by snapshot apply.
-    let self_neighbor = tinect::topology::LinkStateAdvertisement::new(
+    let self_neighbor = crate::topology::LinkStateAdvertisement::new(
         harness.client_identity.clone(),
         &harness.client_key,
         1,
         crate::daemon::support::unix_now() + 60,
-        vec![tinect::topology::LinkMetric {
+        vec![crate::topology::LinkMetric {
             node: harness.client_identity.clone(),
             cost: 1,
             inner_mtu: 1200,
@@ -1448,7 +1309,7 @@ async fn control_handler_requests_recovery_when_snapshot_apply_is_rejected() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 910,
             chunk_index: 0,
             chunk_count: 1,
@@ -1475,7 +1336,7 @@ async fn control_handler_prunes_oversized_snapshot_assemblies() {
         harness
             .client_link
             .send_control(&ControlMessage::TopologySync {
-                mode: tinect::control::TopologySyncMode::Snapshot,
+                mode: crate::control::TopologySyncMode::Snapshot,
                 sync_id: 920,
                 chunk_index: index,
                 chunk_count: 70,
@@ -1500,7 +1361,7 @@ async fn control_handler_evicts_old_completed_snapshot_ids() {
         harness
             .client_link
             .send_control(&ControlMessage::TopologySync {
-                mode: tinect::control::TopologySyncMode::Snapshot,
+                mode: crate::control::TopologySyncMode::Snapshot,
                 sync_id,
                 chunk_index: 0,
                 chunk_count: 1,
@@ -1559,7 +1420,7 @@ async fn control_handler_cleans_up_registry_when_link_closes_during_assembly() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 930,
             chunk_index: 0,
             chunk_count: 2,
@@ -1604,7 +1465,7 @@ async fn control_handler_closes_link_when_initial_snapshot_send_fails() {
 #[tokio::test]
 async fn notify_broken_logs_when_link_send_fails() {
     let harness = LiveControlHarness::new_without_handler(0).await;
-    let circuit_id = tinect::circuit::CircuitId([77; 16]);
+    let circuit_id = crate::circuit::CircuitId([77; 16]);
     let instance = harness.server_link.instance();
     harness.server_link.close("notify broken delivery test");
     notify_broken(
@@ -1629,7 +1490,7 @@ async fn wait_for_any_link_returns_registered_link_or_times_out() {
     .expect("registered link is returned immediately");
     assert_eq!(found.instance(), harness.server_link.instance());
 
-    let empty: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let empty: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     assert!(
         wait_for_any_link(&empty, &opens, std::time::Duration::ZERO)
             .await
@@ -1647,7 +1508,7 @@ async fn wait_for_any_link_returns_registered_link_or_times_out() {
 async fn control_handler_ignores_invalid_renew_acknowledgements() {
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
-    let circuit_id = tinect::circuit::CircuitId([151; 16]);
+    let circuit_id = crate::circuit::CircuitId([151; 16]);
     let mut invalid = ControlMessage::circuit_renew_ack(&harness.client_key, circuit_id, 1);
     if let ControlMessage::CircuitRenewAck { signature, .. } = &mut invalid {
         corrupt_signature(signature);
@@ -1676,7 +1537,7 @@ async fn control_handler_forwards_accepted_topology_deltas() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 800,
             chunk_index: 0,
             chunk_count: 1,
@@ -1690,12 +1551,12 @@ async fn control_handler_forwards_accepted_topology_deltas() {
     ));
     // A newer LSA that adds a neighbor is accepted as a Delta and fans
     // out to the control plane.
-    let delta = tinect::topology::LinkStateAdvertisement::new(
+    let delta = crate::topology::LinkStateAdvertisement::new(
         harness.client_identity.clone(),
         &harness.client_key,
         2,
         crate::daemon::support::unix_now() + 60,
-        vec![tinect::topology::LinkMetric {
+        vec![crate::topology::LinkMetric {
             node: harness.server_identity.clone(),
             cost: 1,
             inner_mtu: 1200,
@@ -1704,7 +1565,7 @@ async fn control_handler_forwards_accepted_topology_deltas() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Delta,
+            mode: crate::control::TopologySyncMode::Delta,
             sync_id: 801,
             chunk_index: 0,
             chunk_count: 1,
@@ -1726,7 +1587,7 @@ async fn control_handler_ignores_superseded_and_stale_snapshot_chunks() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 900,
             chunk_index: 0,
             chunk_count: 2,
@@ -1738,7 +1599,7 @@ async fn control_handler_ignores_superseded_and_stale_snapshot_chunks() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 901,
             chunk_index: 0,
             chunk_count: 1,
@@ -1754,7 +1615,7 @@ async fn control_handler_ignores_superseded_and_stale_snapshot_chunks() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 900,
             chunk_index: 1,
             chunk_count: 2,
@@ -1766,7 +1627,7 @@ async fn control_handler_ignores_superseded_and_stale_snapshot_chunks() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 899,
             chunk_index: 0,
             chunk_count: 1,
@@ -1784,7 +1645,7 @@ async fn control_handler_rejects_conflicting_duplicate_snapshot_chunks() {
     harness.acknowledge_initial_snapshot().await;
     let first = test_lsa(&harness.client_identity, &harness.client_key, 1);
     let chunk = |advertisements: Vec<_>| ControlMessage::TopologySync {
-        mode: tinect::control::TopologySyncMode::Snapshot,
+        mode: crate::control::TopologySyncMode::Snapshot,
         sync_id: 905,
         chunk_index: 0,
         chunk_count: 2,
@@ -1843,7 +1704,7 @@ async fn control_handler_merges_snapshot_request_while_pending() {
 async fn control_handler_ignores_forged_signed_messages() {
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
-    let circuit_id = tinect::circuit::CircuitId([161; 16]);
+    let circuit_id = crate::circuit::CircuitId([161; 16]);
     let mut forged_ack = ControlMessage::open_ack(&harness.client_key, circuit_id);
     if let ControlMessage::OpenAck { signature, .. } = &mut forged_ack {
         corrupt_signature(signature);
@@ -1909,7 +1770,7 @@ async fn control_handler_ignores_forged_signed_messages() {
 async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
     let harness = LiveControlHarness::new_with_transit(
         0,
-        tinect::policy::TransitPolicy::new(true, HashMap::new()),
+        crate::policy::TransitPolicy::new(true, HashMap::new()),
     )
     .await;
     harness.acknowledge_initial_snapshot().await;
@@ -1927,15 +1788,14 @@ async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
         bytes[..4].copy_from_slice(&index.to_le_bytes());
         labels
             .write()
-            .expect("relay label lock")
             .install(
-                tinect::circuit::CircuitId(bytes),
+                crate::circuit::CircuitId(bytes),
                 harness.client_link.clone(),
             )
             .expect("label table fill");
     }
-    let circuit_id = tinect::circuit::CircuitId([171; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([171; 16]);
+    let open = crate::circuit::OpenRequest::new(
         harness.client_identity.clone(),
         &harness.client_key,
         harness.client_identity.clone(),
@@ -1963,7 +1823,7 @@ async fn control_handler_rejects_relay_open_when_forward_label_table_is_full() {
 async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
     let harness = LiveControlHarness::new_with_transit(
         0,
-        tinect::policy::TransitPolicy::new(true, HashMap::new()),
+        crate::policy::TransitPolicy::new(true, HashMap::new()),
     )
     .await;
     harness.acknowledge_initial_snapshot().await;
@@ -1974,8 +1834,8 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
 
     // A three-hop OPEN whose next hop is the source itself exercises the
     // relay binding and forwarding path on the loopback pair.
-    let open_circuit = |circuit_id: tinect::circuit::CircuitId, seed: u8| {
-        tinect::circuit::OpenRequest::new(
+    let open_circuit = |circuit_id: crate::circuit::CircuitId, seed: u8| {
+        crate::circuit::OpenRequest::new(
             harness.client_identity.clone(),
             &harness.client_key,
             harness.client_identity.clone(),
@@ -1989,7 +1849,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
         )
     };
 
-    let x1 = tinect::circuit::CircuitId([131; 16]);
+    let x1 = crate::circuit::CircuitId([131; 16]);
     harness
         .client_link
         .send_control(&ControlMessage::Open(open_circuit(x1, 132)))
@@ -2054,7 +1914,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
 
     // OPEN rejection from the next hop is relayed back and aborts the
     // binding.
-    let x2 = tinect::circuit::CircuitId([133; 16]);
+    let x2 = crate::circuit::CircuitId([133; 16]);
     harness
         .client_link
         .send_control(&ControlMessage::Open(open_circuit(x2, 134)))
@@ -2081,7 +1941,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
 
     // A circuit-broken notification signed by the first hop is relayed
     // back to the source and the binding is aborted.
-    let x3 = tinect::circuit::CircuitId([135; 16]);
+    let x3 = crate::circuit::CircuitId([135; 16]);
     harness
         .client_link
         .send_control(&ControlMessage::Open(open_circuit(x3, 136)))
@@ -2096,7 +1956,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
         .send_control(&ControlMessage::circuit_broken(
             &harness.client_key,
             x3,
-            tinect::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
         ))
         .await
         .unwrap();
@@ -2112,7 +1972,7 @@ async fn control_handler_relays_circuit_lifecycle_messages_back_to_source() {
 async fn control_handler_rejects_relay_open_with_missing_next_hop() {
     let harness = LiveControlHarness::new_with_transit(
         0,
-        tinect::policy::TransitPolicy::new(true, HashMap::new()),
+        crate::policy::TransitPolicy::new(true, HashMap::new()),
     )
     .await;
     harness.acknowledge_initial_snapshot().await;
@@ -2121,8 +1981,8 @@ async fn control_handler_rejects_relay_open_with_missing_next_hop() {
         .set_relay_permissions(HashMap::from([(harness.client_identity.clone(), true)]))
         .await;
     let ghost = "ab".repeat(16);
-    let circuit_id = tinect::circuit::CircuitId([81; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([81; 16]);
+    let open = crate::circuit::OpenRequest::new(
         harness.client_identity.clone(),
         &harness.client_key,
         ghost.clone(),
@@ -2154,7 +2014,7 @@ async fn control_handler_rejects_relay_open_with_missing_next_hop() {
 
 #[tokio::test]
 async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
-    crate::daemon::test_support::backdate_monotonic_epoch();
+    crate::circuit::backdate_monotonic_epoch();
     let client_key = identity::generate();
     let server_key = identity::generate();
     let downstream_key = identity::generate();
@@ -2164,12 +2024,12 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     let server_public = identity::encode_public(&server_key.verifying_key());
 
     let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::Quic,
+        crate::config::CarrierProtocol::Quic,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let server_address = server_endpoint.local_addr().unwrap();
@@ -2177,16 +2037,9 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     let peer = |name: &str, key: &ed25519_dalek::SigningKey| {
         (
             name.to_owned(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
+            crate::config::Peer {
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&key.verifying_key()))
             },
         )
     };
@@ -2203,7 +2056,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             carrier::accept_with_bare_and_fec(
                 &endpoint,
                 bare.as_ref(),
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
                 "server",
@@ -2223,7 +2076,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             carrier::accept_with_bare_and_fec(
                 &endpoint,
                 bare.as_ref(),
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
                 "server",
@@ -2236,12 +2089,12 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     });
 
     let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::Quic,
+        crate::config::CarrierProtocol::Quic,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let client_link = Arc::new(
@@ -2249,24 +2102,24 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             &client_endpoint,
             client_bare.as_ref(),
             server_address,
-            tinect::config::CarrierProtocol::Quic,
+            crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
             "client",
             &client_key,
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             0,
         )
         .await
         .unwrap(),
     );
     let (downstream_endpoint, downstream_bare) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::Quic,
+        crate::config::CarrierProtocol::Quic,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let downstream_link = Arc::new(
@@ -2274,12 +2127,12 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             &downstream_endpoint,
             downstream_bare.as_ref(),
             server_address,
-            tinect::config::CarrierProtocol::Quic,
+            crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
             "downstream",
             &downstream_key,
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             0,
         )
         .await
@@ -2294,7 +2147,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             (second_accept, first_accept)
         };
 
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.id = "server".into();
     config
         .peers
@@ -2304,13 +2157,13 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut registered = runtime.links.lock().expect("link registry lock");
+        let mut registered = runtime.links.lock();
         registered.insert("client".into(), server_client_link.clone());
         registered.insert("downstream".into(), server_downstream_link.clone());
     }
     let router = Arc::new(Router::new(
         server_identity.clone(),
-        tinect::policy::TransitPolicy::new(
+        crate::policy::TransitPolicy::new(
             false,
             HashMap::from([(client_identity.clone(), Some(true))]),
         ),
@@ -2319,7 +2172,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
     router
         .set_relay_permissions(HashMap::from([(client_identity.clone(), true)]))
         .await;
-    let supervisor = tinect::runtime::DaemonSupervisor::default();
+    let supervisor = crate::task::DaemonSupervisor::default();
     spawn_control_handler(
         server_client_link.clone(),
         ControlHandlerContext {
@@ -2339,8 +2192,8 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .await
         .unwrap();
 
-    let open = |circuit_id: tinect::circuit::CircuitId, seed: u8| {
-        tinect::circuit::OpenRequest::new(
+    let open = |circuit_id: crate::circuit::CircuitId, seed: u8| {
+        crate::circuit::OpenRequest::new(
             client_identity.clone(),
             &client_key,
             downstream_identity.clone(),
@@ -2353,9 +2206,9 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
             [seed; 32],
         )
     };
-    let x1 = tinect::circuit::CircuitId([141; 16]);
-    let x2 = tinect::circuit::CircuitId([142; 16]);
-    let x3 = tinect::circuit::CircuitId([143; 16]);
+    let x1 = crate::circuit::CircuitId([141; 16]);
+    let x2 = crate::circuit::CircuitId([142; 16]);
+    let x3 = crate::circuit::CircuitId([143; 16]);
     // Fill the downstream Link's reverse label table so the reverse
     // install of a relayed OPEN fails after the forward install.
     let downstream_labels = router.relay_labels_for(server_downstream_link.instance());
@@ -2364,11 +2217,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         bytes[..4].copy_from_slice(&index.to_le_bytes());
         downstream_labels
             .write()
-            .expect("relay label lock")
-            .install(
-                tinect::circuit::CircuitId(bytes),
-                server_client_link.clone(),
-            )
+            .install(crate::circuit::CircuitId(bytes), server_client_link.clone())
             .expect("reverse label table fill");
     }
     client_link
@@ -2427,7 +2276,7 @@ async fn control_handler_rejects_relay_lifecycle_when_outgoing_link_is_dead() {
         .unwrap();
 
     // A fresh OPEN whose next hop is dead is rejected as retryable.
-    let x4 = tinect::circuit::CircuitId([147; 16]);
+    let x4 = crate::circuit::CircuitId([147; 16]);
     client_link
         .send_control(&ControlMessage::Open(open(x4, 148)))
         .await
@@ -2478,7 +2327,7 @@ async fn control_handler_resent_snapshot_after_ack_timeout_and_prunes_expired_as
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 940,
             chunk_index: 0,
             chunk_count: 2,
@@ -2497,7 +2346,7 @@ async fn control_handler_resent_snapshot_after_ack_timeout_and_prunes_expired_as
     .unwrap();
     let ControlMessage::TopologySync {
         sync_id: resent_id,
-        mode: tinect::control::TopologySyncMode::Snapshot,
+        mode: crate::control::TopologySyncMode::Snapshot,
         ..
     } = resent
     else {
@@ -2570,7 +2419,7 @@ async fn control_handler_prunes_expired_assembly_without_pending_snapshot() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 950,
             chunk_index: 0,
             chunk_count: 2,
@@ -2595,7 +2444,7 @@ async fn control_handler_prunes_expired_assembly_without_pending_snapshot() {
 
 #[tokio::test]
 async fn control_admission_retry_surfaces_error_after_exhausting_attempts() {
-    let link = ControlTestLink::new([
+    let link = control_test_link([
         Err(LinkError::AdmissionRejected),
         Err(LinkError::ControlStreamTimeout),
         Err(LinkError::AdmissionRejected),
@@ -2604,24 +2453,21 @@ async fn control_admission_retry_surfaces_error_after_exhausting_attempts() {
         send_control_with_admission_retry(&link, &ControlMessage::Ping).await,
         Err(carrier::CarrierError::AdmissionRejected)
     ));
-    assert_eq!(link.messages().len(), CONTROL_ADMISSION_RETRY_ATTEMPTS);
+    assert_eq!(link.controls().len(), CONTROL_ADMISSION_RETRY_ATTEMPTS);
 }
 
 #[tokio::test]
 async fn wait_for_any_link_wakes_when_a_link_registers() {
     let harness = LiveControlHarness::new_without_handler(0).await;
     let opens = harness.runtime.circuits.opens.clone();
-    let registry: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let registry: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let registering = tokio::spawn({
         let registry = registry.clone();
         let opens = opens.clone();
         let link = harness.server_link.clone();
         async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            registry
-                .lock()
-                .expect("link registry lock")
-                .insert("client".into(), link);
+            registry.lock().insert("client".into(), link);
             opens.request_reconcile();
         }
     });
@@ -2656,7 +2502,7 @@ async fn control_handler_flushes_queued_topology_deltas_once_ready() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 960,
             chunk_index: 0,
             chunk_count: 1,
@@ -2684,7 +2530,7 @@ async fn control_handler_flushes_queued_topology_deltas_once_ready() {
     for _ in 0..2 {
         match harness.recv_client_control().await {
             ControlMessage::TopologySync {
-                mode: tinect::control::TopologySyncMode::Delta,
+                mode: crate::control::TopologySyncMode::Delta,
                 ..
             } => flushed_delta = true,
             ControlMessage::Pong => pong = true,
@@ -2719,7 +2565,7 @@ async fn control_handler_resends_snapshot_after_inbound_recovery() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 970,
             chunk_index: 0,
             chunk_count: 1,
@@ -2734,7 +2580,7 @@ async fn control_handler_resends_snapshot_after_inbound_recovery() {
         match harness.recv_client_control().await {
             ControlMessage::TopologySyncAck { sync_id: 970 } => acknowledged = true,
             ControlMessage::TopologySync {
-                mode: tinect::control::TopologySyncMode::Snapshot,
+                mode: crate::control::TopologySyncMode::Snapshot,
                 sync_id,
                 ..
             } => resent = Some(sync_id),
@@ -2797,7 +2643,7 @@ async fn control_handler_closes_when_inbound_recovery_resend_exhausts_budget() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 980,
             chunk_index: 0,
             chunk_count: 1,
@@ -2824,12 +2670,11 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
         .runtime
         .links
         .lock()
-        .expect("link registry lock")
         .insert("client".into(), harness.client_link.clone());
     for report_id in 1..=3u64 {
         harness
             .client_link
-            .send_control(&ControlMessage::FecReport(tinect::fec::FecReport {
+            .send_control(&ControlMessage::FecReport(crate::fec::FecReport {
                 report_id,
                 samples: 128,
                 loss_ppm: 1_000_000,
@@ -2855,7 +2700,7 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
         .client_link
         .send_control(&ControlMessage::circuit_close(
             &harness.client_key,
-            tinect::circuit::CircuitId([191; 16]),
+            crate::circuit::CircuitId([191; 16]),
             1,
             1,
         ))
@@ -2867,7 +2712,7 @@ async fn control_handler_ignores_fec_health_for_replaced_links_and_unknown_close
 
 #[tokio::test]
 async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_closes() {
-    crate::daemon::test_support::backdate_monotonic_epoch();
+    crate::circuit::backdate_monotonic_epoch();
     let client_key = identity::generate();
     let server_key = identity::generate();
     let downstream_key = identity::generate();
@@ -2877,12 +2722,12 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     let server_public = identity::encode_public(&server_key.verifying_key());
 
     let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::Quic,
+        crate::config::CarrierProtocol::Quic,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let server_address = server_endpoint.local_addr().unwrap();
@@ -2890,16 +2735,9 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     let peer = |name: &str, key: &ed25519_dalek::SigningKey| {
         (
             name.to_owned(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
+            crate::config::Peer {
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&key.verifying_key()))
             },
         )
     };
@@ -2916,7 +2754,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             carrier::accept_with_bare_and_fec(
                 &endpoint,
                 bare.as_ref(),
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
                 "server",
@@ -2936,7 +2774,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             carrier::accept_with_bare_and_fec(
                 &endpoint,
                 bare.as_ref(),
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 &peers,
                 false,
                 "server",
@@ -2949,12 +2787,12 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     });
 
     let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::Quic,
+        crate::config::CarrierProtocol::Quic,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let client_link = Arc::new(
@@ -2962,24 +2800,24 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             &client_endpoint,
             client_bare.as_ref(),
             server_address,
-            tinect::config::CarrierProtocol::Quic,
+            crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
             "client",
             &client_key,
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             0,
         )
         .await
         .unwrap(),
     );
     let (downstream_endpoint, downstream_bare) = carrier::endpoint_with_options_and_bare(
-        tinect::config::CarrierProtocol::Quic,
+        crate::config::CarrierProtocol::Quic,
         "127.0.0.1:0".parse().unwrap(),
-        &tinect::config::LinkHealthConfig::default(),
+        &crate::config::LinkHealthConfig::default(),
         None,
         None,
-        Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
     )
     .unwrap();
     let downstream_link = Arc::new(
@@ -2987,12 +2825,12 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             &downstream_endpoint,
             downstream_bare.as_ref(),
             server_address,
-            tinect::config::CarrierProtocol::Quic,
+            crate::config::CarrierProtocol::Quic,
             "server",
             &server_public,
             "downstream",
             &downstream_key,
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             0,
         )
         .await
@@ -3007,7 +2845,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             (second_accept, first_accept)
         };
 
-    let mut config = crate::daemon::test_support::minimal_config();
+    let mut config = crate::test_support::minimal_config();
     config.id = "server".into();
     config
         .peers
@@ -3017,13 +2855,13 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
         .insert("downstream".into(), peer("downstream", &downstream_key).1);
     let runtime = Runtime::new(config).unwrap();
     {
-        let mut registered = runtime.links.lock().expect("link registry lock");
+        let mut registered = runtime.links.lock();
         registered.insert("client".into(), server_client_link.clone());
         registered.insert("downstream".into(), server_downstream_link.clone());
     }
     let router = Arc::new(Router::new(
         server_identity.clone(),
-        tinect::policy::TransitPolicy::new(
+        crate::policy::TransitPolicy::new(
             false,
             HashMap::from([(client_identity.clone(), Some(true))]),
         ),
@@ -3032,7 +2870,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     router
         .set_relay_permissions(HashMap::from([(client_identity.clone(), true)]))
         .await;
-    let supervisor = tinect::runtime::DaemonSupervisor::default();
+    let supervisor = crate::task::DaemonSupervisor::default();
     for link in [&server_client_link, &server_downstream_link] {
         spawn_control_handler(
             link.clone(),
@@ -3055,8 +2893,8 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
     }
 
     // Establish a relay binding client -> server -> downstream.
-    let circuit_id = tinect::circuit::CircuitId([201; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([201; 16]);
+    let open = crate::circuit::OpenRequest::new(
         client_identity.clone(),
         &client_key,
         downstream_identity.clone(),
@@ -3087,7 +2925,7 @@ async fn control_handler_notifies_broken_circuits_when_relay_outgoing_link_close
             reason_code,
             ..
         } if id == circuit_id
-            && reason_code == tinect::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED
+            && reason_code == crate::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED
     ));
 
     client_link.close("broken notification test complete");
@@ -3146,19 +2984,6 @@ async fn wait_until_topology_ready(link: &Arc<carrier::Link>) {
 }
 
 #[tokio::test]
-async fn control_test_link_handle_exposes_static_metadata() {
-    let link = ControlTestLink::new([]);
-    assert_eq!(link.peer_name(), "test-peer");
-    assert_eq!(link.peer_identity(), "test-identity");
-    assert_eq!(link.instance(), 7);
-    assert!(link.is_healthy());
-    link.send_forward(&[1, 2, 3]).unwrap();
-    // With no scripted outcomes left the stub defaults to success.
-    link.send_control(&ControlMessage::Ping).await.unwrap();
-    assert_eq!(link.messages().len(), 1);
-}
-
-#[tokio::test]
 async fn control_handler_closes_link_when_delta_flush_fails() {
     init_tracing();
     let harness = LiveControlHarness::new(0).await;
@@ -3169,7 +2994,7 @@ async fn control_handler_closes_link_when_delta_flush_fails() {
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 990,
             chunk_index: 0,
             chunk_count: 1,
@@ -3185,13 +3010,13 @@ async fn control_handler_closes_link_when_delta_flush_fails() {
     // A single LSA whose neighbor list exceeds the reliable control
     // message limit cannot be chunked: the flush fails before any frame
     // is written and the handler closes the Link.
-    let huge = tinect::topology::LinkStateAdvertisement::new(
+    let huge = crate::topology::LinkStateAdvertisement::new(
         harness.server_identity.clone(),
         &harness.server_key,
         2,
         crate::daemon::support::unix_now() + 60,
         vec![
-            tinect::topology::LinkMetric {
+            crate::topology::LinkMetric {
                 node: harness.server_identity.clone(),
                 cost: 1,
                 inner_mtu: 1200,
@@ -3218,7 +3043,7 @@ async fn control_handler_marks_inbound_unsynchronized_when_snapshot_reack_fails(
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
     let snapshot = ControlMessage::TopologySync {
-        mode: tinect::control::TopologySyncMode::Snapshot,
+        mode: crate::control::TopologySyncMode::Snapshot,
         sync_id: 991,
         chunk_index: 0,
         chunk_count: 1,
@@ -3256,7 +3081,7 @@ async fn control_handler_marks_inbound_unsynchronized_when_snapshot_ack_fails() 
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 992,
             chunk_index: 0,
             chunk_count: 1,
@@ -3310,7 +3135,7 @@ async fn control_handler_resends_snapshot_after_inbound_recovery_within_bounds()
     harness
         .client_link
         .send_control(&ControlMessage::TopologySync {
-            mode: tinect::control::TopologySyncMode::Snapshot,
+            mode: crate::control::TopologySyncMode::Snapshot,
             sync_id: 993,
             chunk_index: 0,
             chunk_count: 1,
@@ -3321,7 +3146,7 @@ async fn control_handler_resends_snapshot_after_inbound_recovery_within_bounds()
     let sync_id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             if let ControlMessage::TopologySync {
-                mode: tinect::control::TopologySyncMode::Snapshot,
+                mode: crate::control::TopologySyncMode::Snapshot,
                 sync_id,
                 ..
             } = harness.recv_client_control().await
@@ -3402,8 +3227,8 @@ async fn control_handler_logs_exit_open_ack_send_failure() {
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
     saturate_control_streams(&harness.server_link).await;
-    let circuit_id = tinect::circuit::CircuitId([181; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([181; 16]);
+    let open = crate::circuit::OpenRequest::new(
         harness.client_identity.clone(),
         &harness.client_key,
         harness.server_identity.clone(),
@@ -3435,8 +3260,8 @@ async fn control_handler_logs_exit_renew_ack_send_failure() {
     init_tracing();
     let harness = LiveControlHarness::new(0).await;
     harness.acknowledge_initial_snapshot().await;
-    let circuit_id = tinect::circuit::CircuitId([183; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([183; 16]);
+    let open = crate::circuit::OpenRequest::new(
         harness.client_identity.clone(),
         &harness.client_key,
         harness.server_identity.clone(),
@@ -3489,7 +3314,7 @@ async fn control_handler_logs_renew_rejection_feedback_send_failure() {
         .client_link
         .send_control(&ControlMessage::circuit_renew(
             &harness.client_key,
-            tinect::circuit::CircuitId([185; 16]),
+            crate::circuit::CircuitId([185; 16]),
             1,
         ))
         .await
@@ -3509,7 +3334,7 @@ async fn notify_broken_retries_send_timeouts_and_logs_terminal_failures() {
     init_tracing();
     let harness = LiveControlHarness::new_without_handler(0).await;
     saturate_control_streams(&harness.server_link).await;
-    let circuit_id = tinect::circuit::CircuitId([79; 16]);
+    let circuit_id = crate::circuit::CircuitId([79; 16]);
     let broken = vec![(harness.server_link.instance(), circuit_id)];
     // Each attempt times out after 500 ms while the stream backlog stays
     // full; three attempts plus backoff bound the notification effort.
@@ -3537,7 +3362,7 @@ async fn control_handler_logs_fec_health_transition_warnings() {
     mark_link(&harness.runtime.state, "client", true, None).await;
 
     let report = |report_id: u64, loss_ppm: u32| {
-        ControlMessage::FecReport(tinect::fec::FecReport {
+        ControlMessage::FecReport(crate::fec::FecReport {
             report_id,
             samples: 128,
             loss_ppm,
@@ -3608,12 +3433,12 @@ struct ThreeNodeHarness {
     server_endpoint: Arc<quinn::Endpoint>,
     runtime: Runtime,
     router: Arc<Router>,
-    supervisor: tinect::runtime::DaemonSupervisor,
+    supervisor: crate::task::DaemonSupervisor,
 }
 
 impl ThreeNodeHarness {
     async fn new() -> Self {
-        crate::daemon::test_support::backdate_monotonic_epoch();
+        crate::circuit::backdate_monotonic_epoch();
         let client_key = identity::generate();
         let server_key = identity::generate();
         let downstream_key = identity::generate();
@@ -3623,12 +3448,12 @@ impl ThreeNodeHarness {
         let server_public = identity::encode_public(&server_key.verifying_key());
 
         let (server_endpoint, server_bare) = carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
+            crate::config::CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             None,
             None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
         )
         .unwrap();
         let server_address = server_endpoint.local_addr().unwrap();
@@ -3636,16 +3461,9 @@ impl ThreeNodeHarness {
         let peer = |name: &str, key: &ed25519_dalek::SigningKey| {
             (
                 name.to_owned(),
-                tinect::config::Peer {
-                    public_key: identity::encode_public(&key.verifying_key()),
-                    endpoints: Vec::new(),
-                    upstream_dns: None,
+                crate::config::Peer {
                     accept_connections: Some(true),
-                    allow_transit: None,
-                    allow_relay: None,
-                    bind_addresses: Vec::new(),
-                    routes: Vec::new(),
-                    paths: Vec::new(),
+                    ..crate::test_support::peer(identity::encode_public(&key.verifying_key()))
                 },
             )
         };
@@ -3662,7 +3480,7 @@ impl ThreeNodeHarness {
                 carrier::accept_with_bare_and_fec(
                     &endpoint,
                     bare.as_ref(),
-                    tinect::config::CarrierProtocol::Quic,
+                    crate::config::CarrierProtocol::Quic,
                     &peers,
                     false,
                     "server",
@@ -3682,7 +3500,7 @@ impl ThreeNodeHarness {
                 carrier::accept_with_bare_and_fec(
                     &endpoint,
                     bare.as_ref(),
-                    tinect::config::CarrierProtocol::Quic,
+                    crate::config::CarrierProtocol::Quic,
                     &peers,
                     false,
                     "server",
@@ -3695,12 +3513,12 @@ impl ThreeNodeHarness {
         });
 
         let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
+            crate::config::CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             None,
             None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
         )
         .unwrap();
         let client_link = Arc::new(
@@ -3708,24 +3526,24 @@ impl ThreeNodeHarness {
                 &client_endpoint,
                 client_bare.as_ref(),
                 server_address,
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 "server",
                 &server_public,
                 "client",
                 &client_key,
-                &tinect::config::LinkHealthConfig::default(),
+                &crate::config::LinkHealthConfig::default(),
                 0,
             )
             .await
             .unwrap(),
         );
         let (downstream_endpoint, downstream_bare) = carrier::endpoint_with_options_and_bare(
-            tinect::config::CarrierProtocol::Quic,
+            crate::config::CarrierProtocol::Quic,
             "127.0.0.1:0".parse().unwrap(),
-            &tinect::config::LinkHealthConfig::default(),
+            &crate::config::LinkHealthConfig::default(),
             None,
             None,
-            Some(tinect::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
+            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
         )
         .unwrap();
         let downstream_link = Arc::new(
@@ -3733,12 +3551,12 @@ impl ThreeNodeHarness {
                 &downstream_endpoint,
                 downstream_bare.as_ref(),
                 server_address,
-                tinect::config::CarrierProtocol::Quic,
+                crate::config::CarrierProtocol::Quic,
                 "server",
                 &server_public,
                 "downstream",
                 &downstream_key,
-                &tinect::config::LinkHealthConfig::default(),
+                &crate::config::LinkHealthConfig::default(),
                 0,
             )
             .await
@@ -3753,7 +3571,7 @@ impl ThreeNodeHarness {
                 (second_accept, first_accept)
             };
 
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.id = "server".into();
         config
             .peers
@@ -3763,13 +3581,13 @@ impl ThreeNodeHarness {
             .insert("downstream".into(), peer("downstream", &downstream_key).1);
         let runtime = Runtime::new(config).unwrap();
         {
-            let mut registered = runtime.links.lock().expect("link registry lock");
+            let mut registered = runtime.links.lock();
             registered.insert("client".into(), server_client_link.clone());
             registered.insert("downstream".into(), server_downstream_link.clone());
         }
         let router = Arc::new(Router::new(
             server_identity.clone(),
-            tinect::policy::TransitPolicy::new(
+            crate::policy::TransitPolicy::new(
                 false,
                 HashMap::from([(client_identity.clone(), Some(true))]),
             ),
@@ -3778,7 +3596,7 @@ impl ThreeNodeHarness {
         router
             .set_relay_permissions(HashMap::from([(client_identity.clone(), true)]))
             .await;
-        let supervisor = tinect::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
 
         Self {
             client_key,
@@ -3827,8 +3645,8 @@ impl ThreeNodeHarness {
 
     /// Install a client -> server -> downstream relay binding exactly as
     /// the control handler would after an accepted relay OPEN.
-    async fn install_relay_binding(&self, circuit_id: tinect::circuit::CircuitId, seed: u8) {
-        let open = tinect::circuit::OpenRequest::new(
+    async fn install_relay_binding(&self, circuit_id: crate::circuit::CircuitId, seed: u8) {
+        let open = crate::circuit::OpenRequest::new(
             self.client_identity.clone(),
             &self.client_key,
             self.downstream_identity.clone(),
@@ -3849,19 +3667,17 @@ impl ThreeNodeHarness {
         self.router
             .relay_labels_for(self.server_client_link.instance())
             .write()
-            .expect("relay label lock")
             .install(circuit_id, binding.outgoing.clone())
             .expect("forward label install");
         self.router
             .relay_labels_for(binding.outgoing.instance())
             .write()
-            .expect("relay label lock")
             .install(circuit_id, self.server_client_link.clone())
             .expect("reverse label install");
     }
 
     /// Wait until the relay binding for `circuit_id` has been aborted.
-    async fn wait_relay_binding_aborted(&self, circuit_id: tinect::circuit::CircuitId) {
+    async fn wait_relay_binding_aborted(&self, circuit_id: crate::circuit::CircuitId) {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 if self
@@ -3916,10 +3732,10 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
     // Keep the downstream handler out of its snapshot recovery loop.
     ThreeNodeHarness::acknowledge_initial_snapshot(&harness.downstream_link).await;
 
-    let ack_circuit = tinect::circuit::CircuitId([221; 16]);
-    let reject_circuit = tinect::circuit::CircuitId([222; 16]);
-    let renew_ack_circuit = tinect::circuit::CircuitId([223; 16]);
-    let broken_circuit = tinect::circuit::CircuitId([224; 16]);
+    let ack_circuit = crate::circuit::CircuitId([221; 16]);
+    let reject_circuit = crate::circuit::CircuitId([222; 16]);
+    let renew_ack_circuit = crate::circuit::CircuitId([223; 16]);
+    let broken_circuit = crate::circuit::CircuitId([224; 16]);
     for (circuit_id, seed) in [
         (ack_circuit, 225u8),
         (reject_circuit, 226),
@@ -3989,7 +3805,7 @@ async fn control_handler_aborts_relay_binding_when_feedback_forward_fails() {
         .send_control(&ControlMessage::circuit_broken(
             &harness.downstream_key,
             broken_circuit,
-            tinect::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
+            crate::control::CIRCUIT_BROKEN_REASON_RELAY_FAILURE,
         ))
         .await
         .unwrap();
@@ -4003,7 +3819,7 @@ async fn control_handler_rejects_unauthenticated_open_reject_without_mutating_re
     let harness = ThreeNodeHarness::new().await;
     harness.spawn_handler(&harness.server_downstream_link);
     ThreeNodeHarness::acknowledge_initial_snapshot(&harness.downstream_link).await;
-    let circuit_id = tinect::circuit::CircuitId([229; 16]);
+    let circuit_id = crate::circuit::CircuitId([229; 16]);
     harness.install_relay_binding(circuit_id, 230).await;
 
     let mut forged = ControlMessage::open_reject(
@@ -4070,8 +3886,8 @@ async fn control_handler_drops_renewal_when_relay_forward_fails() {
     harness.spawn_handler(&harness.server_client_link);
     ThreeNodeHarness::acknowledge_initial_snapshot(&harness.client_link).await;
 
-    let circuit_id = tinect::circuit::CircuitId([231; 16]);
-    let open = tinect::circuit::OpenRequest::new(
+    let circuit_id = crate::circuit::CircuitId([231; 16]);
+    let open = crate::circuit::OpenRequest::new(
         harness.client_identity.clone(),
         &harness.client_key,
         harness.downstream_identity.clone(),
@@ -4124,4 +3940,769 @@ async fn control_handler_drops_renewal_when_relay_forward_fails() {
         "failed RENEW relay must not acknowledge the source"
     );
     harness.shutdown().await;
+}
+
+#[test]
+fn snapshot_reassembly_uses_the_earliest_deadline() {
+    let now = Instant::now();
+    let mut snapshots = HashMap::new();
+    for (sync_id, age) in [(1, 2_u64), (2, 6_u64)] {
+        snapshots.insert(
+            sync_id,
+            SnapshotAssembly {
+                chunks: Vec::new(),
+                bytes: 0,
+                lsa_count: 0,
+                neighbors: 0,
+                started: now
+                    .checked_sub(std::time::Duration::from_secs(age))
+                    .unwrap(),
+            },
+        );
+    }
+
+    assert_eq!(
+        next_snapshot_reassembly_deadline(&snapshots),
+        Some(
+            snapshots[&2]
+                .started
+                .checked_add(topology_snapshot_reassembly_timeout())
+                .unwrap()
+        )
+    );
+}
+
+#[tokio::test]
+async fn single_link_startup_wait_honors_an_expired_deadline_without_polling() {
+    let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let opens = dataplane::CircuitOpenManager::default();
+    assert!(
+        wait_for_any_link(&links, &opens, std::time::Duration::ZERO)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn control_handler_drives_topology_and_circuit_lifecycles() {
+    let LinkPair {
+        client_link,
+        server_link,
+        client_key,
+        server_key,
+        client_endpoint,
+        ..
+    } = link_pair().await;
+    let client_public = identity::encode_public(&client_key.verifying_key());
+
+    let mut config = crate::test_support::minimal_config();
+    config.id = "server".into();
+    config.identity_key = Some(identity::encode_secret(&server_key));
+    config.identity_key_path = None;
+    config
+        .peers
+        .insert("client".into(), crate::test_support::peer(client_public));
+    let runtime = Runtime::new(config.clone()).unwrap();
+    runtime
+        .links
+        .lock()
+        .insert("client".into(), server_link.clone());
+    let LinkPair {
+        client_link: next_link,
+        server_link: next_server_link,
+        server_key: next_key,
+        client_endpoint: relay_endpoint,
+        server_endpoint: next_endpoint,
+        ..
+    } = LinkPairSpec {
+        client_name: "server",
+        client_key: server_key.clone(),
+        server_name: "next",
+        ..Default::default()
+    }
+    .connect()
+    .await;
+    runtime
+        .links
+        .lock()
+        .insert("next".into(), next_link.clone());
+    let transit = crate::policy::TransitPolicy::new(true, HashMap::new());
+    let router = Arc::new(Router::new(
+        identity::node_id(&server_key.verifying_key()),
+        transit,
+        runtime.links.clone(),
+    ));
+    router
+        .set_known_sources(HashSet::from([identity::node_id(
+            &client_key.verifying_key(),
+        )]))
+        .await;
+    let supervisor = DaemonSupervisor::default();
+    spawn_control_handler(
+        server_link.clone(),
+        ControlHandlerContext {
+            router: router.clone(),
+            runtime: runtime.clone(),
+            identity: Arc::new(server_key.clone()),
+            supervisor: supervisor.clone(),
+        },
+    );
+
+    let initial = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client_link.recv_control(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let initial_sync_id = match initial {
+        ControlMessage::TopologySync { sync_id, .. } => sync_id,
+        other => panic!("unexpected initial control message: {other:?}"),
+    };
+    client_link
+        .send_control(&ControlMessage::TopologySyncAck {
+            sync_id: initial_sync_id,
+        })
+        .await
+        .unwrap();
+
+    spawn_control_handler(
+        next_link.clone(),
+        ControlHandlerContext {
+            router,
+            runtime: runtime.clone(),
+            identity: Arc::new(server_key.clone()),
+            supervisor: supervisor.clone(),
+        },
+    );
+    let next_initial = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        next_server_link.recv_control(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let next_initial_sync_id = match next_initial {
+        ControlMessage::TopologySync { sync_id, .. } => sync_id,
+        other => panic!("unexpected next-link initial message: {other:?}"),
+    };
+    next_server_link
+        .send_control(&ControlMessage::TopologySyncAck {
+            sync_id: next_initial_sync_id,
+        })
+        .await
+        .unwrap();
+
+    let sync_id = 10_000;
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id,
+            chunk_index: 0,
+            chunk_count: 1,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::TopologySyncAck { sync_id: received } if received == sync_id
+    ));
+    // Simulate the ACK delivery failure after the snapshot was already
+    // applied. A later retransmission must restore inbound readiness.
+    assert!(server_link.topology_ready());
+    server_link.mark_topology_inbound_unsynchronized();
+    assert!(!server_link.topology_ready());
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id,
+            chunk_index: 0,
+            chunk_count: 1,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::TopologySyncAck { sync_id: received } if received == sync_id
+    ));
+    assert!(server_link.topology_ready());
+
+    // A recovery Request arriving while a Snapshot is awaiting its ACK
+    // must not clear a Delta queued after that Snapshot was fixed. The
+    // Delta is newer than the Snapshot and must be flushed once the ACK
+    // completes the active transfer.
+    client_link
+        .send_control(&ControlMessage::TopologySyncRequest { reason: 20 })
+        .await
+        .unwrap();
+    let recovery_snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client_link.recv_control(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let recovery_id = match recovery_snapshot {
+        ControlMessage::TopologySync { sync_id, .. } => sync_id,
+        other => panic!("unexpected recovery message: {other:?}"),
+    };
+    let retained_delta = LinkStateAdvertisement::new(
+        identity::node_id(&server_key.verifying_key()),
+        &server_key,
+        2,
+        100,
+        Vec::new(),
+    );
+    assert!(
+        server_link
+            .queue_topology_deltas(vec![retained_delta.clone()])
+            .await
+    );
+    client_link
+        .send_control(&ControlMessage::TopologySyncRequest { reason: 21 })
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::TopologySyncAck {
+            sync_id: recovery_id,
+        })
+        .await
+        .unwrap();
+    let flushed_delta = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client_link.recv_control(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match flushed_delta {
+        ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Delta,
+            advertisements,
+            ..
+        } => assert_eq!(advertisements, vec![retained_delta]),
+        other => panic!("unexpected queued delta message: {other:?}"),
+    }
+
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Delta,
+            sync_id: sync_id + 1,
+            chunk_index: 0,
+            chunk_count: 1,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    client_link
+        .send_control(&ControlMessage::TopologySyncRequest { reason: 9 })
+        .await
+        .unwrap();
+    let recovery_snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client_link.recv_control(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let recovery_id = match recovery_snapshot {
+        ControlMessage::TopologySync { sync_id, .. } => sync_id,
+        other => panic!("unexpected recovery message: {other:?}"),
+    };
+    client_link
+        .send_control(&ControlMessage::TopologySyncAck {
+            sync_id: recovery_id,
+        })
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: sync_id + 2,
+            chunk_index: 0,
+            chunk_count: 2,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: sync_id + 2,
+            chunk_index: 0,
+            chunk_count: 2,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: sync_id + 2,
+            chunk_index: 0,
+            chunk_count: 2,
+            advertisements: vec![LinkStateAdvertisement::new(
+                identity::node_id(&client_key.verifying_key()),
+                &client_key,
+                1,
+                100,
+                Vec::new(),
+            )],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_link.recv_control()
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        ControlMessage::TopologySyncRequest { .. }
+    ));
+
+    // The conflicting transfer above is a newer RX generation and moved
+    // RX back to AwaitingInitial. Replaying the older applied Snapshot
+    // may be ACKed, but must not restore readiness across that failed
+    // generation.
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id,
+            chunk_index: 0,
+            chunk_count: 1,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::TopologySyncAck { sync_id: received } if received == sync_id
+    ));
+    assert!(!server_link.topology_ready());
+
+    // A fresh Snapshot is required to recover after the newer generation
+    // failed; an old completed Snapshot cannot serve as a rollback.
+    let replacement_sync_id = sync_id + 4;
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: replacement_sync_id,
+            chunk_index: 0,
+            chunk_count: 1,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::TopologySyncAck { sync_id: received }
+            if received == replacement_sync_id
+    ));
+    assert!(server_link.topology_ready());
+
+    // A late chunk from a superseded Snapshot must not clear the newer
+    // assembly. Otherwise the newer Snapshot can never complete and the
+    // old transfer will trigger another recovery timeout later.
+    let old_sync_id = 20_000;
+    let new_sync_id = 20_001;
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: old_sync_id,
+            chunk_index: 0,
+            chunk_count: 2,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    // Let the first chunk become the active RX assembly before injecting
+    // the superseding transfer, so the test exercises the same ordering
+    // as a replacement Snapshot after a partial transfer.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: new_sync_id,
+            chunk_index: 0,
+            chunk_count: 2,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: old_sync_id,
+            chunk_index: 1,
+            chunk_count: 2,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: new_sync_id,
+            chunk_index: 1,
+            chunk_count: 2,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::TopologySyncAck { sync_id } if sync_id == new_sync_id
+    ));
+
+    // A snapshot whose declared chunk count changes mid-transfer must
+    // be discarded and force recovery rather than being merged into an
+    // ambiguous assembly.  The recovery request is rate-limited because
+    // the conflicting duplicate above already requested one.
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: sync_id + 3,
+            chunk_index: 0,
+            chunk_count: 2,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::TopologySync {
+            mode: crate::control::TopologySyncMode::Snapshot,
+            sync_id: sync_id + 3,
+            chunk_index: 1,
+            chunk_count: 3,
+            advertisements: Vec::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    client_link
+        .send_control(&ControlMessage::Ping)
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_link.recv_control()
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        ControlMessage::Pong
+    ));
+    let feedback_circuit_id = crate::circuit::CircuitId([76; 16]);
+    dataplane::send_circuit_broken_feedback(&server_link, &server_key, feedback_circuit_id).await;
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::CircuitBroken { circuit_id, .. }
+            if circuit_id == feedback_circuit_id
+    ));
+    let notified_circuit_id = crate::circuit::CircuitId([75; 16]);
+    crate::daemon::control_handler::notify_broken(
+        &runtime.links,
+        &server_key,
+        vec![(server_link.instance(), notified_circuit_id)],
+    )
+    .await;
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::CircuitBroken { circuit_id, .. }
+            if circuit_id == notified_circuit_id
+    ));
+    client_link
+        .send_control(&ControlMessage::Pong)
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::FecReport(crate::fec::FecReport {
+            report_id: 1,
+            samples: 1,
+            loss_ppm: 0,
+            burst_milli: 1_000,
+        }))
+        .await
+        .unwrap();
+
+    let next_id = identity::node_id(&next_key.verifying_key());
+    let relay_circuit_id = crate::circuit::CircuitId([78; 16]);
+    let relay_request = crate::circuit::OpenRequest::new(
+        identity::node_id(&client_key.verifying_key()),
+        &client_key,
+        next_id,
+        vec![
+            identity::node_id(&client_key.verifying_key()),
+            identity::node_id(&server_key.verifying_key()),
+            identity::node_id(&next_key.verifying_key()),
+        ],
+        relay_circuit_id,
+        [8; 32],
+    );
+    client_link
+        .send_control(&ControlMessage::Open(relay_request))
+        .await
+        .unwrap();
+    let forwarded = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        next_server_link.recv_control(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match forwarded {
+        ControlMessage::Open(_) => {}
+        other => panic!("unexpected forwarded control message: {other:?}"),
+    }
+    next_server_link
+        .send_control(&ControlMessage::open_reject(
+            &next_key,
+            relay_circuit_id,
+            true,
+            7,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::OpenReject { circuit_id, .. } if circuit_id == relay_circuit_id
+    ));
+
+    let client_id = identity::node_id(&client_key.verifying_key());
+    let server_id = identity::node_id(&server_key.verifying_key());
+    let circuit_id = crate::circuit::CircuitId([77; 16]);
+    let request = crate::circuit::OpenRequest::new(
+        client_id.clone(),
+        &client_key,
+        server_id,
+        vec![
+            client_id.clone(),
+            identity::node_id(&server_key.verifying_key()),
+        ],
+        circuit_id,
+        [7; 32],
+    );
+    client_link
+        .send_control(&ControlMessage::Open(request.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::OpenAck { circuit_id: received, .. } if received == circuit_id
+    ));
+
+    client_link
+        .send_control(&ControlMessage::circuit_close(
+            &client_key,
+            circuit_id,
+            1,
+            1,
+        ))
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::circuit_renew(&client_key, circuit_id, 2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client_link.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        ControlMessage::CircuitBroken {
+            circuit_id: received,
+            reason_code,
+            ..
+        } if received == circuit_id
+            && reason_code == crate::control::CIRCUIT_RENEW_REJECTED_REASON
+    ));
+    client_link
+        .send_control(&ControlMessage::open_ack(&server_key, circuit_id))
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::open_reject(
+            &server_key,
+            circuit_id,
+            true,
+            7,
+        ))
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::circuit_renew_ack(
+            &client_key,
+            circuit_id,
+            2,
+        ))
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::circuit_broken(&client_key, circuit_id, 7))
+        .await
+        .unwrap();
+    client_link
+        .send_control(&ControlMessage::circuit_broken(&client_key, circuit_id, 2))
+        .await
+        .unwrap();
+
+    let mut invalid = request;
+    invalid.signature = format!("A{}", &invalid.signature[1..]);
+    client_link
+        .send_control(&ControlMessage::Open(invalid))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_link.recv_control()
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        ControlMessage::OpenReject { .. }
+    ));
+
+    // Exercise the source-side reconciler against the same authenticated
+    // Link. The topology exchange above establishes the Link readiness;
+    // the manual path then supplies the complete OPEN candidate without
+    // requiring a TUN or a platform route.
+    client_link.mark_topology_snapshot_received();
+    client_link.mark_topology_snapshot_acknowledged();
+    let mut source_config = crate::test_support::minimal_config();
+    source_config.id = "client".into();
+    source_config.identity_key = Some(identity::encode_secret(&client_key));
+    source_config.identity_key_path = None;
+    source_config.peers.insert(
+        "server".into(),
+        crate::config::Peer {
+            paths: vec![crate::config::ConfiguredPath {
+                path: vec!["client".into(), "server".into()],
+                override_routes: Vec::new(),
+                override_upstream_dns: None,
+            }],
+            ..crate::test_support::peer(identity::encode_public(&server_key.verifying_key()))
+        },
+    );
+    let source_runtime = Runtime::new(source_config).unwrap();
+    source_runtime
+        .links
+        .lock()
+        .insert("server".into(), client_link.clone());
+    let source_supervisor = DaemonSupervisor::default();
+    let source_context = Arc::new(
+        crate::daemon::circuit_reconciler::CircuitReconcileContext::new(
+            &source_runtime,
+            Arc::new(client_key.clone()),
+            source_supervisor.clone(),
+        ),
+    );
+    let source_router = Arc::new(Router::new(
+        client_id,
+        crate::policy::TransitPolicy::new(false, HashMap::new()),
+        source_runtime.links.clone(),
+    ));
+    spawn_control_handler(
+        client_link.clone(),
+        ControlHandlerContext {
+            router: source_router,
+            runtime: source_runtime.clone(),
+            identity: Arc::new(client_key.clone()),
+            supervisor: source_supervisor.clone(),
+        },
+    );
+    let source_worker = tokio::spawn({
+        let source_context = source_context.clone();
+        async move { open_configured_circuit(source_context.as_ref(), "server").await }
+    });
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if let Some(active) = source_runtime
+                .circuits
+                .opens
+                .active_for_destination("server")
+                .await
+            {
+                break active.circuit_id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let opened_id = match opened {
+        Ok(active) => active,
+        Err(error) if source_worker.is_finished() => {
+            let result = source_worker.await;
+            panic!("source reconciler exited before OPEN: {error:?}; result={result:?}")
+        }
+        Err(error) => panic!("source reconciler did not establish OPEN: {error:?}"),
+    };
+    source_runtime
+        .circuits
+        .opens
+        .request_rebuild("server")
+        .await;
+    source_runtime
+        .circuits
+        .opens
+        .deactivate("server", opened_id)
+        .await;
+    source_worker.abort();
+    let _ = source_worker.await;
+    source_supervisor
+        .shutdown(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    server_link.close("test complete");
+    dataplane::send_circuit_broken_feedback(
+        &server_link,
+        &server_key,
+        crate::circuit::CircuitId([74; 16]),
+    )
+    .await;
+    client_link.close("test complete");
+    next_link.close("test complete");
+    next_server_link.close("test complete");
+    client_endpoint.close(0u32.into(), b"test complete");
+    relay_endpoint.close(0u32.into(), b"test complete");
+    next_endpoint.close(0u32.into(), b"test complete");
+    supervisor
+        .shutdown(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
 }

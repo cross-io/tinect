@@ -19,6 +19,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ed25519_dalek::{Signer, Verifier};
+use parking_lot::Mutex;
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, crypto::rustls::QuicClientConfig};
 use rcgen::generate_simple_self_signed;
 use rustls::{
@@ -33,7 +34,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex as StdMutex, Once, OnceLock,
+        Arc, Once, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -48,12 +49,12 @@ const CONTROL_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 struct FecLink {
     enabled: bool,
     rate_cap_milli: u16,
-    receive_lock: StdMutex<()>,
-    send_lock: StdMutex<()>,
-    sender: StdMutex<crate::fec::WindowEncoder>,
-    decoder: StdMutex<crate::fec::WindowDecoder>,
-    estimator: StdMutex<crate::fec::LossEstimator>,
-    repair_admission: StdMutex<RepairAdmission>,
+    receive_lock: Mutex<()>,
+    send_lock: Mutex<()>,
+    sender: Mutex<crate::fec::WindowEncoder>,
+    decoder: Mutex<crate::fec::WindowDecoder>,
+    estimator: Mutex<crate::fec::LossEstimator>,
+    repair_admission: Mutex<RepairAdmission>,
     feedback_notify: Arc<Notify>,
     tail_notify: Arc<Notify>,
     recovery_notify: Arc<Notify>,
@@ -64,7 +65,7 @@ struct FecLink {
     tail_generation: AtomicU64,
     last_source_millis: AtomicU64,
     last_report_id: AtomicU64,
-    health: StdMutex<FecHealthState>,
+    health: Mutex<FecHealthState>,
     data_degraded: AtomicBool,
     #[cfg(test)]
     tail_idle_for_test: AtomicBool,
@@ -158,12 +159,12 @@ impl FecLink {
         Self {
             enabled: rate_milli != 0,
             rate_cap_milli: rate_milli.min(crate::fec::MAX_RATE_MILLI),
-            receive_lock: StdMutex::new(()),
-            send_lock: StdMutex::new(()),
-            sender: StdMutex::new(crate::fec::WindowEncoder::new(rate_milli)),
-            decoder: StdMutex::new(crate::fec::WindowDecoder::new()),
-            estimator: StdMutex::new(crate::fec::LossEstimator::default()),
-            repair_admission: StdMutex::new(RepairAdmission::new(rate_milli)),
+            receive_lock: Mutex::new(()),
+            send_lock: Mutex::new(()),
+            sender: Mutex::new(crate::fec::WindowEncoder::new(rate_milli)),
+            decoder: Mutex::new(crate::fec::WindowDecoder::new()),
+            estimator: Mutex::new(crate::fec::LossEstimator::default()),
+            repair_admission: Mutex::new(RepairAdmission::new(rate_milli)),
             feedback_notify: Arc::new(Notify::new()),
             tail_notify: Arc::new(Notify::new()),
             recovery_notify: Arc::new(Notify::new()),
@@ -174,7 +175,7 @@ impl FecLink {
             tail_generation: AtomicU64::new(0),
             last_source_millis: AtomicU64::new(monotonic_millis()),
             last_report_id: AtomicU64::new(0),
-            health: StdMutex::new(FecHealthState::default()),
+            health: Mutex::new(FecHealthState::default()),
             data_degraded: AtomicBool::new(false),
             #[cfg(test)]
             tail_idle_for_test: AtomicBool::new(false),
@@ -192,7 +193,7 @@ impl FecLink {
         frame: &[u8],
     ) -> Result<(crate::fec::SourceSymbol, Vec<crate::fec::RepairSymbol>), crate::fec::FecError>
     {
-        self.sender.lock().expect("FEC sender lock").push(frame)
+        self.sender.lock().push(frame)
     }
 
     fn send_source_batch(
@@ -201,8 +202,8 @@ impl FecLink {
         send_source: impl FnOnce(crate::fec::SourceSymbol) -> Result<(), CarrierError>,
         mut send_repair: impl FnMut(crate::fec::RepairSymbol) -> Result<(), CarrierError>,
     ) -> Result<(), CarrierError> {
-        let _send_guard = self.send_lock.lock().expect("FEC send lock");
-        let mut sender = self.sender.lock().expect("FEC sender lock");
+        let _send_guard = self.send_lock.lock();
+        let mut sender = self.sender.lock();
         let previous = sender.clone();
         let (source, repairs) = sender
             .push(frame)
@@ -242,11 +243,11 @@ impl FecLink {
         &self,
         mut send_repair: impl FnMut(crate::fec::RepairSymbol) -> Result<(), CarrierError>,
     ) -> Result<(), CarrierError> {
-        let _send_guard = self.send_lock.lock().expect("FEC send lock");
+        let _send_guard = self.send_lock.lock();
         if !self.tail_idle() {
             return Ok(());
         }
-        let mut sender = self.sender.lock().expect("FEC sender lock");
+        let mut sender = self.sender.lock();
         let repairs = sender.flush_tail();
         let Some(first_repair_sequence) =
             repairs.first().map(|repair| repair.transmission_sequence)
@@ -300,20 +301,10 @@ impl FecLink {
         esi: u32,
         frame: &[u8],
     ) -> Result<crate::fec::Delivery, crate::fec::FecError> {
-        let _receive_guard = self.receive_lock.lock().expect("FEC receive lock");
-        let delivery = self
-            .decoder
-            .lock()
-            .expect("FEC decoder lock")
-            .source(esi, frame)?;
-        self.estimator
-            .lock()
-            .expect("FEC estimator lock")
-            .observe(transmission_sequence);
-        self.repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .observe_source(esi);
+        let _receive_guard = self.receive_lock.lock();
+        let delivery = self.decoder.lock().source(esi, frame)?;
+        self.estimator.lock().observe(transmission_sequence);
+        self.repair_admission.lock().observe_source(esi);
         self.feedback_notify.notify_one();
         Ok(delivery)
     }
@@ -334,85 +325,57 @@ impl FecLink {
             return Err(crate::fec::FecError::RepairVectorTooLarge);
         }
         let end_esi = first_esi.wrapping_add(u32::from(symbol_count).saturating_sub(1));
-        let _receive_guard = self.receive_lock.lock().expect("FEC receive lock");
+        let _receive_guard = self.receive_lock.lock();
         let window_admissible = self
             .decoder
             .lock()
-            .expect("FEC decoder lock")
             .repair_window_admissible(first_esi, symbol_count)?;
         if !window_admissible {
-            self.estimator
-                .lock()
-                .expect("FEC estimator lock")
-                .observe(transmission_sequence);
+            self.estimator.lock().observe(transmission_sequence);
             self.feedback_notify.notify_one();
             return Ok(RepairReceive::Discarded);
         }
 
         let candidate = {
-            let admission = self
-                .repair_admission
-                .lock()
-                .expect("FEC repair admission lock");
+            let admission = self.repair_admission.lock();
             let mut candidate = admission.clone();
             if !candidate.admit_repair(end_esi) {
-                self.estimator
-                    .lock()
-                    .expect("FEC estimator lock")
-                    .observe(transmission_sequence);
+                self.estimator.lock().observe(transmission_sequence);
                 self.feedback_notify.notify_one();
                 return Ok(RepairReceive::RateLimited);
             }
             candidate
         };
-        let delivery = self.decoder.lock().expect("FEC decoder lock").repair(
-            rid,
-            first_esi,
-            symbol_count,
-            vector,
-        )?;
-        if !delivery.discarded {
-            *self
-                .repair_admission
-                .lock()
-                .expect("FEC repair admission lock") = candidate;
-        }
-        self.estimator
+        let delivery = self
+            .decoder
             .lock()
-            .expect("FEC estimator lock")
-            .observe(transmission_sequence);
+            .repair(rid, first_esi, symbol_count, vector)?;
+        if !delivery.discarded {
+            *self.repair_admission.lock() = candidate;
+        }
+        self.estimator.lock().observe(transmission_sequence);
         self.feedback_notify.notify_one();
         Ok(RepairReceive::Accepted(delivery))
     }
 
     fn reordered(&self) -> u64 {
-        self.estimator
-            .lock()
-            .expect("FEC estimator lock")
-            .reordered()
+        self.estimator.lock().reordered()
     }
 
     fn loss_metrics(&self) -> (u64, u64) {
         self.estimator
             .lock()
-            .expect("FEC estimator lock")
             .latest_report()
             .map(|report| (u64::from(report.loss_ppm), u64::from(report.samples)))
             .unwrap_or_default()
     }
 
     fn take_report(&self) -> Option<crate::fec::FecReport> {
-        self.estimator
-            .lock()
-            .expect("FEC estimator lock")
-            .take_report()
+        self.estimator.lock().take_report()
     }
 
     fn requeue_report(&self, report: crate::fec::FecReport) {
-        self.estimator
-            .lock()
-            .expect("FEC estimator lock")
-            .requeue_report(report);
+        self.estimator.lock().requeue_report(report);
     }
 
     fn feedback_notified(&self) -> &Notify {
@@ -439,14 +402,14 @@ impl FecLink {
         else {
             return health;
         };
-        let mut sender = self.sender.lock().expect("FEC sender lock");
+        let mut sender = self.sender.lock();
         let rate = crate::fec::slew_rate_milli(sender.rate_milli(), target, self.rate_cap_milli);
         sender.set_rate_milli(rate);
         health
     }
 
     fn observe_report_health(&self, report: crate::fec::FecReport) -> FecReportHealth {
-        let mut state = self.health.lock().expect("FEC health lock");
+        let mut state = self.health.lock();
         let transition = if crate::fec::report_is_saturated_loss(report) {
             state.saturated_reports = state
                 .saturated_reports
@@ -670,7 +633,6 @@ fn pmtu_upward_reprobe_due(next: Option<Instant>, now: Instant) -> bool {
     next.is_some_and(|due| now >= due)
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InboundPacketKind {
     Quic,
@@ -681,7 +643,6 @@ pub(crate) enum InboundPacketKind {
 /// RFC-0014's deterministic first-byte demultiplexer. Quinn never sees a
 /// packet with a clear fixed bit, and malformed/non-registered forms are
 /// dropped before they can cause a per-link AEAD attempt.
-#[allow(dead_code)]
 pub(crate) fn classify_inbound_packet(packet: &[u8]) -> InboundPacketKind {
     let Some(&first) = packet.first() else {
         return InboundPacketKind::Drop;
@@ -722,7 +683,7 @@ impl ReceiveIdAllocator {
         self.active.remove(&id);
     }
 }
-static RECEIVE_ID_ALLOCATOR: OnceLock<StdMutex<ReceiveIdAllocator>> = OnceLock::new();
+static RECEIVE_ID_ALLOCATOR: OnceLock<Mutex<ReceiveIdAllocator>> = OnceLock::new();
 #[derive(Debug)]
 struct Hello {
     identity: String,
@@ -957,9 +918,6 @@ pub struct Link {
     /// Hash of the peer Ed25519 public key. This is the only peer identifier
     /// carried in protocol messages after the authenticated handshake.
     pub peer_identity: String,
-    /// Authenticated identifier shared by both ends of a QUIC connection.
-    /// It is used by the runtime to converge simultaneous dials to one Link.
-    link_id: String,
     instance: u64,
     lifecycle_token: crate::link::LinkToken,
     carrier_healthy: AtomicBool,
@@ -969,7 +927,7 @@ pub struct Link {
     receive_id: u32,
     bare_mtu: AtomicU64,
     bare_target_upper: u16,
-    pmtu: StdMutex<PmtuState>,
+    pmtu: Mutex<PmtuState>,
     pmtu_notify: Arc<Notify>,
     pmtu_cancel: CancellationToken,
     pmtu_started: AtomicBool,
@@ -1378,7 +1336,7 @@ mod topology_outbox_tests {
         assert_eq!(sender.apply_report(report(2)), FecReportHealth::Unchanged);
         assert!(!sender.is_data_degraded());
         assert_eq!(sender.apply_report(report(3)), FecReportHealth::Degraded);
-        assert_eq!(sender.sender.lock().unwrap().rate_milli(), 1_000);
+        assert_eq!(sender.sender.lock().rate_milli(), 1_000);
         assert!(sender.is_data_degraded());
 
         let valid = |report_id| crate::fec::FecReport {
@@ -1490,21 +1448,12 @@ mod topology_outbox_tests {
                 )
                 .unwrap();
             assert!(
-                sender
-                    .sender
-                    .lock()
-                    .expect("FEC sender lock")
-                    .credit_milli_for_test()
-                    <= crate::fec::MAX_REPAIR_CREDIT_MILLI
+                sender.sender.lock().credit_milli_for_test() <= crate::fec::MAX_REPAIR_CREDIT_MILLI
             );
         }
 
         assert_eq!(
-            sender
-                .sender
-                .lock()
-                .expect("FEC sender lock")
-                .credit_milli_for_test(),
+            sender.sender.lock().credit_milli_for_test(),
             crate::fec::MAX_REPAIR_CREDIT_MILLI
         );
     }
@@ -1710,22 +1659,14 @@ mod topology_outbox_tests {
     #[test]
     fn rate_limited_repair_never_enters_decoder() {
         let receiver = FecLink::new(750);
-        let before = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let before = receiver.repair_admission.lock().clone();
         assert!(matches!(
             receiver
                 .receive_repair(0, 1, 0, 1, &[0; crate::crypto::FRAME_OVERHEAD + 2])
                 .unwrap(),
             RepairReceive::RateLimited
         ));
-        let after = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let after = receiver.repair_admission.lock().clone();
         assert_eq!(before, after);
         let delivery = receiver
             .receive_source(1, 0, &[1; crate::crypto::FRAME_OVERHEAD + 3])
@@ -1739,11 +1680,7 @@ mod topology_outbox_tests {
         receiver
             .receive_source(0, 0, &[1; crate::crypto::FRAME_OVERHEAD + 3])
             .unwrap();
-        let before = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let before = receiver.repair_admission.lock().clone();
         assert!(matches!(
             receiver.receive_repair(
                 1,
@@ -1757,11 +1694,7 @@ mod topology_outbox_tests {
                 ..
             }))
         ));
-        let after = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let after = receiver.repair_admission.lock().clone();
         assert_eq!(before, after);
     }
 
@@ -1778,22 +1711,14 @@ mod topology_outbox_tests {
                 &[2; crate::crypto::FRAME_OVERHEAD + 3],
             )
             .unwrap();
-        let before = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let before = receiver.repair_admission.lock().clone();
         assert!(matches!(
             receiver
                 .receive_repair(2, 1, 0, 1, &[0; crate::crypto::FRAME_OVERHEAD + 2])
                 .unwrap(),
             RepairReceive::Discarded
         ));
-        let after = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let after = receiver.repair_admission.lock().clone();
         assert_eq!(before, after);
     }
 
@@ -1807,11 +1732,7 @@ mod topology_outbox_tests {
         receiver
             .receive_source(source.transmission_sequence, source.esi, &source.frame)
             .unwrap();
-        let before = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let before = receiver.repair_admission.lock().clone();
         assert!(matches!(
             receiver
                 .receive_repair(
@@ -1827,11 +1748,7 @@ mod topology_outbox_tests {
                 ..
             })
         ));
-        let after = receiver
-            .repair_admission
-            .lock()
-            .expect("FEC repair admission lock")
-            .clone();
+        let after = receiver.repair_admission.lock().clone();
         assert_eq!(before, after);
     }
 
@@ -2016,9 +1933,6 @@ pub struct LinkMetrics {
     pub fec_feedback_retries: u64,
 }
 impl Link {
-    pub fn link_id(&self) -> &str {
-        &self.link_id
-    }
     pub fn instance(&self) -> u64 {
         self.instance
     }
@@ -2040,11 +1954,7 @@ impl Link {
         self.fec.enabled
     }
     pub fn fec_repair_rate_milli(&self) -> u16 {
-        self.fec
-            .sender
-            .lock()
-            .expect("FEC sender lock")
-            .rate_milli()
+        self.fec.sender.lock().rate_milli()
     }
     pub fn take_fec_report(&self) -> Option<crate::fec::FecReport> {
         if self.fec.enabled {
@@ -2412,7 +2322,7 @@ impl Link {
                 ))
             }
             LinkCarrier::BareUdp { .. } => {
-                let state = self.pmtu.lock().expect("pmtu lock");
+                let state = self.pmtu.lock();
                 Some((
                     u16::try_from(user_ip_capacity_from_physical_with_fec(
                         usize::from(state.confirmed_capacity),
@@ -2466,7 +2376,7 @@ impl Link {
             loop {
                 let Some(link) = weak.upgrade() else { return };
                 let target = {
-                    let state = link.pmtu.lock().expect("pmtu lock");
+                    let state = link.pmtu.lock();
                     Some(if state.confirmed_capacity < state.upper_bound {
                         // A downward failure keeps the historical lower
                         // bound for future recovery, but that bound may now
@@ -2509,7 +2419,7 @@ impl Link {
                     getrandom::fill(&mut id).expect("OS random source unavailable");
                     let probe_id = u64::from_be_bytes(id);
                     let attempt_id = {
-                        let mut state = link.pmtu.lock().expect("pmtu lock");
+                        let mut state = link.pmtu.lock();
                         state.next_attempt_id = state.next_attempt_id.saturating_add(1).max(1);
                         let attempt_id = state.next_attempt_id;
                         state.active = Some(ProbeInFlight {
@@ -2539,7 +2449,7 @@ impl Link {
                             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                         }
                     }
-                    let mut state = link.pmtu.lock().expect("pmtu lock");
+                    let mut state = link.pmtu.lock();
                     succeeded = send_result.is_ok()
                         && state.active.as_ref().is_some_and(|active| {
                             active.attempt_id == attempt_id && active.acknowledged
@@ -2630,11 +2540,11 @@ impl Link {
                     }
                 }
                 if !succeeded {
-                    let mut state = link.pmtu.lock().expect("pmtu lock");
+                    let mut state = link.pmtu.lock();
                     state.upper_bound = state.upper_bound.max(state.confirmed_capacity);
                 }
                 let short_cooldown = {
-                    let state = link.pmtu.lock().expect("pmtu lock");
+                    let state = link.pmtu.lock();
                     target == state.confirmed_capacity
                 };
                 tokio::select! {
@@ -2911,7 +2821,7 @@ impl Link {
                             probe_id,
                             target_len,
                         } if bare_wire_len.is_some() => {
-                            let mut state = self.pmtu.lock().expect("pmtu lock");
+                            let mut state = self.pmtu.lock();
                             if let Some(active) = &mut state.active
                                 && active.probe_id == *probe_id
                                 && active.target.saturating_add(4) == *target_len
@@ -3404,15 +3314,18 @@ fn install_crypto_provider() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
+#[cfg(test)]
 pub fn endpoint(bind: SocketAddr) -> Result<Endpoint, CarrierError> {
     endpoint_with_link_health(bind, &LinkHealthConfig::default())
 }
+#[cfg(test)]
 pub fn endpoint_with_link_health(
     bind: SocketAddr,
     health: &LinkHealthConfig,
 ) -> Result<Endpoint, CarrierError> {
     endpoint_with_options(CarrierProtocol::Quic, bind, health, None, None)
 }
+#[cfg(test)]
 pub fn endpoint_with_options(
     protocol: CarrierProtocol,
     bind: SocketAddr,
@@ -3559,9 +3472,11 @@ pub(crate) fn set_socket_mark(_: &std::net::UdpSocket, _: u32) -> Result<(), Car
     ))
 }
 
+#[cfg(test)]
 pub fn client_config() -> ClientConfig {
     client_config_with_link_health(&LinkHealthConfig::default())
 }
+#[cfg(test)]
 pub fn client_config_with_link_health(health: &LinkHealthConfig) -> ClientConfig {
     client_config_for(health, CarrierProtocol::Quic, true)
 }
@@ -3629,6 +3544,7 @@ fn transport_config(
     transport
 }
 
+#[cfg(test)]
 pub async fn connect(
     endpoint: &Endpoint,
     remote: SocketAddr,
@@ -3649,6 +3565,7 @@ pub async fn connect(
     )
     .await
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_with_link_health(
     endpoint: &Endpoint,
@@ -3674,6 +3591,7 @@ pub async fn connect_with_link_health(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_with_link_health_and_bare(
     endpoint: &Endpoint,
@@ -3791,7 +3709,6 @@ pub async fn connect_with_link_health_and_bare_and_fec(
     Ok(Link {
         peer: expected_peer.into(),
         peer_identity: node_id(&peer_key),
-        link_id: hello.nonce,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -3815,7 +3732,7 @@ pub async fn connect_with_link_health_and_bare_and_fec(
         } else {
             0
         },
-        pmtu: StdMutex::new(PmtuState {
+        pmtu: Mutex::new(PmtuState {
             confirmed_capacity: if protocol.is_bare_udp() {
                 crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
             } else {
@@ -3904,6 +3821,7 @@ pub async fn connect_with_link_health_and_bare_and_fec(
         forward_receiver: AsyncMutex::new(Some(forward_receiver)),
     })
 }
+#[cfg(test)]
 pub async fn accept(
     endpoint: &Endpoint,
     peers: &BTreeMap<String, crate::config::Peer>,
@@ -3923,6 +3841,7 @@ pub async fn accept(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn accept_with_bare(
     endpoint: &Endpoint,
@@ -4076,7 +3995,6 @@ pub async fn accept_with_bare_and_fec(
     Ok(Link {
         peer: peer_name.clone(),
         peer_identity: hello.identity,
-        link_id: hello.nonce,
         instance: next_instance(),
         lifecycle_token: crate::link::LinkToken::default(),
         carrier_healthy: AtomicBool::new(false),
@@ -4100,7 +4018,7 @@ pub async fn accept_with_bare_and_fec(
         } else {
             0
         },
-        pmtu: StdMutex::new(PmtuState {
+        pmtu: Mutex::new(PmtuState {
             confirmed_capacity: if protocol.is_bare_udp() {
                 crate::mtu::INITIAL_BARE_PHYSICAL_SIZE as u16
             } else {
@@ -4190,13 +4108,6 @@ pub async fn accept_with_bare_and_fec(
     })
 }
 
-/// Returns whether a newly authenticated connection should replace the
-/// currently registered connection for the same peer. Both endpoints receive
-/// the same authenticated IDs, so this makes simultaneous dials converge
-/// without relying on a node-name ordering.
-pub fn should_replace_link(current_id: &str, candidate_id: &str) -> bool {
-    candidate_id < current_id
-}
 fn signed(id: &str, public_key: &str, nonce: &[u8]) -> Vec<u8> {
     [
         id_bytes(id).expect("identity").as_slice(),
@@ -4327,19 +4238,16 @@ fn verify_ack_with_rate(
 }
 fn next_receive_id() -> u32 {
     RECEIVE_ID_ALLOCATOR
-        .get_or_init(|| std::sync::Mutex::new(ReceiveIdAllocator::default()))
+        .get_or_init(|| Mutex::new(ReceiveIdAllocator::default()))
         .lock()
-        .expect("receive id allocator")
         .allocate()
         .unwrap_or(1)
 }
 fn release_receive_id(id: u32) {
-    if let Ok(mut allocator) = RECEIVE_ID_ALLOCATOR
-        .get_or_init(|| std::sync::Mutex::new(ReceiveIdAllocator::default()))
+    RECEIVE_ID_ALLOCATOR
+        .get_or_init(|| Mutex::new(ReceiveIdAllocator::default()))
         .lock()
-    {
-        allocator.release(id);
-    }
+        .release(id);
 }
 #[cfg(test)]
 fn verify_signed_receive_id(
@@ -4469,7 +4377,7 @@ mod tests {
     fn fwmark_is_applied_to_the_carrier_socket() {
         // Local developer test runs are commonly unprivileged.  The remote
         // network suite runs this test as root and verifies the actual value.
-        if unsafe { libc_geteuid() } != 0 {
+        if crate::platform::effective_uid() != 0 {
             return;
         }
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -4508,14 +4416,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     const SO_MARK: std::ffi::c_int = 36;
 
-    #[cfg(target_os = "linux")]
-    unsafe fn libc_geteuid() -> u32 {
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        unsafe { geteuid() }
-    }
-
     #[tokio::test]
     async fn authenticated_quic_link_transports_datagrams() {
         let client_key = generate();
@@ -4534,15 +4434,8 @@ mod tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&client_key.verifying_key()))
             },
         )]);
         let server_task = tokio::spawn(async move {
@@ -4584,7 +4477,6 @@ mod tests {
             .await
             .unwrap(),
         );
-        assert!(!link.link_id().is_empty());
         assert!(link.instance() > 0);
         assert!(link.lifecycle_token().is_active());
         link.set_healthy(true);
@@ -4857,15 +4749,8 @@ mod tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&client_key.verifying_key()))
             },
         )]);
         let server_task = tokio::spawn(async move {
@@ -4960,15 +4845,8 @@ mod tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(false),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&client_key.verifying_key()))
             },
         )]);
         let server_task =
@@ -5005,13 +4883,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn duplicate_link_selection_is_symmetric_and_stable() {
-        assert!(should_replace_link("z-link", "a-link"));
-        assert!(!should_replace_link("a-link", "z-link"));
-        assert!(!should_replace_link("same", "same"));
-    }
-
     #[tokio::test]
     async fn three_node_signed_circuit_forwards_opaque_payload() {
         let source_key = generate();
@@ -5043,15 +4914,8 @@ mod tests {
         BTreeMap::from([(
             name.to_owned(),
             crate::config::Peer {
-                public_key: encode_public(&key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(encode_public(&key.verifying_key()))
             },
         )])
     }
@@ -5114,7 +4978,7 @@ mod tests {
         // silently unmarked carrier socket; root (CI) exercises the Ok path.
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let result = set_socket_mark(&socket, 0x17);
-        if unsafe { libc_geteuid() } == 0 {
+        if crate::platform::effective_uid() == 0 {
             result.unwrap();
         } else {
             assert!(matches!(result, Err(CarrierError::Protocol(_))));
@@ -5723,7 +5587,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(link.bare_target_upper, 1_452);
-        assert_eq!(link.pmtu.lock().expect("pmtu lock").upper_bound, 1_448);
+        assert_eq!(link.pmtu.lock().upper_bound, 1_448);
         let accepted = server_task.await.unwrap();
         assert_eq!(accepted.bare_target_upper, 1_452);
         link.close("test shutdown");
@@ -5736,126 +5600,32 @@ mod tests {
     async fn bare_quic_link_pair(
         repair_rate: u16,
     ) -> (Arc<Link>, Arc<Link>, Arc<BareEndpoint>, SocketAddr) {
-        let client_key = generate();
-        let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
-        let (server, server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let addr = server.local_addr().unwrap();
-        let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                server_bare.as_ref(),
-                CarrierProtocol::Quic,
-                &peers,
-                false,
-                "server",
-                &server_key,
-                repair_rate,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = Arc::new(
-            connect_with_link_health_and_bare_and_fec(
-                &client,
-                client_bare.as_ref(),
-                addr,
-                CarrierProtocol::Quic,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &LinkHealthConfig::default(),
-                repair_rate,
-            )
-            .await
-            .unwrap(),
-        );
-        let accepted = Arc::new(server_task.await.unwrap());
+        let pair = crate::test_support::LinkPairSpec {
+            repair_rate,
+            ..Default::default()
+        }
+        .connect()
+        .await;
         (
-            link,
-            accepted,
-            client_bare.expect("QUIC endpoints expose the shared bare socket"),
-            addr,
+            pair.client_link,
+            pair.server_link,
+            pair.client_bare
+                .expect("QUIC endpoints expose the shared bare socket"),
+            pair.server_endpoint.local_addr().unwrap(),
         )
     }
 
     /// Authenticated full-QUIC link pair (no bare carrier) used by the FEC
     /// worker and capacity-monitor tests.
     async fn full_quic_link_pair(repair_rate: u16) -> (Arc<Link>, Arc<Link>) {
-        let client_key = generate();
-        let server_key = generate();
-        let server_public = encode_public(&server_key.verifying_key());
-        let (server, _server_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let addr = server.local_addr().unwrap();
-        let peers = accepting_peers("client", &client_key);
-        let server_task = tokio::spawn(async move {
-            accept_with_bare_and_fec(
-                &server,
-                None,
-                CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                "server",
-                &server_key,
-                repair_rate,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _client_bare) = endpoint_with_options_and_bare(
-            CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let link = Arc::new(
-            connect_with_link_health_and_bare_and_fec(
-                &client,
-                None,
-                addr,
-                CarrierProtocol::QuicFull,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &LinkHealthConfig::default(),
-                repair_rate,
-            )
-            .await
-            .unwrap(),
-        );
-        let accepted = Arc::new(server_task.await.unwrap());
-        (link, accepted)
+        let pair = crate::test_support::LinkPairSpec {
+            protocol: CarrierProtocol::QuicFull,
+            repair_rate,
+            ..Default::default()
+        }
+        .connect()
+        .await;
+        (pair.client_link, pair.server_link)
     }
 
     fn saturated_fec_report(report_id: u64) -> crate::fec::FecReport {
@@ -6032,7 +5802,7 @@ mod tests {
         // Pin the probe target at the confirmed capacity so the timeout
         // tightens the confirmed budget and publishes a decrease.
         {
-            let mut state = link.pmtu.lock().expect("pmtu lock");
+            let mut state = link.pmtu.lock();
             state.upper_bound = state.confirmed_capacity;
         }
         let mut capacity_events = link.subscribe_capacity_changed();
@@ -6094,7 +5864,7 @@ mod tests {
         // confirmed < safe_capacity leaves no useful target: the worker must
         // idle instead of probing below the safe floor.
         {
-            let mut state = link.pmtu.lock().expect("pmtu lock");
+            let mut state = link.pmtu.lock();
             state.confirmed_capacity = 1_468;
             state.upper_bound = 1_468;
             state.safe_capacity = 1_472;
@@ -6116,7 +5886,7 @@ mod tests {
         // An upper bound beyond the link's probe ceiling makes every probe
         // fail its bounds check: a local protocol failure that must be
         // retried, never mistaken for a peer teardown.
-        link.pmtu.lock().expect("pmtu lock").upper_bound = 2_000;
+        link.pmtu.lock().upper_bound = 2_000;
         let worker = tokio::spawn(link.take_bare_pmtu_worker().unwrap());
         tokio::time::sleep(Duration::from_millis(250)).await;
         let metrics = link.metrics();
@@ -7146,15 +6916,10 @@ mod rfc14_tests {
         let peers = BTreeMap::from([(
             "client".to_owned(),
             crate::config::Peer {
-                public_key: crate::identity::encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
                 accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
+                ..crate::test_support::peer(crate::identity::encode_public(
+                    &client_key.verifying_key(),
+                ))
             },
         )]);
         let server_bare_for_task = server_bare.clone();

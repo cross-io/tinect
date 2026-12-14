@@ -13,10 +13,9 @@ fn tun_offload_disable_rejects_bad_interfaces_without_privileges() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_tun_address_and_mtu_operations_use_rtnetlink_successfully() {
-    if unsafe { libc::geteuid() } != 0 || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none() {
+    let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
         return;
-    }
-    let _network_namespace = crate::test_support::NetworkNamespace::enter();
+    };
     let device = create_tun(&TunConfig {
         enabled: true,
         name: "tinectcvplat".into(),

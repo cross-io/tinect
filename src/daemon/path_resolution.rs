@@ -1,12 +1,12 @@
 //! Topology-backed path and capacity proof resolution for circuit workers.
 
 use super::support::{link_inner_mtu, unix_now, wire_identity};
+use crate::{carrier, config::Config, topology::Topology};
 use std::sync::Arc;
-use tinect::{carrier, config::Config, topology::Topology};
 
 #[derive(Clone)]
 pub(crate) struct PathEvidence {
-    pub(crate) capacity_vector: tinect::reconcile::CapacityVector,
+    pub(crate) capacity_vector: crate::reconcile::CapacityVector,
     pub(crate) proof_valid_until: Option<u64>,
 }
 
@@ -26,7 +26,7 @@ pub(crate) async fn path_evidence(
         .map_or(0, |(_, generation)| generation);
     let mut edges = Vec::with_capacity(path.len().saturating_sub(1));
     if let Some(first_hop) = path.get(1) {
-        edges.push(tinect::reconcile::CapacityEdge {
+        edges.push(crate::reconcile::CapacityEdge {
             from: path[0].clone(),
             to: first_hop.clone(),
             capacity: first_capacity,
@@ -39,7 +39,7 @@ pub(crate) async fn path_evidence(
     for edge in path.windows(2).skip(1) {
         let (capacity, generation) =
             snapshot.link_inner_mtu_with_generation(&edge[0], &edge[1], now)?;
-        edges.push(tinect::reconcile::CapacityEdge {
+        edges.push(crate::reconcile::CapacityEdge {
             from: edge[0].clone(),
             to: edge[1].clone(),
             capacity,
@@ -52,7 +52,7 @@ pub(crate) async fn path_evidence(
         });
     }
     Some(PathEvidence {
-        capacity_vector: tinect::reconcile::CapacityVector { edges },
+        capacity_vector: crate::reconcile::CapacityVector { edges },
         proof_valid_until,
     })
 }
@@ -132,17 +132,17 @@ pub(crate) async fn resolve_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::circuit_resolution::tests::link_pair;
-    use tinect::identity;
-    use tinect::topology::LinkMetric;
+    use crate::identity;
+    use crate::test_support::link_pair;
+    use crate::topology::LinkMetric;
 
     fn lsa_for(
         origin_key: &ed25519_dalek::SigningKey,
         node: &str,
         inner_mtu: u16,
         expires_at: u64,
-    ) -> tinect::topology::LinkStateAdvertisement {
-        tinect::topology::LinkStateAdvertisement::new(
+    ) -> crate::topology::LinkStateAdvertisement {
+        crate::topology::LinkStateAdvertisement::new(
             identity::node_id(&origin_key.verifying_key()),
             origin_key,
             1,
@@ -156,34 +156,27 @@ mod tests {
     }
 
     fn config_with_identity() -> Config {
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         let key = identity::generate();
         config.identity_key = Some(identity::encode_secret(&key));
         config.identity_key_path = None;
         let peer_key = identity::generate();
         config.peers.insert(
             "exit".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&peer_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
+            crate::config::Peer {
                 paths: vec![
-                    tinect::config::ConfiguredPath {
+                    crate::config::ConfiguredPath {
                         path: vec!["a".into()],
                         override_routes: Vec::new(),
                         override_upstream_dns: None,
                     },
-                    tinect::config::ConfiguredPath {
+                    crate::config::ConfiguredPath {
                         path: vec!["a".into(), "exit".into()],
                         override_routes: Vec::new(),
                         override_upstream_dns: None,
                     },
                 ],
+                ..crate::test_support::peer(identity::encode_public(&peer_key.verifying_key()))
             },
         );
         config
@@ -224,22 +217,16 @@ mod tests {
         let exit = identity::node_id(&exit_key);
         config.peers.insert(
             "relay".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&relay_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
+            crate::config::Peer {
                 allow_transit: Some(true),
                 allow_relay: Some(true),
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&relay_key.verifying_key()))
             },
         );
         config.peers.get_mut("exit").unwrap().paths.clear();
         config.path_policies.insert(
             "exit".into(),
-            tinect::topology::PathConstraint {
+            crate::topology::PathConstraint {
                 prefer_via: vec!["relay".into(), "unknown-name".into()],
                 require_via: vec!["relay".into()],
                 avoid: vec!["unknown-name".into()],
@@ -253,12 +240,12 @@ mod tests {
             .write()
             .await
             .apply(
-                tinect::topology::LinkStateAdvertisement::new(
+                crate::topology::LinkStateAdvertisement::new(
                     local.clone(),
                     &local_key,
                     1,
                     now + 60,
-                    vec![tinect::topology::LinkMetric {
+                    vec![crate::topology::LinkMetric {
                         node: relay.clone(),
                         cost: 1,
                         inner_mtu: 1200,
@@ -271,12 +258,12 @@ mod tests {
             .write()
             .await
             .apply(
-                tinect::topology::LinkStateAdvertisement::new(
+                crate::topology::LinkStateAdvertisement::new(
                     relay.clone(),
                     &relay_key,
                     1,
                     now + 60,
-                    vec![tinect::topology::LinkMetric {
+                    vec![crate::topology::LinkMetric {
                         node: exit.clone(),
                         cost: 1,
                         inner_mtu: 1100,

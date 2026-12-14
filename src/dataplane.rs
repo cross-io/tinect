@@ -8,11 +8,11 @@ use crate::{
     observability::Observability,
     platform::{ConntrackFlowKey, DirectConntrack, PlatformError, TunDevice},
     policy::Protocol,
-    runtime::DaemonSupervisor,
+    task::DaemonSupervisor,
     topology::Topology,
 };
 use crate::{circuit::CircuitId, crypto, identity::encode_public};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use ipnet::IpNet;
 use std::sync::{
     Arc,
@@ -36,13 +36,14 @@ mod relay;
 mod route;
 
 pub use circuit_open::{
-    ActiveCircuit, CircuitOpenManager, CommitError, InboundDispatch, MigrationReadiness,
-    OpenAttempt, OpenAttemptInput, OpenResult, SessionManager, WorkerClaim,
-    should_report_circuit_broken_feedback,
+    ActiveCircuit, CircuitOpenManager, InboundDispatch, MigrationReadiness, OpenAttemptInput,
+    OpenResult, SessionManager, should_report_circuit_broken_feedback,
 };
 use circuit_open::{CIRCUIT_BROKEN_FEEDBACK_ATTEMPTS, SecureReceiveContext};
 #[cfg(test)]
-use circuit_open::{MAX_CIRCUIT_BROKEN_FEEDBACKS, circuit_broken_feedback_ttl};
+use circuit_open::{
+    CommitError, MAX_CIRCUIT_BROKEN_FEEDBACKS, OpenAttempt, circuit_broken_feedback_ttl,
+};
 pub use route::{CircuitDnsClient, RouteSnapshot, SecureRoute};
 use route::{
     DNS_RESPONSE_CHUNK, DomainResolutionCandidate, RouteSelection, decode_dns_query,
@@ -56,14 +57,13 @@ use route::{
 
 pub use egress::{EgressPolicy, SourceAddressPolicy};
 use packet::clamp_mss_if_enabled;
-#[cfg(test)]
-use packet::tcp_checksum;
 pub use packet::{
-    PacketMeta, build_ptb_for_oversize, clamp_tcp_mss, direct_eligible, inspect_ip_destination,
-    inspect_ip_source, inspect_ipv4_flow, inspect_packet, packet_dscp, segment_tcp_gso,
-    set_packet_dscp,
+    build_ptb_for_oversize, direct_eligible, inspect_ip_destination, inspect_ip_source,
+    inspect_ipv4_flow, inspect_packet, packet_dscp, segment_tcp_gso, set_packet_dscp,
 };
-pub use relay::{relay_once, relay_once_with_feedback};
+#[cfg(test)]
+use packet::{clamp_tcp_mss, tcp_checksum};
+pub use relay::relay_once_with_feedback;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
@@ -167,7 +167,7 @@ mod rfc8_tests {
         let frame = sender.encrypt(b"opaque").unwrap().to_vec();
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(frame.clone()).await.unwrap();
-        let labels = std::sync::RwLock::new(LabelTable::default());
+        let labels = parking_lot::RwLock::new(LabelTable::default());
         assert_eq!(
             relay_once_with_feedback(&mut rx, &labels).await.unwrap(),
             Some(id)
@@ -905,23 +905,14 @@ impl DirectEgress {
 
 const MAX_DIRECT_FALLBACK_FLOWS: usize = 65_536;
 
-/// Per-link TUN output limits. Kept together because both values govern the
-/// same packet mutation-and-size check at the data-plane boundary.
-#[derive(Clone, Copy)]
-pub struct TunLinkOptions {
-    pub mtu: u16,
-    pub clamp_mss: bool,
-}
-
-/// See `crypto` for the authenticated ephemeral-key frame layout.
-pub const SECURE_FRAME_OVERHEAD: usize = crypto::FRAME_OVERHEAD;
-
 /// Owns a mutable set of source-side route bindings. Replacing bindings is
 /// used after a QUIC reconnect so new flows never keep a closed Link.
 pub struct TunRouter {
     routes: Arc<RwLock<Arc<RouteSnapshot>>>,
     receiver_tx: mpsc::UnboundedSender<Arc<Link>>,
+    #[cfg(test)]
     cancellation: CancellationToken,
+    #[cfg(test)]
     sessions: SessionManager,
 }
 
@@ -943,15 +934,13 @@ impl TunRouter {
     }
 
     /// Stop all router workers and discard cryptographic state that is scoped
-    /// to the daemon lifetime. This is safe to call more than once.
+    /// to the daemon lifetime. This is safe to call more than once. Tests only:
+    /// the daemon stops these workers through its supervisor token.
+    #[cfg(test)]
     pub async fn shutdown(&self) {
         self.cancellation.cancel();
         self.sessions.clear().await;
     }
-}
-
-pub fn frame_fits_current_budget(frame_len: usize, physical_budget: usize) -> bool {
-    frame_len.saturating_add(crate::physical::FORWARD_OVERHEAD) <= physical_budget
 }
 
 /// Check a complete user payload against the normalized end-to-end capacity.
@@ -1974,6 +1963,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     let receiver_identity = inbound.identity;
     let receiver_relay_labels = inbound.relay_labels;
     let receiver_authorizations = inbound.authorizations;
+    #[cfg(test)]
     let router_sessions = inbound.sessions.clone();
     let receiver_sessions = inbound.sessions;
     let receiver_circuit_router = inbound.circuit_router;
@@ -2020,7 +2010,9 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     TunRouter {
         routes,
         receiver_tx,
+        #[cfg(test)]
         cancellation,
+        #[cfg(test)]
         sessions: router_sessions,
     }
 }
@@ -2096,9 +2088,8 @@ async fn receive_secure_link<F: FakeIpMode>(
             context
                 .relay_labels
                 .read()
-                .expect("relay label table lock")
                 .get(&link.instance())
-                .and_then(|table| table.read().expect("relay label lock").forward(circuit_id))
+                .and_then(|table| table.read().forward(circuit_id))
         });
         if let Some(binding) = relay {
             if let Err(error) = binding.outgoing.send_forward(frame.as_ref())
@@ -2690,7 +2681,7 @@ mod circuit_dns_tests {
     async fn dns_response_chunks_reassemble_out_of_order() {
         let client = CircuitDnsClient::default();
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             7,
             PendingDnsQuery {
                 link_instance: 1,
@@ -2720,7 +2711,7 @@ mod circuit_dns_tests {
     async fn cancelled_dns_query_registration_removes_its_pending_token() {
         let client = CircuitDnsClient::default();
         let (sender, _receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             6,
             PendingDnsQuery {
                 link_instance: 1,
@@ -2737,7 +2728,7 @@ mod circuit_dns_tests {
         tokio::task::yield_now().await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert!(client.state.lock().unwrap().pending.is_empty());
+        assert!(client.state.lock().pending.is_empty());
     }
 
     #[test]
@@ -2774,7 +2765,7 @@ mod circuit_dns_tests {
     async fn dns_response_errors_fail_pending_queries_and_remove_the_token() {
         let client = CircuitDnsClient::default();
         let (sender, receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             11,
             PendingDnsQuery {
                 link_instance: 4,
@@ -2792,7 +2783,7 @@ mod circuit_dns_tests {
             )
             .unwrap();
         assert_eq!(receiver.await.unwrap(), Err("upstream failed".into()));
-        assert!(!client.state.lock().unwrap().pending.contains_key(&11));
+        assert!(!client.state.lock().pending.contains_key(&11));
         assert!(
             client
                 .complete(
@@ -2808,7 +2799,7 @@ mod circuit_dns_tests {
     fn dns_response_range_and_count_errors_keep_state_for_recovery() {
         let client = CircuitDnsClient::default();
         let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             12,
             PendingDnsQuery {
                 link_instance: 5,
@@ -2839,7 +2830,7 @@ mod circuit_dns_tests {
         assert!(receiver.try_recv().is_ok());
 
         let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().unwrap().pending.insert(
+        client.state.lock().pending.insert(
             13,
             PendingDnsQuery {
                 link_instance: 6,
@@ -2879,7 +2870,7 @@ mod circuit_dns_tests {
         let link_id = CircuitId([7; 16]);
         let circuit_id = CircuitId([8; 16]);
         {
-            let mut state = client.state.lock().unwrap();
+            let mut state = client.state.lock();
             state.pending.insert(
                 14,
                 PendingDnsQuery {
@@ -2909,7 +2900,7 @@ mod circuit_dns_tests {
             circuit_receiver.try_recv().unwrap(),
             Err("Circuit closed before DNS response".into())
         );
-        assert!(client.state.lock().unwrap().pending.is_empty());
+        assert!(client.state.lock().pending.is_empty());
     }
 }
 
@@ -4270,7 +4261,7 @@ mod path_mtu_tests {
     use super::FakeIpMode;
     use super::{
         CircuitDnsClient, DirectEgress, QueuedSecurePacket, RouteSnapshot, SecureRoute, TunRouter,
-        apply_topology, apply_topology_snapshot, encode_dns_response, frame_fits_current_budget,
+        apply_topology, apply_topology_snapshot, encode_dns_response,
         is_transient_datagram_backpressure, resolve_overlay_dns, run_secure_sender_worker,
         secure_sender_rejection, send_circuit_broken_feedback, source_send_rejection,
         user_packet_fits_current_budget,
@@ -4280,10 +4271,9 @@ mod path_mtu_tests {
     use crate::carrier::Link;
     use crate::circuit::CircuitId;
     use crate::link::LinkError;
-    use crate::physical::FORWARD_OVERHEAD;
     #[cfg(target_os = "linux")]
     use crate::platform;
-    use crate::{carrier, config, crypto, identity};
+    use crate::{config, crypto, identity};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -4291,95 +4281,32 @@ mod path_mtu_tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
+    /// A full-QUIC link pair whose forward path has already delivered one
+    /// frame, so tests start from an established physical channel.
     async fn connected_full_quic_link() -> (Arc<Link>, Arc<Link>, quinn::Endpoint, quinn::Endpoint)
     {
-        let client_key = identity::generate();
-        let server_key = identity::generate();
-        let server_public = identity::encode_public(&server_key.verifying_key());
-        let (server, _) = carrier::endpoint_with_options_and_bare(
-            config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let address = server.local_addr().unwrap();
-        let server_guard = server.clone();
-        let peers = std::collections::BTreeMap::from([(
-            "client".to_owned(),
-            config::Peer {
-                public_key: identity::encode_public(&client_key.verifying_key()),
-                endpoints: vec![],
-                upstream_dns: None,
-                accept_connections: Some(true),
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: vec![],
-                routes: vec![],
-                paths: vec![],
-            },
-        )]);
-        let server_task = tokio::spawn(async move {
-            carrier::accept_with_bare(
-                &server,
-                None,
-                config::CarrierProtocol::QuicFull,
-                &peers,
-                false,
-                "server",
-                &server_key,
-            )
-            .await
-            .unwrap()
-        });
-        let (client, _) = carrier::endpoint_with_options_and_bare(
-            config::CarrierProtocol::QuicFull,
-            "127.0.0.1:0".parse().unwrap(),
-            &config::LinkHealthConfig::default(),
-            None,
-            None,
-            Some(config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = Arc::new(
-            carrier::connect_with_link_health_and_bare(
-                &client,
-                None,
-                address,
-                config::CarrierProtocol::QuicFull,
-                "server",
-                &server_public,
-                "client",
-                &client_key,
-                &config::LinkHealthConfig::default(),
-            )
-            .await
-            .unwrap(),
-        );
-        // Keep the server endpoint alive until the first authenticated
-        // physical payload is queued; this mirrors the normal listener
-        // lifetime while the helper transfers ownership of the Link.
-        client_link
+        let pair = crate::test_support::LinkPairSpec {
+            protocol: config::CarrierProtocol::QuicFull,
+            ..Default::default()
+        }
+        .connect()
+        .await;
+        pair.client_link
             .send_physical(crate::physical::PhysicalPayload::Keepalive)
             .unwrap();
-        client_link
+        pair.client_link
             .send_forward(&[0x3c; crate::crypto::FRAME_OVERHEAD + 7])
             .unwrap();
-        let peer = Arc::new(server_task.await.unwrap());
-        loop {
-            let payload =
-                tokio::time::timeout(std::time::Duration::from_secs(2), peer.recv_physical())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            if let crate::physical::PhysicalPayload::Forward(frame) = payload {
-                assert_eq!(frame.len(), crate::crypto::FRAME_OVERHEAD + 7);
-                break;
-            }
-        }
-        (client_link, peer, client, server_guard)
+        assert_eq!(
+            receive_forward(&pair.server_link).await.len(),
+            crate::crypto::FRAME_OVERHEAD + 7
+        );
+        (
+            pair.client_link,
+            pair.server_link,
+            pair.client_endpoint,
+            pair.server_endpoint,
+        )
     }
 
     async fn receive_forward(peer: &Arc<Link>) -> Vec<u8> {
@@ -4463,12 +4390,6 @@ mod path_mtu_tests {
     }
 
     #[test]
-    fn relay_guard_accounts_for_physical_forward_overhead() {
-        assert!(frame_fits_current_budget(1200 - FORWARD_OVERHEAD, 1200));
-        assert!(!frame_fits_current_budget(1201 - FORWARD_OVERHEAD, 1200));
-    }
-
-    #[test]
     fn source_guard_uses_normalized_user_ip_capacity() {
         assert!(user_packet_fits_current_budget(1200, 1200));
         assert!(!user_packet_fits_current_budget(1201, 1200));
@@ -4516,12 +4437,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn privileged_direct_egress_transitions_from_closed_to_ready() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let egress = DirectEgress::open(46, 32123, true).unwrap();
         assert!(!egress.is_ready());
         egress.activate();
@@ -4531,12 +4449,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_direct_conntrack_cleanup_is_idempotent_for_untracked_packets() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let egress = DirectEgress::open(46, 32124, true).unwrap();
         let mut packet = vec![0_u8; 28];
         packet[0] = 0x45;
@@ -4598,7 +4513,7 @@ mod path_mtu_tests {
         let (link, peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let (tx, rx) = mpsc::channel(8);
         let cancellation = CancellationToken::new();
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
@@ -4679,7 +4594,7 @@ mod path_mtu_tests {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let (tx, rx) = mpsc::channel(8);
         let cancellation = CancellationToken::new();
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
@@ -4779,7 +4694,7 @@ mod path_mtu_tests {
         assert_ne!(first_link.instance(), second_link.instance());
         let (tx, rx) = mpsc::channel(8);
         let cancellation = CancellationToken::new();
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
@@ -4946,9 +4861,7 @@ mod path_mtu_tests {
             link: link.clone(),
             circuit_id: CircuitId([113; 16]),
             data_key: chacha20poly1305::Key::from([114; 32]),
-            destination_key: identity::generate().verifying_key(),
             healthy: Arc::new(AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),
@@ -4993,7 +4906,7 @@ mod path_mtu_tests {
         ));
         let token = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Some(token) = client.state.lock().unwrap().pending.keys().next().copied() {
+                if let Some(token) = client.state.lock().pending.keys().next().copied() {
                     return token;
                 }
                 tokio::task::yield_now().await;
@@ -5033,7 +4946,7 @@ mod path_mtu_tests {
         ));
         let token = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Some(token) = client.state.lock().unwrap().pending.keys().next().copied() {
+                if let Some(token) = client.state.lock().pending.keys().next().copied() {
                     return token;
                 }
                 tokio::task::yield_now().await;
@@ -5079,12 +4992,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_secure_receive_authenticates_unknown_and_authorized_frames() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let device = platform::create_tun(&config::TunConfig {
             enabled: true,
             name: "tinectcvrx".into(),
@@ -5095,7 +5005,7 @@ mod path_mtu_tests {
         .unwrap();
         let (client_link, server_link, client_endpoint, server_endpoint) =
             connected_full_quic_link().await;
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let dispatch_link = server_link.clone();
         let dispatcher = tokio::spawn(async move {
             loop {
@@ -5192,7 +5102,7 @@ mod path_mtu_tests {
             circuit_router: Arc::new(crate::circuit::Router::new(
                 "receiver",
                 crate::policy::TransitPolicy::new(false, std::collections::HashMap::new()),
-                Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             )),
             circuit_opens,
             return_flows: crate::return_path::ReturnFlowTable::default(),
@@ -5449,7 +5359,6 @@ mod path_mtu_tests {
             cancellation: CancellationToken::new(),
             sessions: crate::dataplane::SessionManager::default(),
         };
-        let route_key = identity::generate();
         let prefix = "192.0.2.0/24".parse().unwrap();
         let secure_route = SecureRoute {
             prefix,
@@ -5458,9 +5367,7 @@ mod path_mtu_tests {
             link: link.clone(),
             circuit_id: CircuitId([97; 16]),
             data_key: chacha20poly1305::Key::from([98; 32]),
-            destination_key: route_key.verifying_key(),
             healthy: Arc::new(AtomicBool::new(true)),
-            mtu: 1200,
             lease_epoch: 1,
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),
@@ -5563,12 +5470,9 @@ mod path_mtu_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn privileged_single_link_tun_bridge_rejects_bound_source_spoof() {
-        if unsafe { libc::geteuid() } != 0
-            || std::env::var_os("TINECT_RUN_NETFILTER_TESTS").is_none()
-        {
+        let Some(_network_namespace) = crate::test_support::privileged_network_namespace() else {
             return;
-        }
-        let _network_namespace = crate::test_support::NetworkNamespace::enter();
+        };
         let tun = platform::create_tun(&config::TunConfig {
             enabled: true,
             name: "tinectcvg".into(),
@@ -5579,7 +5483,7 @@ mod path_mtu_tests {
         .unwrap();
         let (client_link, server_link, client_endpoint, server_endpoint) =
             connected_full_quic_link().await;
-        let supervisor = crate::runtime::DaemonSupervisor::default();
+        let supervisor = crate::task::DaemonSupervisor::default();
         let dispatch_link = server_link.clone();
         let dispatcher = tokio::spawn(async move {
             loop {

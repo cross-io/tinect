@@ -7,12 +7,12 @@ use super::{
     circuit_resolution::active_path_has_valid_proof,
     path_resolution::{PathEvidence, path_evidence},
 };
-use std::{collections::HashMap, sync::Arc};
-use tinect::{
+use crate::{
     config::Config,
+    daemon::runtime::{LinkRegistry, SharedTopology},
     dataplane, identity,
-    runtime::{LinkRegistry, SharedTopology},
 };
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) async fn build_route_snapshot(
     c: &Config,
@@ -20,12 +20,7 @@ pub(crate) async fn build_route_snapshot(
     topology: &SharedTopology,
     circuit_opens: &dataplane::CircuitOpenManager,
 ) -> dataplane::RouteSnapshot {
-    let connected = links
-        .lock()
-        .expect("link registry lock")
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let connected = links.lock().values().cloned().collect::<Vec<_>>();
     let active_circuits = circuit_opens
         .active_circuits()
         .await
@@ -62,7 +57,7 @@ pub(crate) async fn build_route_snapshot(
     let mut evidence_cache = HashMap::<(Vec<String>, u64), PathEvidence>::new();
     // Only domain routing constructs this map. Ordinary IP-only nodes never
     // clone or allocate FakeIP upstream state.
-    let mut domain_upstreams = HashMap::<String, Arc<[tinect::config::DnsServer]>>::new();
+    let mut domain_upstreams = HashMap::<String, Arc<[crate::config::DnsServer]>>::new();
     let destinations = c.circuit_destinations();
     for (domain_site, prefix, candidate) in route_specs {
         if !destinations.contains(&candidate.node) {
@@ -71,9 +66,9 @@ pub(crate) async fn build_route_snapshot(
         let Some(peer) = c.peers.get(&candidate.node) else {
             continue;
         };
-        let Ok(destination_key) = identity::decode_public(&peer.public_key) else {
+        if identity::decode_public(&peer.public_key).is_err() {
             continue;
-        };
+        }
         let Some(active) = active_circuits.get(&candidate.node) else {
             continue;
         };
@@ -101,8 +96,8 @@ pub(crate) async fn build_route_snapshot(
             let capacity_vector = evidence.capacity_vector;
             let verified_inner_mtu = capacity_vector
                 .capacity()
-                .unwrap_or(tinect::mtu::user_ip_capacity_from_physical(
-                    tinect::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
+                .unwrap_or(crate::mtu::user_ip_capacity_from_physical(
+                    crate::mtu::INITIAL_QUIC_DATAGRAM_SIZE,
                 ) as u16);
             if !circuit_opens
                 .update_active_budget_for_lease(
@@ -129,8 +124,6 @@ pub(crate) async fn build_route_snapshot(
         let lease_epoch = current.lease_epoch;
         let send_gate = current.send_gate.clone();
         let send_budget = current.send_budget.clone();
-        let mtu = u16::try_from(send_budget.load(std::sync::atomic::Ordering::Acquire))
-            .unwrap_or(u16::MAX);
         let secure = dataplane::SecureRoute {
             prefix,
             exit: candidate.node.clone(),
@@ -138,9 +131,7 @@ pub(crate) async fn build_route_snapshot(
             link: link.clone(),
             circuit_id: current.circuit_id,
             data_key: current.data_key,
-            destination_key,
             healthy: Arc::new(std::sync::atomic::AtomicBool::new(link.is_healthy())),
-            mtu,
             lease_epoch,
             send_gate,
             send_budget,
@@ -172,44 +163,37 @@ pub(crate) async fn build_route_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::circuit_resolution::tests::link_pair_with_client_key;
+    use crate::identity;
+    use crate::test_support::{LinkPairSpec, link_pair};
+    use crate::topology::Topology;
     use std::{collections::HashMap, sync::Arc};
-    use tinect::identity;
-    use tinect::topology::Topology;
 
     fn config_with_exit_route(
         exit_key: &ed25519_dalek::SigningKey,
-        routes: Vec<tinect::config::PeerRoute>,
+        routes: Vec<crate::config::PeerRoute>,
     ) -> Config {
-        let mut config = crate::daemon::test_support::minimal_config();
+        let mut config = crate::test_support::minimal_config();
         config.identity_key = Some(identity::encode_secret(&identity::generate()));
         config.identity_key_path = None;
         config.peers.insert(
             "exit".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&exit_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
+            crate::config::Peer {
                 routes,
-                paths: Vec::new(),
+                ..crate::test_support::peer(identity::encode_public(&exit_key.verifying_key()))
             },
         );
         config
     }
 
-    fn ip_route(prefix: &str) -> tinect::config::PeerRoute {
+    fn ip_route(prefix: &str) -> crate::config::PeerRoute {
         // serde fills the crate-private interning fields with their defaults.
         serde_yaml::from_str(&format!("ip_cidr: {prefix}\npriority: 100")).unwrap()
     }
 
     #[tokio::test]
     async fn empty_active_snapshot_has_no_secure_or_domain_bindings() {
-        let config = crate::daemon::test_support::minimal_config();
-        let links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let config = crate::test_support::minimal_config();
+        let links = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = dataplane::CircuitOpenManager::default();
 
@@ -221,14 +205,14 @@ mod tests {
 
     #[tokio::test]
     async fn active_ip_routes_are_bound_with_capacity_evidence_cached_per_link() {
-        let pair = link_pair_with_client_key(identity::generate()).await;
+        let pair = link_pair().await;
         let config = config_with_exit_route(
             &pair.client_key,
             vec![ip_route("198.51.100.0/24"), ip_route("198.51.101.0/24")],
         );
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -237,7 +221,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([9; 16]),
+                crate::circuit::CircuitId([9; 16]),
                 chacha20poly1305::Key::from([9; 32]),
                 pair.server_link.instance(),
                 (vec![local, exit.clone()], 1200),
@@ -252,14 +236,14 @@ mod tests {
         assert!(
             bindings
                 .iter()
-                .all(|binding| { binding.circuit_id == tinect::circuit::CircuitId([9; 16]) })
+                .all(|binding| { binding.circuit_id == crate::circuit::CircuitId([9; 16]) })
         );
     }
 
     #[tokio::test]
     async fn route_snapshot_skips_bad_peer_keys_and_leases_without_active_circuits() {
-        let pair = link_pair_with_client_key(identity::generate()).await;
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pair = link_pair().await;
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
         let opens = dataplane::CircuitOpenManager::default();
 
@@ -278,11 +262,11 @@ mod tests {
 
     #[tokio::test]
     async fn route_snapshot_skips_leases_without_next_hop_or_matching_link() {
-        let pair = link_pair_with_client_key(identity::generate()).await;
+        let pair = link_pair().await;
         let config = config_with_exit_route(&pair.client_key, vec![ip_route("198.51.100.0/24")]);
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let topology: SharedTopology = Arc::new(tokio::sync::RwLock::new(Topology::default()));
 
         // A one-hop lease has no second hop to bridge.
@@ -290,7 +274,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([1; 16]),
+                crate::circuit::CircuitId([1; 16]),
                 chacha20poly1305::Key::from([1; 32]),
                 pair.server_link.instance(),
                 (vec![local.clone()], 1200),
@@ -304,7 +288,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([2; 16]),
+                crate::circuit::CircuitId([2; 16]),
                 chacha20poly1305::Key::from([2; 32]),
                 999,
                 (vec![local, exit], 1200),
@@ -317,27 +301,22 @@ mod tests {
     #[tokio::test]
     async fn route_snapshot_skips_leases_without_valid_downstream_proof() {
         let relay_key = identity::generate();
-        let pair = link_pair_with_client_key(relay_key.clone()).await;
+        let pair = LinkPairSpec {
+            client_key: relay_key.clone(),
+            ..Default::default()
+        }
+        .connect()
+        .await;
         let relay = identity::node_id(&relay_key.verifying_key());
         let exit_key = identity::generate();
         let mut config = config_with_exit_route(&exit_key, vec![ip_route("198.51.100.0/24")]);
         config.peers.insert(
             "relay".into(),
-            tinect::config::Peer {
-                public_key: identity::encode_public(&relay_key.verifying_key()),
-                endpoints: Vec::new(),
-                upstream_dns: None,
-                accept_connections: None,
-                allow_transit: None,
-                allow_relay: None,
-                bind_addresses: Vec::new(),
-                routes: Vec::new(),
-                paths: Vec::new(),
-            },
+            crate::test_support::peer(identity::encode_public(&relay_key.verifying_key())),
         );
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -348,7 +327,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([3; 16]),
+                crate::circuit::CircuitId([3; 16]),
                 chacha20poly1305::Key::from([3; 32]),
                 pair.server_link.instance(),
                 (vec![local, relay, exit], 1200),
@@ -361,7 +340,12 @@ mod tests {
     #[tokio::test]
     async fn domain_route_imports_bind_domain_bindings_with_upstreams() {
         let peer_key = identity::generate();
-        let pair = link_pair_with_client_key(peer_key.clone()).await;
+        let pair = LinkPairSpec {
+            client_key: peer_key.clone(),
+            ..Default::default()
+        }
+        .connect()
+        .await;
         let directory = tempfile::tempdir().unwrap();
         let yaml = format!(
             "id: a\nidentity_key_path: node.key\nlisten: quic://127.0.0.1:1\ntun: {{name: tinea, addresses: [10.64.0.1/32]}}\nfake_ip:\n  listen: 127.0.0.1:5354\n  upstream_dns: [1.1.1.1]\n  disable_ipv6: true\npeers:\n  exit:\n    public_key: {}\n    endpoints: []\n    routes: [{{domain: example.test, priority: 100}}]\n",
@@ -375,7 +359,7 @@ mod tests {
         assert!(!config.domain_route_imports().is_empty());
         let local = config.local_identity().unwrap();
         let exit = config.peer_identity("exit").unwrap();
-        let links: LinkRegistry = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        let links: LinkRegistry = Arc::new(parking_lot::Mutex::new(HashMap::from([(
             "client".to_owned(),
             pair.server_link.clone(),
         )])));
@@ -384,7 +368,7 @@ mod tests {
         opens
             .activate(
                 "exit".into(),
-                tinect::circuit::CircuitId([4; 16]),
+                crate::circuit::CircuitId([4; 16]),
                 chacha20poly1305::Key::from([4; 32]),
                 pair.server_link.instance(),
                 (vec![local, exit], 1200),

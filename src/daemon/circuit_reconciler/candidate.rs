@@ -14,9 +14,9 @@ pub(crate) fn candidate_failure_delay(destination: &str, attempts: u32) -> std::
 }
 
 pub(crate) fn record_candidate_failure(
-    failures: &mut HashMap<tinect::reconcile::CircuitIdentity, CandidateFailure>,
+    failures: &mut HashMap<crate::reconcile::CircuitIdentity, CandidateFailure>,
     destination: &str,
-    identity: tinect::reconcile::CircuitIdentity,
+    identity: crate::reconcile::CircuitIdentity,
 ) {
     let attempts = failures
         .get(&identity)
@@ -34,14 +34,14 @@ pub(crate) fn record_candidate_failure(
 pub(crate) fn desired_resolution_for_candidate(
     resolution: &DestinationResolution,
     candidate: Option<&ResolvedCandidate>,
-) -> tinect::reconcile::DesiredResolution {
+) -> crate::reconcile::DesiredResolution {
     let mut desired = resolution.desired.clone();
     if let Some(candidate) = candidate {
         desired.path = Some(candidate.path.clone());
-        desired.availability = tinect::reconcile::Availability::Ready;
+        desired.availability = crate::reconcile::Availability::Ready;
     } else if resolution.preferred.is_some() {
         desired.path = None;
-        desired.availability = tinect::reconcile::Availability::TemporarilyUnavailable {
+        desired.availability = crate::reconcile::Availability::TemporarilyUnavailable {
             reason: "all ready candidates are cooling down after OPEN failure".into(),
             retry_at: unix_now().saturating_add(1),
         };

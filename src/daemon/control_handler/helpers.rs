@@ -108,7 +108,7 @@ pub(crate) fn prune_expired_snapshot_assemblies(
 pub(crate) async fn notify_broken(
     links: &LinkRegistry,
     identity: &ed25519_dalek::SigningKey,
-    broken: Vec<(u64, tinect::circuit::CircuitId)>,
+    broken: Vec<(u64, crate::circuit::CircuitId)>,
 ) {
     for (incoming, circuit_id) in broken {
         // Do not keep the registry read lock while waiting for QUIC stream
@@ -120,7 +120,7 @@ pub(crate) async fn notify_broken(
         let message = ControlMessage::circuit_broken(
             identity,
             circuit_id,
-            tinect::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED,
+            crate::control::CIRCUIT_BROKEN_REASON_LINK_CLOSED,
         );
         const ATTEMPTS: usize = 3;
         for attempt in 0..ATTEMPTS {
@@ -168,7 +168,6 @@ pub(crate) fn registered_link_by_instance(
 ) -> Option<Arc<carrier::Link>> {
     links
         .lock()
-        .expect("link registry lock")
         .values()
         .find(|link| link.instance() == instance)
         .cloned()
@@ -193,7 +192,7 @@ pub(crate) fn is_local_control_admission_rejection(retryable: bool, reason: &str
 pub(crate) async fn send_open_reject(
     link: &dyn LinkHandle,
     identity: &ed25519_dalek::SigningKey,
-    circuit_id: tinect::circuit::CircuitId,
+    circuit_id: crate::circuit::CircuitId,
     retryable: bool,
     reason_code: u16,
 ) {
@@ -211,7 +210,7 @@ pub(crate) async fn send_open_reject(
 pub(crate) async fn send_retryable_open_reject(
     link: &dyn LinkHandle,
     identity: &ed25519_dalek::SigningKey,
-    circuit_id: tinect::circuit::CircuitId,
+    circuit_id: crate::circuit::CircuitId,
 ) {
     send_open_reject(
         link,
@@ -263,13 +262,7 @@ pub(crate) async fn wait_for_any_link(
         // registers concurrently, either this read sees it or the subsequent
         // waiter sees the changed generation; neither outcome loses wakeup.
         let generation = opens.active_generation();
-        if let Some(link) = links
-            .lock()
-            .expect("link registry lock")
-            .values()
-            .next()
-            .cloned()
-        {
+        if let Some(link) = links.lock().values().next().cloned() {
             return Some(link);
         }
         if Instant::now() >= deadline {

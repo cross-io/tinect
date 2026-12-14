@@ -20,7 +20,6 @@ pub struct CircuitRuntime {
 impl LinkDirectory for LinkRegistry {
     fn by_peer(&self, peer_identity: &str) -> Option<LinkRef> {
         self.lock()
-            .expect("link registry lock")
             .values()
             .find(|link| link.peer_identity == peer_identity)
             .cloned()
@@ -29,7 +28,6 @@ impl LinkDirectory for LinkRegistry {
 
     fn by_instance(&self, instance: u64) -> Option<LinkRef> {
         self.lock()
-            .expect("link registry lock")
             .values()
             .find(|link| link.instance() == instance)
             .cloned()

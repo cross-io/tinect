@@ -1,36 +1,39 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-//! Tinect's policy and control-plane core.  Network device manipulation is
-//! deliberately separate from these deterministic, testable decisions.
-pub mod carrier;
-pub mod circuit;
-pub mod config;
-pub mod control;
-pub mod crypto;
-pub mod dataplane;
-pub mod dns;
-pub mod fake_ip;
-pub mod fec;
-pub mod identity;
-pub mod link;
-pub mod mtu;
-pub mod observability;
-pub(crate) mod packet;
-pub mod physical;
-pub mod platform;
-pub mod policy;
-pub mod priority;
-pub mod reconcile;
-pub mod return_path;
-pub mod route_sets;
-pub mod routing;
-pub mod runtime;
-pub mod status;
-pub mod timing;
-pub mod topology;
-pub mod wire;
+//! Tinect, a static, policy-driven layer-3 overlay network.
+//!
+//! The library owns the whole program; [`cli`] is its only public entry
+//! point. Network device manipulation (`platform`) is deliberately separate
+//! from the deterministic, testable policy and control-plane decisions.
+mod carrier;
+mod circuit;
+pub mod cli;
+mod config;
+mod control;
+mod crypto;
+mod daemon;
+mod dataplane;
+mod dns;
+mod fake_ip;
+mod fec;
+mod identity;
+mod link;
+mod mtu;
+mod observability;
+mod packet;
+mod physical;
+mod platform;
+mod policy;
+mod priority;
+mod reconcile;
+mod return_path;
+mod route_sets;
+mod status;
+mod task;
+mod timing;
+mod topology;
+mod wire;
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "privileged_network_tests.rs"]
+#[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod test_support;

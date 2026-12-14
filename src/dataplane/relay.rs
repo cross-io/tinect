@@ -126,4 +126,18 @@ mod tests {
             Err(RelayError::Forward(LinkError::AdmissionRejected))
         ));
     }
+
+    #[tokio::test]
+    async fn relay_reports_unknown_label_without_touching_payload() {
+        let id = CircuitId([21; 16]);
+        let mut sender = crypto::SenderSession::from_key(id, chacha20poly1305::Key::from([4; 32]));
+        let frame = sender.encrypt(b"opaque").unwrap().to_vec();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(frame.clone()).await.unwrap();
+        assert!(matches!(
+            relay_once(&mut rx, |_| None).await,
+            Err(RelayError::UnknownLabel(unknown)) if unknown == id
+        ));
+        assert_eq!(crypto::frame_circuit_id(&frame).unwrap(), id);
+    }
 }

@@ -7,13 +7,14 @@
 
 use crate::{
     circuit::CircuitId,
+    crypto::SenderSession,
     link::LinkRef,
-    packet::{AH, Direction, Transport, TransportIds},
+    packet::{AH, Direction, IpView, TransportIds},
 };
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,9 @@ fn return_flow_ttl() -> Duration {
     crate::timing::active().return_flow_ttl
 }
 const MAX_RETURN_FLOWS: usize = 65_536;
+/// Expired flows are swept at most once per interval; lookups in between
+/// treat an expired flow as already gone.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct ReturnTarget {
@@ -71,9 +75,16 @@ struct State {
     reverse: HashMap<FlowTuple, Flow>,
     forward: HashMap<ForwardTuple, FlowTuple>,
     next_id: u16,
-    keys: HashMap<(u64, CircuitId), chacha20poly1305::Key>,
-    senders: HashMap<(u64, CircuitId), crate::crypto::SenderSession>,
-    dns_senders: HashMap<(u64, CircuitId), crate::crypto::SenderSession>,
+    next_prune: Option<Instant>,
+    circuits: HashMap<(u64, CircuitId), ReturnCircuit>,
+}
+
+/// The return-direction ciphers of one exit-side circuit. Each session is
+/// created on the first reply in its direction.
+struct ReturnCircuit {
+    key: chacha20poly1305::Key,
+    data: Option<SenderSession>,
+    dns: Option<SenderSession>,
 }
 
 #[derive(Clone, Default)]
@@ -90,7 +101,14 @@ impl ReturnFlowTable {
         key: chacha20poly1305::Key,
     ) {
         let mut state = self.state.lock();
-        state.keys.entry((link_instance, circuit_id)).or_insert(key);
+        state
+            .circuits
+            .entry((link_instance, circuit_id))
+            .or_insert(ReturnCircuit {
+                key,
+                data: None,
+                dns: None,
+            });
     }
 
     pub fn encrypt_dns_return(
@@ -100,11 +118,10 @@ impl ReturnFlowTable {
         payload: &[u8],
     ) -> Option<Vec<u8>> {
         let mut state = self.state.lock();
-        let key = *state.keys.get(&(link_instance, circuit_id))?;
-        state
-            .dns_senders
-            .entry((link_instance, circuit_id))
-            .or_insert_with(|| crate::crypto::SenderSession::dns_return_from_key(circuit_id, key))
+        let circuit = state.circuits.get_mut(&(link_instance, circuit_id))?;
+        circuit
+            .dns
+            .get_or_insert_with(|| SenderSession::dns_return_from_key(circuit_id, circuit.key))
             .encrypt(payload)
             .ok()
             .map(ToOwned::to_owned)
@@ -112,14 +129,12 @@ impl ReturnFlowTable {
 
     pub fn encrypt_return(&self, target: &ReturnTarget, packet: &[u8]) -> Option<Vec<u8>> {
         let mut state = self.state.lock();
-        let lookup = (target.link.instance(), target.circuit_id);
-        let key = *state.keys.get(&lookup)?;
-        state
-            .senders
-            .entry(lookup)
-            .or_insert_with(|| {
-                crate::crypto::SenderSession::return_from_key(target.circuit_id, key)
-            })
+        let circuit = state
+            .circuits
+            .get_mut(&(target.link.instance(), target.circuit_id))?;
+        circuit
+            .data
+            .get_or_insert_with(|| SenderSession::return_from_key(target.circuit_id, circuit.key))
             .encrypt(packet)
             .ok()
             .map(ToOwned::to_owned)
@@ -138,17 +153,17 @@ impl ReturnFlowTable {
         link: LinkRef,
         circuit_id: CircuitId,
     ) -> Result<bool, &'static str> {
-        let parsed = ParsedPacket::parse(packet).ok_or("malformed IP packet")?;
-        if parsed.transport.protocol == AH {
+        let view = IpView::parse(packet).ok_or("malformed IP packet")?;
+        let transport = view.transport.ok_or("malformed IP packet")?;
+        if transport.protocol == AH || transport.authenticated {
             return Err("AH cannot be return-path translated");
         }
-        let ids = parsed
-            .transport
+        let ids = transport
             .ids(packet, Direction::Forward)
             .ok_or("supported transport header is unavailable")?;
         let forward = ForwardTuple {
-            source: parsed.source,
-            destination: parsed.destination,
+            source: view.source,
+            destination: view.destination,
             protocol: ids.protocol,
             source_id: ids.local,
             destination_id: ids.remote,
@@ -157,36 +172,43 @@ impl ReturnFlowTable {
         };
         let now = Instant::now();
         let mut state = self.state.lock();
-        prune(&mut state, now);
-        if let Some(reverse_key) = state.forward.get(&forward).copied()
-            && let Some(flow) = state.reverse.get_mut(&reverse_key)
-        {
-            flow.expires = now + return_flow_ttl();
-            if flow.fake_destination != fake_destination {
-                return Err("FakeIP metadata changed for an existing return flow");
+        state.prune_if_due(now);
+        if let Some(reverse_key) = state.forward.get(&forward).copied() {
+            match state.reverse.get_mut(&reverse_key) {
+                Some(flow) if flow.expires > now => {
+                    flow.expires = now + return_flow_ttl();
+                    if flow.fake_destination != fake_destination {
+                        return Err("FakeIP metadata changed for an existing return flow");
+                    }
+                    if reverse_key.local_id != ids.local {
+                        ids.rewrite(packet, reverse_key.local_id);
+                    }
+                    return Ok(ids.is_rewritable());
+                }
+                _ => state.remove(&reverse_key),
             }
-            if reverse_key.local_id != ids.local {
-                ids.rewrite(packet, reverse_key.local_id);
-            }
-            return Ok(ids.is_rewritable());
         }
         if state.reverse.len() >= MAX_RETURN_FLOWS {
-            return Err("return-flow capacity exhausted");
+            state.prune(now);
+            if state.reverse.len() >= MAX_RETURN_FLOWS {
+                return Err("return-flow capacity exhausted");
+            }
         }
         let base = FlowTuple {
-            remote: parsed.destination,
-            local: parsed.source,
+            remote: view.destination,
+            local: view.source,
             protocol: ids.protocol,
             remote_id: ids.remote,
             local_id: ids.local,
         };
-        let translated = if !state.reverse.contains_key(&base) {
+        let State {
+            reverse, next_id, ..
+        } = &mut *state;
+        let live = |key: &FlowTuple| reverse.get(key).is_some_and(|flow| flow.expires > now);
+        let translated = if !live(&base) {
             ids.local
         } else if ids.is_rewritable() {
-            let State {
-                reverse, next_id, ..
-            } = &mut *state;
-            allocate_id(next_id, base, |candidate| reverse.contains_key(&candidate))
+            allocate_id(next_id, base, |candidate| live(&candidate))
                 .ok_or("transport identifier space exhausted")?
         } else {
             return Err("ambiguous protocol without a rewritable identifier");
@@ -195,6 +217,8 @@ impl ReturnFlowTable {
             local_id: translated,
             ..base
         };
+        // An expired flow still holding the identifier gives way.
+        state.remove(&reverse_key);
         if translated != ids.local {
             ids.rewrite(packet, translated);
         }
@@ -218,28 +242,31 @@ impl ReturnFlowTable {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
-        let parsed = ParsedPacket::parse(packet)?;
+        let view = IpView::parse(packet)?;
         // Only rewritable transports are return-translated; opaque protocols
         // fall back to ordinary route lookup.
-        let ids = parsed
-            .transport
+        let ids = view
+            .transport?
             .ids(packet, Direction::Return)
             .filter(TransportIds::is_rewritable)?;
         let key = FlowTuple {
-            remote: parsed.source,
-            local: parsed.destination,
+            remote: view.source,
+            local: view.destination,
             protocol: ids.protocol,
             remote_id: ids.remote,
             local_id: ids.local,
         };
         let now = Instant::now();
         let mut state = self.state.lock();
-        prune(&mut state, now);
+        state.prune_if_due(now);
         if state.reverse.is_empty() {
             self.active.store(false, Ordering::Release);
             return None;
         }
-        let flow = state.reverse.get_mut(&key)?;
+        let flow = state
+            .reverse
+            .get_mut(&key)
+            .filter(|flow| flow.expires > now)?;
         flow.expires = now + return_flow_ttl();
         let original = flow.original_local_id;
         let target = flow.target.clone();
@@ -263,13 +290,7 @@ impl ReturnFlowTable {
         } = &mut *state;
         forward.retain(|_, key| reverse.contains_key(key));
         state
-            .senders
-            .retain(|(instance, _), _| *instance != link_instance);
-        state
-            .dns_senders
-            .retain(|(instance, _), _| *instance != link_instance);
-        state
-            .keys
+            .circuits
             .retain(|(instance, _), _| *instance != link_instance);
         self.active
             .store(!state.reverse.is_empty(), Ordering::Release);
@@ -284,9 +305,7 @@ impl ReturnFlowTable {
             reverse, forward, ..
         } = &mut *state;
         forward.retain(|_, key| reverse.contains_key(key));
-        state.senders.remove(&(link_instance, circuit_id));
-        state.dns_senders.remove(&(link_instance, circuit_id));
-        state.keys.remove(&(link_instance, circuit_id));
+        state.circuits.remove(&(link_instance, circuit_id));
         self.active
             .store(!state.reverse.is_empty(), Ordering::Release);
     }
@@ -310,37 +329,25 @@ fn allocate_id(
     None
 }
 
-fn prune(state: &mut State, now: Instant) {
-    state.reverse.retain(|_, flow| flow.expires > now);
-    let reverse = &state.reverse;
-    state.forward.retain(|_, key| reverse.contains_key(key));
-}
+impl State {
+    /// Sweeps expired flows, at most once per `PRUNE_INTERVAL`.
+    fn prune_if_due(&mut self, now: Instant) {
+        if self.next_prune.is_none_or(|due| now >= due) {
+            self.prune(now);
+        }
+    }
 
-struct ParsedPacket {
-    source: IpAddr,
-    destination: IpAddr,
-    transport: Transport,
-}
+    fn prune(&mut self, now: Instant) {
+        self.reverse.retain(|_, flow| flow.expires > now);
+        let reverse = &self.reverse;
+        self.forward.retain(|_, key| reverse.contains_key(key));
+        self.next_prune = Some(now + PRUNE_INTERVAL);
+    }
 
-impl ParsedPacket {
-    fn parse(packet: &[u8]) -> Option<Self> {
-        let transport = Transport::locate(packet)?;
-        let (source, destination) = if transport.ipv4 {
-            (
-                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
-                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?)),
-            )
-        } else {
-            (
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?)),
-            )
-        };
-        Some(Self {
-            source,
-            destination,
-            transport,
-        })
+    fn remove(&mut self, key: &FlowTuple) {
+        if let Some(flow) = self.reverse.remove(key) {
+            self.forward.remove(&flow.forward);
+        }
     }
 }
 
@@ -405,11 +412,13 @@ mod tests {
         let circuit_id = CircuitId([7; 16]);
         let key = chacha20poly1305::Key::from([9; 32]);
         table.install_circuit(11, circuit_id, key);
-        assert!(table.state.lock().dns_senders.is_empty());
+        let dns_session =
+            |table: &ReturnFlowTable| table.state.lock().circuits[&(11, circuit_id)].dns.is_some();
+        assert!(!dns_session(&table));
         let frame = table
             .encrypt_dns_return(11, circuit_id, b"response")
             .unwrap();
-        assert_eq!(table.state.lock().dns_senders.len(), 1);
+        assert!(dns_session(&table));
         let source = crate::identity::generate();
         let mut receiver = crate::crypto::ReceiverSessions::default();
         receiver.install_return(circuit_id, source.verifying_key(), key);
@@ -431,21 +440,15 @@ mod tests {
         );
         {
             let mut state = table.state.lock();
-            state.senders.insert(
-                (12, circuit_id),
-                crate::crypto::SenderSession::return_from_key(circuit_id, key),
-            );
-            assert_eq!(state.keys.len(), 1);
-            assert_eq!(state.senders.len(), 1);
-            assert_eq!(state.dns_senders.len(), 1);
+            assert_eq!(state.circuits.len(), 1);
+            let circuit = state.circuits.get_mut(&(12, circuit_id)).unwrap();
+            circuit.data = Some(SenderSession::return_from_key(circuit_id, key));
+            assert!(circuit.dns.is_some());
         }
 
         table.remove_link(12);
 
-        let state = table.state.lock();
-        assert!(state.keys.is_empty());
-        assert!(state.senders.is_empty());
-        assert!(state.dns_senders.is_empty());
+        assert!(table.state.lock().circuits.is_empty());
         assert!(!table.active.load(Ordering::Acquire));
     }
 
@@ -601,43 +604,52 @@ mod tests {
         assert_eq!(allocate_id(&mut next, template, |_| true), None);
     }
 
+    /// Fills the table to capacity with flows expiring at `expires`.
+    fn fill(table: &ReturnFlowTable, link: &LinkRef, circuit_id: CircuitId, expires: Instant) {
+        let mut state = table.state.lock();
+        for index in 0..MAX_RETURN_FLOWS {
+            state.reverse.insert(
+                FlowTuple {
+                    remote: "192.0.2.1".parse().unwrap(),
+                    local: "198.18.0.1".parse().unwrap(),
+                    protocol: 17,
+                    remote_id: 1,
+                    local_id: index as u16,
+                },
+                Flow {
+                    forward: ForwardTuple {
+                        source: "10.0.0.1".parse().unwrap(),
+                        destination: "198.18.0.1".parse().unwrap(),
+                        protocol: 17,
+                        source_id: index as u16,
+                        destination_id: 1,
+                        link_instance: link.instance(),
+                        circuit_id,
+                    },
+                    original_local_id: index as u16,
+                    fake_destination: None,
+                    target: ReturnTarget {
+                        link: link.clone(),
+                        circuit_id,
+                    },
+                    expires,
+                },
+            );
+        }
+    }
+
     #[tokio::test]
     async fn return_flow_capacity_is_bounded() {
         let (link, _peer) = connected_full_quic_links().await;
+        let link: LinkRef = link;
         let table = ReturnFlowTable::default();
         let circuit_id = CircuitId([43; 16]);
-        {
-            let mut state = table.state.lock();
-            for index in 0..MAX_RETURN_FLOWS {
-                state.reverse.insert(
-                    FlowTuple {
-                        remote: "192.0.2.1".parse().unwrap(),
-                        local: "198.18.0.1".parse().unwrap(),
-                        protocol: 17,
-                        remote_id: 1,
-                        local_id: index as u16,
-                    },
-                    Flow {
-                        forward: ForwardTuple {
-                            source: "10.0.0.1".parse().unwrap(),
-                            destination: "198.18.0.1".parse().unwrap(),
-                            protocol: 17,
-                            source_id: index as u16,
-                            destination_id: 1,
-                            link_instance: link.instance(),
-                            circuit_id,
-                        },
-                        original_local_id: index as u16,
-                        fake_destination: None,
-                        target: ReturnTarget {
-                            link: link.clone(),
-                            circuit_id,
-                        },
-                        expires: Instant::now() + Duration::from_secs(60),
-                    },
-                );
-            }
-        }
+        fill(
+            &table,
+            &link,
+            circuit_id,
+            Instant::now() + Duration::from_secs(60),
+        );
         let mut packet = udp([10, 0, 0, 1], [198, 18, 0, 1], 40_001, 53);
         assert_eq!(
             table.track_forward(&mut packet, None, link, circuit_id),
@@ -713,5 +725,98 @@ mod tests {
         let table = ReturnFlowTable::default();
         let mut packet = udp([192, 0, 2, 1], [10, 0, 0, 1], 53, 40_000);
         assert!(table.translate_return(&mut packet).is_none());
+    }
+
+    /// Ages every tracked flow to its expiry without waiting a TTL.
+    fn expire_all(table: &ReturnFlowTable) {
+        let now = Instant::now();
+        for flow in table.state.lock().reverse.values_mut() {
+            flow.expires = now;
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_return_flows_are_no_longer_translated() {
+        let (link, _peer) = connected_full_quic_links().await;
+        let table = ReturnFlowTable::default();
+        let circuit_id = CircuitId([48; 16]);
+        let mut request = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
+        assert_eq!(
+            table.track_forward(&mut request, None, link, circuit_id),
+            Ok(true)
+        );
+        let mut reply = udp([192, 0, 2, 1], [10, 0, 0, 1], 53, 40_000);
+        assert!(table.translate_return(&mut reply.clone()).is_some());
+
+        expire_all(&table);
+        assert!(table.translate_return(&mut reply).is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_return_flows_release_their_identifiers_and_capacity() {
+        let (link, _peer) = connected_full_quic_links().await;
+        let table = ReturnFlowTable::default();
+        let first_circuit = CircuitId([49; 16]);
+        let second_circuit = CircuitId([50; 16]);
+        let request = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
+        assert_eq!(
+            table.track_forward(&mut request.clone(), None, link.clone(), first_circuit),
+            Ok(true)
+        );
+        let mut collision = request.clone();
+        assert_eq!(
+            table.track_forward(&mut collision, None, link.clone(), second_circuit),
+            Ok(true)
+        );
+        assert_ne!(read_u16(&collision, 20), Some(40_000));
+
+        // Once both flows expire, the second circuit's flow is tracked anew
+        // under its own identifier instead of refreshing its translation.
+        expire_all(&table);
+        let mut renewed = request.clone();
+        assert_eq!(
+            table.track_forward(&mut renewed, None, link.clone(), second_circuit),
+            Ok(true)
+        );
+        assert_eq!(renewed, request);
+        let mut reply = udp([192, 0, 2, 1], [10, 0, 0, 1], 53, 40_000);
+        let translation = table.translate_return(&mut reply).unwrap();
+        assert_eq!(translation.target.circuit_id, second_circuit);
+
+        // Expired flows do not count against the table capacity.
+        let link: LinkRef = link;
+        fill(&table, &link, first_circuit, Instant::now());
+        let mut packet = udp([10, 0, 0, 3], [192, 0, 2, 1], 1, 53);
+        assert_eq!(
+            table.track_forward(&mut packet, None, link, first_circuit),
+            Ok(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_flows_are_swept_once_per_interval() {
+        let (link, _peer) = connected_full_quic_links().await;
+        let table = ReturnFlowTable::default();
+        let mut request = udp([10, 0, 0, 1], [192, 0, 2, 1], 40_000, 53);
+        assert_eq!(
+            table.track_forward(&mut request, None, link, CircuitId([51; 16])),
+            Ok(true)
+        );
+        expire_all(&table);
+        let swept = |table: &ReturnFlowTable| {
+            let state = table.state.lock();
+            state.reverse.is_empty() && state.forward.is_empty()
+        };
+        let mut unrelated = udp([192, 0, 2, 9], [10, 0, 0, 9], 53, 40_000);
+
+        table.state.lock().next_prune = Some(Instant::now() + Duration::from_secs(3600));
+        assert!(table.translate_return(&mut unrelated).is_none());
+        assert!(!swept(&table));
+        assert!(table.active.load(Ordering::Acquire));
+
+        table.state.lock().next_prune = Some(Instant::now());
+        assert!(table.translate_return(&mut unrelated).is_none());
+        assert!(swept(&table));
+        assert!(!table.active.load(Ordering::Acquire));
     }
 }

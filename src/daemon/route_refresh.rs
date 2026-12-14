@@ -113,7 +113,7 @@ impl RouteRefresh {
                     ),
                 }
             }
-            self.router.replace_routes(snapshot).await;
+            self.router.replace_routes(snapshot);
             let connected = self.links.snapshot();
             for link in connected {
                 self.router.attach_link(link);

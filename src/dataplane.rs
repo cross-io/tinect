@@ -10,7 +10,7 @@ use crate::{
     task::DaemonSupervisor,
     topology::Topology,
 };
-use crate::{circuit::CircuitId, crypto};
+use crate::{circuit::CircuitId, crypto, packet::IpView};
 use ed25519_dalek::SigningKey;
 use ipnet::IpNet;
 use std::sync::{
@@ -25,734 +25,39 @@ use std::{
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(test)]
-use crate::reconcile::{CapacityEdge, CapacityVector};
-
-mod circuit_open;
+mod dns;
 mod egress;
 mod packet;
+mod receive;
 mod relay;
 mod route;
+mod transmit;
 
 use crate::circuit::lease::{CircuitOpenManager, SessionManager};
+pub use dns::CircuitDnsClient;
 #[cfg(test)]
-use crate::circuit::lease::{
-    CommitError, MigrationReadiness, OpenAttempt, OpenAttemptInput, OpenResult,
+use dns::encode_dns_response;
+use dns::resolve_overlay_dns;
+pub use receive::{
+    InboundDispatch, send_circuit_broken_feedback, should_report_circuit_broken_feedback,
 };
-use circuit_open::{CIRCUIT_BROKEN_FEEDBACK_ATTEMPTS, SecureReceiveContext};
-pub use circuit_open::{InboundDispatch, should_report_circuit_broken_feedback};
+use receive::{SecureReceiveContext, receive_secure_link};
 #[cfg(test)]
-use circuit_open::{MAX_CIRCUIT_BROKEN_FEEDBACKS, circuit_broken_feedback_ttl};
-pub use route::{CircuitDnsClient, RouteSnapshot, SecureRoute};
-use route::{
-    DNS_RESPONSE_CHUNK, DomainResolutionCandidate, RouteSelection, decode_dns_query,
-    encode_dns_response,
-};
-#[cfg(test)]
-use route::{
-    PendingDnsQuery, PendingDnsRegistration, decode_dns_response, direct_beats_secure,
-    encode_dns_query,
-};
+use route::direct_beats_secure;
+use route::{DomainResolutionCandidate, RouteSelection, SharedRoutes};
+pub use route::{RouteSnapshot, SecureRoute};
 
 pub use egress::{EgressPolicy, SourceAddressPolicy};
 use packet::clamp_mss_if_enabled;
+#[cfg(test)]
+use packet::clamp_tcp_mss;
 pub use packet::{
-    build_ptb_for_oversize, direct_eligible, inspect_ip_destination, inspect_ip_source,
-    inspect_ipv4_flow, inspect_packet, packet_dscp, segment_tcp_gso, set_packet_dscp,
+    build_ptb_for_oversize, direct_eligible, inspect_packet, packet_dscp, segment_tcp_gso,
+    set_packet_dscp,
 };
-#[cfg(test)]
-use packet::{clamp_tcp_mss, tcp_checksum};
 pub use relay::{RelayError, relay_once};
-
-#[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
-mod rfc8_tests {
-    use super::*;
-    use crate::test_support::{node, verifying_key};
-
-    #[tokio::test]
-    async fn withdrawing_active_snapshot_wakes_worker_and_prevents_stale_route_use() {
-        let opens = CircuitOpenManager::default();
-        let id = CircuitId([6; 16]);
-        opens.activate(
-            "exit".into(),
-            id,
-            chacha20poly1305::Key::from([1; 32]),
-            9,
-            (vec![node("source"), node("relay"), node("exit")], 1200),
-        );
-        assert!(opens.is_active("exit", id));
-        let generation = opens.active_generation();
-        let opens_for_wait = opens.clone();
-        let changed =
-            tokio::spawn(async move { opens_for_wait.wait_active_change(generation).await });
-        tokio::task::yield_now().await;
-        opens.deactivate("exit", id);
-        tokio::time::timeout(std::time::Duration::from_millis(10), changed)
-            .await
-            .expect("withdrawal wakes an idle renewal worker")
-            .expect("renewal wait task completes");
-        assert!(!opens.is_active("exit", id));
-        assert!(opens.active_for("exit", 9).is_none());
-    }
-
-    #[tokio::test]
-    async fn circuit_broken_invalidates_only_the_matching_active_lease() {
-        let opens = CircuitOpenManager::default();
-        let id = CircuitId([7; 16]);
-        opens.activate(
-            "exit".into(),
-            id,
-            chacha20poly1305::Key::from([2; 32]),
-            17,
-            (vec![node("source"), node("relay"), node("exit")], 1200),
-        );
-
-        // The feedback no longer carries the local-only nonce.  The exact
-        // first-hop Link instance plus CircuitId is the source-side token.
-        assert!(opens.invalidate_circuit(17, id));
-        assert!(!opens.is_active("exit", id));
-    }
-
-    #[tokio::test]
-    async fn circuit_invalidation_feedback_matches_link_and_circuit_id() {
-        let opens = CircuitOpenManager::default();
-        let id = CircuitId([18; 16]);
-        opens.activate(
-            "exit".into(),
-            id,
-            chacha20poly1305::Key::from([3; 32]),
-            23,
-            (vec![node("source"), node("relay"), node("exit")], 1200),
-        );
-        assert!(!opens.invalidate_circuit(24, id));
-        assert!(opens.is_active("exit", id));
-        assert!(opens.invalidate_circuit(23, id));
-        assert!(!opens.is_active("exit", id));
-        assert!(!opens.invalidate_circuit(23, id));
-    }
-
-    #[test]
-    fn circuit_broken_feedback_is_deduplicated_and_bounded() {
-        let mut seen = HashMap::new();
-        let id = CircuitId([8; 16]);
-        let now = Instant::now();
-        assert!(should_report_circuit_broken_feedback(&mut seen, id, now));
-        assert!(!should_report_circuit_broken_feedback(&mut seen, id, now));
-        assert!(should_report_circuit_broken_feedback(
-            &mut seen,
-            id,
-            now + circuit_broken_feedback_ttl()
-        ));
-        for sequence in 0..MAX_CIRCUIT_BROKEN_FEEDBACKS {
-            seen.insert(CircuitId((sequence as u128).to_be_bytes()), now);
-        }
-        assert!(!should_report_circuit_broken_feedback(
-            &mut seen,
-            CircuitId([0xaa; 16]),
-            now
-        ));
-    }
-
-    #[tokio::test]
-    async fn relay_reports_unknown_label_without_touching_payload() {
-        let id = CircuitId([21; 16]);
-        let mut sender = crypto::SenderSession::from_key(id, chacha20poly1305::Key::from([4; 32]));
-        let frame = sender.encrypt(b"opaque").unwrap().to_vec();
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(frame.clone()).await.unwrap();
-        assert!(matches!(
-            relay_once(&mut rx, |_| None).await,
-            Err(RelayError::UnknownLabel(unknown)) if unknown == id
-        ));
-        assert_eq!(crypto::frame_circuit_id(&frame).unwrap(), id);
-    }
-
-    #[tokio::test]
-    async fn active_circuit_retains_path_inner_mtu_bound() {
-        let opens = CircuitOpenManager::default();
-        opens.activate(
-            "exit".into(),
-            CircuitId([9; 16]),
-            chacha20poly1305::Key::from([4; 32]),
-            12,
-            (vec![node("source"), node("relay"), node("exit")], 1196),
-        );
-        assert_eq!(opens.active_path_inner_mtu("exit", 12), Some(1196));
-        assert_eq!(opens.active_path_inner_mtu("exit", 13), None);
-        opens.activate(
-            "direct-exit".into(),
-            CircuitId([10; 16]),
-            chacha20poly1305::Key::from([5; 32]),
-            12,
-            (vec![node("source"), node("exit")], 1460),
-        );
-        assert_eq!(opens.active_path_inner_mtu("direct-exit", 12), Some(1460));
-    }
-
-    #[tokio::test]
-    async fn stale_open_ack_cannot_commit_after_desired_identity_changes() {
-        let opens = CircuitOpenManager::default();
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("relay"), node("exit")],
-            first_hop_link_instance: 7,
-        };
-        opens.set_desired_guard("exit", Some(identity.clone()), 0, false);
-        let circuit_id = CircuitId([19; 16]);
-        let attempt = opens
-            .begin_attempt("exit", circuit_id, identity, 0, 7)
-            .expect("one OPEN attempt is admitted");
-        let waiter = opens.register(
-            7,
-            circuit_id,
-            verifying_key("destination-key"),
-            vec![verifying_key("destination-key")],
-            None,
-            crate::link::LinkToken::default(),
-        );
-        assert!(opens.resolve(
-            7,
-            circuit_id,
-            &verifying_key("destination-key"),
-            OpenResult::Acknowledged,
-        ));
-        assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
-        opens.set_desired_guard(
-            "exit",
-            Some(crate::reconcile::CircuitIdentity {
-                destination: "exit".into(),
-                ordered_path: vec![node("source"), node("exit")],
-                first_hop_link_instance: 7,
-            }),
-            0,
-            false,
-        );
-        assert!(matches!(
-            opens.commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([8; 32]),
-                attempt.identity.ordered_path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-        assert!(!opens.is_active("exit", circuit_id));
-        assert!(
-            opens
-                .begin_attempt(
-                    "exit",
-                    CircuitId([20; 16]),
-                    crate::reconcile::CircuitIdentity {
-                        destination: "exit".into(),
-                        ordered_path: vec![node("source"), node("exit")],
-                        first_hop_link_instance: 7,
-                    },
-                    0,
-                    7,
-                )
-                .is_some()
-        );
-        assert!(!opens.is_authorized(7, circuit_id));
-        opens.deactivate("exit", circuit_id);
-    }
-
-    #[tokio::test]
-    async fn older_resolution_cannot_rewind_the_current_desired_guard() {
-        let opens = CircuitOpenManager::default();
-        let current = crate::reconcile::ResolvedPath {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("relay"), node("exit")],
-            first_hop_link_instance: 31,
-            candidate_rank: 0,
-            verified_inner_mtu: 1300,
-            capacity_vector: CapacityVector {
-                edges: vec![
-                    CapacityEdge {
-                        from: node("source"),
-                        to: node("relay"),
-                        capacity: 1300,
-                        generation: 8,
-                    },
-                    CapacityEdge {
-                        from: node("relay"),
-                        to: node("exit"),
-                        capacity: 1300,
-                        generation: 8,
-                    },
-                ],
-            },
-            proof_valid_until: 100,
-        };
-        opens.set_desired_resolution(
-            "exit",
-            crate::reconcile::DesiredResolution {
-                generation: 8,
-                config_generation: 0,
-                path: Some(current.clone()),
-                availability: crate::reconcile::Availability::Ready,
-                resolved_at: std::time::SystemTime::now(),
-            },
-        );
-        let stale = crate::reconcile::DesiredResolution {
-            generation: 7,
-            config_generation: 0,
-            path: Some(crate::reconcile::ResolvedPath {
-                ordered_path: vec![node("source"), node("old-relay"), node("exit")],
-                ..current.clone()
-            }),
-            availability: crate::reconcile::Availability::Ready,
-            resolved_at: std::time::SystemTime::now(),
-        };
-        opens.set_desired_resolution("exit", stale);
-        let attempt = opens
-            .begin_attempt("exit", CircuitId([23; 16]), current.identity(), 0, 31)
-            .expect("current desired resolution remains usable");
-        let waiter = opens.register(
-            31,
-            attempt.circuit_id,
-            verifying_key("destination-key"),
-            vec![],
-            None,
-            crate::link::LinkToken::default(),
-        );
-        assert!(opens.resolve(
-            31,
-            attempt.circuit_id,
-            &verifying_key("destination-key"),
-            OpenResult::Acknowledged,
-        ));
-        assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
-        let active = opens
-            .commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([3; 32]),
-                current.ordered_path.clone(),
-                1300,
-            )
-            .unwrap();
-        assert_eq!(active.path, current.ordered_path);
-    }
-
-    #[tokio::test]
-    async fn active_budget_can_shrink_without_closing_lease() {
-        let opens = CircuitOpenManager::default();
-        opens.activate(
-            "exit".into(),
-            CircuitId([20; 16]),
-            chacha20poly1305::Key::from([9; 32]),
-            7,
-            (vec![node("source"), node("exit")], 1400),
-        );
-        let (epoch, gate, budget) = opens
-            .active_send_context("exit", 7)
-            .expect("active snapshot");
-        assert!(gate.load(Ordering::Acquire));
-        assert_eq!(epoch, 1);
-        assert_eq!(budget.load(Ordering::Acquire), 1400);
-        assert!(opens.update_active_budget_with_vector(
-            "exit",
-            7,
-            1500,
-            1100,
-            CapacityVector {
-                edges: vec![CapacityEdge {
-                    from: node("source"),
-                    to: node("exit"),
-                    capacity: 1100,
-                    generation: 1,
-                }],
-            },
-        ));
-        assert!(opens.is_active("exit", CircuitId([20; 16])));
-        assert_eq!(budget.load(Ordering::Acquire), 1100);
-        assert!(opens.update_active_budget("exit", 7, 1500, 1500));
-        assert_eq!(budget.load(Ordering::Acquire), 1100);
-        assert!(opens.update_active_budget_with_vector(
-            "exit",
-            7,
-            1500,
-            1500,
-            CapacityVector {
-                edges: vec![CapacityEdge {
-                    from: node("source"),
-                    to: node("exit"),
-                    capacity: 1500,
-                    generation: 2,
-                }],
-            },
-        ));
-        assert_eq!(budget.load(Ordering::Acquire), 1400);
-        opens.deactivate("exit", CircuitId([20; 16]));
-        assert!(!gate.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn config_generation_invalidates_ack_even_when_guard_is_stale() {
-        let opens = CircuitOpenManager::default();
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("exit")],
-            first_hop_link_instance: 21,
-        };
-        opens.set_desired_guard("exit", Some(identity.clone()), 0, false);
-        let attempt = opens
-            .begin_attempt("exit", CircuitId([21; 16]), identity, 0, 21)
-            .unwrap();
-        opens.bump_config_generation();
-        assert!(matches!(
-            opens.commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([1; 32]),
-                attempt.identity.ordered_path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-    }
-
-    #[tokio::test]
-    async fn stale_capacity_event_cannot_raise_or_rewrite_active_budget() {
-        let opens = CircuitOpenManager::default();
-        opens.activate(
-            "exit".into(),
-            CircuitId([22; 16]),
-            chacha20poly1305::Key::from([2; 32]),
-            22,
-            (vec![node("source"), node("exit")], 1400),
-        );
-        let before_capacity_event = opens.active_generation();
-        let first = opens.update_active_link_capacity(22, 1100, 4);
-        assert_eq!(first, 1);
-        tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            opens.wait_active_change(before_capacity_event),
-        )
-        .await
-        .expect("a changed local capacity must wake route refresh");
-        assert_eq!(opens.active_path_inner_mtu("exit", 22), Some(1100));
-        let after_capacity_event = opens.active_generation();
-        assert_eq!(opens.update_active_link_capacity(22, 1500, 3), 0);
-        assert_eq!(opens.active_generation(), after_capacity_event);
-        assert_eq!(opens.active_path_inner_mtu("exit", 22), Some(1100));
-    }
-
-    #[tokio::test]
-    async fn binding_health_edges_wake_route_refresh_without_duplicate_notifications() {
-        let opens = CircuitOpenManager::default();
-        let healthy = AtomicBool::new(true);
-
-        let generation = opens.active_generation();
-        assert!(!set_binding_health(&healthy, true, &opens));
-        assert_eq!(opens.active_generation(), generation);
-
-        assert!(set_binding_health(&healthy, false, &opens));
-        tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            opens.wait_active_change(generation),
-        )
-        .await
-        .expect("a binding health failure must wake route refresh");
-
-        let unhealthy_generation = opens.active_generation();
-        assert!(!set_binding_health(&healthy, false, &opens));
-        assert_eq!(opens.active_generation(), unhealthy_generation);
-
-        assert!(set_binding_health(&healthy, true, &opens));
-        tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            opens.wait_active_change(unhealthy_generation),
-        )
-        .await
-        .expect("binding health recovery must wake route refresh");
-    }
-
-    #[tokio::test]
-    async fn preferred_migration_readiness_is_stable_and_single_flight() {
-        let opens = CircuitOpenManager::default();
-        let path = vec![node("source"), node("relay"), node("exit")];
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: path.clone(),
-            first_hop_link_instance: 7,
-        };
-        assert!(matches!(
-            opens.migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2)),
-            Some(MigrationReadiness::PendingUntil(_))
-        ));
-        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
-        assert_eq!(
-            opens.migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2)),
-            Some(MigrationReadiness::Ready)
-        );
-        opens.begin_migration("exit");
-        assert!(opens.migration_overdue("exit", std::time::Duration::ZERO));
-        let replacement_identity = crate::reconcile::CircuitIdentity {
-            first_hop_link_instance: 8,
-            ..identity.clone()
-        };
-        opens.reset_migration_readiness("exit");
-        assert!(matches!(
-            opens.migration_readiness(
-                "exit",
-                &replacement_identity,
-                true,
-                std::time::Duration::from_millis(2),
-            ),
-            Some(MigrationReadiness::PendingUntil(_))
-        ));
-        opens.reset_migration_readiness("exit");
-        assert!(matches!(
-            opens.migration_readiness("exit", &identity, true, std::time::Duration::from_millis(2)),
-            Some(MigrationReadiness::PendingUntil(_))
-        ));
-        assert_eq!(
-            opens.migration_readiness(
-                "exit",
-                &identity,
-                false,
-                std::time::Duration::from_millis(2),
-            ),
-            None
-        );
-        assert_eq!(
-            opens.migration_readiness("exit", &identity, true, std::time::Duration::MAX),
-            Some(MigrationReadiness::Pending)
-        );
-        let claim = opens.claim_worker("exit").expect("first claim");
-        assert!(opens.claim_worker("exit").is_none());
-        drop(claim);
-        assert!(opens.claim_worker("exit").is_some());
-        opens.reset_migration_readiness("exit");
-        assert!(opens.migration_snapshot("exit").is_none());
-    }
-
-    #[tokio::test]
-    async fn link_removal_wakes_worker_even_if_notification_precedes_wait() {
-        let opens = CircuitOpenManager::default();
-        let id = CircuitId([7; 16]);
-        opens.activate(
-            "relay".into(),
-            id,
-            chacha20poly1305::Key::from([2; 32]),
-            10,
-            (vec![node("source"), node("relay")], 1200),
-        );
-        let generation = opens.active_generation();
-        opens.remove_link(10, crate::link::LinkToken::default());
-        tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            opens.wait_active_change(generation),
-        )
-        .await
-        .expect("link removal must not leave an idle worker asleep");
-        assert!(!opens.is_active("relay", id));
-    }
-
-    #[tokio::test]
-    async fn link_addition_restarts_pending_reconciliation_without_waiting_backoff() {
-        let opens = CircuitOpenManager::default();
-        let generation = opens.active_generation();
-        opens.request_reconcile();
-        tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            opens.wait_active_change(generation),
-        )
-        .await
-        .expect("new first-hop Link wakes a pending circuit worker");
-    }
-
-    #[tokio::test]
-    async fn sequence_rebuild_request_is_deduplicated_and_wakes_worker() {
-        let opens = CircuitOpenManager::default();
-        let generation = opens.active_generation();
-        opens.request_rebuild("exit");
-        assert!(opens.take_rebuild_request("exit"));
-        assert!(!opens.take_rebuild_request("exit"));
-        tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            opens.wait_active_change(generation),
-        )
-        .await
-        .expect("sequence exhaustion must wake the persistent circuit worker");
-    }
-
-    #[tokio::test]
-    async fn ensure_requests_are_deduplicated_without_a_growing_queue() {
-        let opens = CircuitOpenManager::default();
-        opens.request_ensure("exit");
-        opens.request_ensure("exit");
-        opens.request_ensure("relay");
-        let mut requests = opens.wait_for_ensure_requests().await;
-        requests.sort();
-        assert_eq!(requests, vec!["exit", "relay"]);
-
-        let pending = opens.clone();
-        let waiter = tokio::spawn(async move { pending.wait_for_ensure_requests().await });
-        opens.request_ensure("exit");
-        assert_eq!(waiter.await.unwrap(), vec!["exit"]);
-    }
-
-    #[tokio::test]
-    async fn removing_circuit_drops_its_receiver_session_immediately() {
-        let source = crate::identity::generate();
-        let sessions = SessionManager::default();
-        let id = CircuitId([8; 16]);
-        sessions.install_open(
-            11,
-            id,
-            source.verifying_key(),
-            chacha20poly1305::Key::from([3; 32]),
-        );
-        sessions.remove_circuit(11, id);
-        let mut frame = vec![0_u8; crypto::FRAME_OVERHEAD];
-        frame[..16].copy_from_slice(&id.0);
-        assert!(matches!(
-            sessions.open_data(11, &frame),
-            Err(crypto::CryptoError::UnknownSession)
-        ));
-    }
-
-    #[tokio::test]
-    async fn circuit_open_lifecycle_covers_authorization_cleanup_and_active_queries() {
-        let opens = CircuitOpenManager::default();
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("exit")],
-            first_hop_link_instance: 41,
-        };
-        opens.set_desired_guard("exit", Some(identity.clone()), 0, true);
-        assert!(opens.desired_is_hard_revoked("exit"));
-        opens.set_desired_guard("ready", Some(identity.clone()), 0, false);
-        assert!(!opens.desired_is_hard_revoked("ready"));
-
-        let circuit_id = CircuitId([41; 16]);
-        let waiter = opens.register(
-            41,
-            circuit_id,
-            verifying_key("expected"),
-            vec![verifying_key("reject")],
-            None,
-            crate::link::LinkToken::default(),
-        );
-        assert!(!opens.resolve(
-            41,
-            circuit_id,
-            &verifying_key("wrong"),
-            OpenResult::Acknowledged,
-        ));
-        assert!(!opens.resolve(
-            41,
-            circuit_id,
-            &verifying_key("wrong"),
-            OpenResult::Rejected {
-                retryable: false,
-                reason_code: crate::control::OpenRejectReason::Generic.into(),
-            },
-        ));
-        assert!(opens.resolve(
-            41,
-            circuit_id,
-            &verifying_key("reject"),
-            OpenResult::Rejected {
-                retryable: true,
-                reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
-            },
-        ));
-        assert_eq!(
-            waiter.await.unwrap(),
-            OpenResult::Rejected {
-                retryable: true,
-                reason_code: crate::control::OpenRejectReason::MissingNextHop.into()
-            }
-        );
-        assert!(!opens.is_authorized(41, circuit_id));
-
-        let attempt = opens
-            .begin_attempt("ready", circuit_id, identity.clone(), 0, 41)
-            .unwrap();
-        assert!(
-            opens
-                .begin_attempt("ready", CircuitId([42; 16]), identity.clone(), 0, 41,)
-                .is_none()
-        );
-        opens.cancel_attempt(&attempt);
-        assert!(
-            opens
-                .begin_attempt("ready", circuit_id, identity, 0, 41)
-                .is_some()
-        );
-
-        opens.activate(
-            "ready".into(),
-            circuit_id,
-            chacha20poly1305::Key::from([41; 32]),
-            41,
-            (vec![node("source"), node("exit")], 1300),
-        );
-        let active = opens.active_for_destination("ready").unwrap();
-        assert_eq!(active.circuit_id, circuit_id);
-        assert_eq!(opens.active_circuits().len(), 1);
-        assert!(opens.is_active("ready", circuit_id));
-        assert!(opens.active_for("ready", 41).is_some());
-        assert!(opens.active_for("ready", 99).is_none());
-        assert!(opens.active_send_context("ready", 99).is_none());
-        assert!(!opens.update_active_budget("ready", 99, 1400, 1400));
-        assert!(!opens.update_active_budget_for_lease(
-            ("ready", circuit_id, &[node("source"), node("other")], 41),
-            1400,
-            1400,
-            CapacityVector::default(),
-        ));
-
-        opens.remove_link(41, crate::link::LinkToken::default());
-        assert!(!opens.is_active("ready", circuit_id));
-        assert!(!opens.is_authorized(41, circuit_id));
-        assert!(opens.active_for_destination("ready").is_none());
-    }
-
-    #[tokio::test]
-    async fn circuit_open_commit_rejects_hard_revocation_and_unauthorized_attempts() {
-        let opens = CircuitOpenManager::default();
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("exit")],
-            first_hop_link_instance: 51,
-        };
-        opens.set_desired_guard("exit", Some(identity.clone()), 0, true);
-        let attempt = opens
-            .begin_attempt("exit", CircuitId([51; 16]), identity, 0, 51)
-            .unwrap();
-        assert!(matches!(
-            opens.commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([51; 32]),
-                attempt.identity.ordered_path.clone(),
-                1200,
-            ),
-            Err(CommitError::HardRevoked)
-        ));
-
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "other".into(),
-            ordered_path: vec![node("source"), node("other")],
-            first_hop_link_instance: 52,
-        };
-        opens.set_desired_guard("other", Some(identity.clone()), 0, false);
-        let attempt = opens
-            .begin_attempt("other", CircuitId([52; 16]), identity, 0, 52)
-            .unwrap();
-        assert!(matches!(
-            opens.commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([52; 32]),
-                attempt.identity.ordered_path.clone(),
-                1200,
-            ),
-            Err(CommitError::Unauthorized)
-        ));
-    }
-}
+use transmit::{QueuedSecurePacket, is_transient_datagram_backpressure, run_secure_sender_worker};
 
 /// Local and remote egress capabilities installed on a TUN router.
 pub struct RouterEgress {
@@ -796,12 +101,10 @@ impl DirectEgress {
     }
 }
 
-const MAX_DIRECT_FALLBACK_FLOWS: usize = 65_536;
-
 /// Owns a mutable set of source-side route bindings. Replacing bindings is
 /// used after a QUIC reconnect so new flows never keep a closed Link.
 pub struct TunRouter {
-    routes: Arc<RwLock<Arc<RouteSnapshot>>>,
+    routes: SharedRoutes,
     receiver_tx: mpsc::UnboundedSender<Arc<Link>>,
     #[cfg(test)]
     cancellation: CancellationToken,
@@ -818,12 +121,12 @@ impl TunRouter {
         let _ = self.receiver_tx.send(link);
     }
 
-    pub async fn replace_routes(&self, snapshot: RouteSnapshot) {
+    pub fn replace_routes(&self, snapshot: RouteSnapshot) {
         // Route snapshots carry send capabilities only. Inbound receive
         // workers are attached separately from the concrete Link registry
         // via `attach_link`, so route selection never observes transport
         // internals.
-        *self.routes.write().await = Arc::new(snapshot);
+        self.routes.replace(snapshot);
     }
 
     /// Stop all router workers and discard cryptographic state that is scoped
@@ -1030,310 +333,6 @@ pub fn spawn_tun_link(
     });
 }
 
-/// Bidirectional TUN bridge for multiple imported routes and exits.
-///
-/// The outbound side performs longest-prefix selection and per-packet health
-/// selection;
-/// inbound workers are one-per-link and decrypt packets at the final node.
-/// Relays continue to see only the opaque frame and local circuit label.
-/// Outbound queue item. Fields are the minimum the sender worker needs so the
-/// TUN reader does not clone a full `SecureRoute` on every packet.
-struct QueuedSecurePacket {
-    packet: Vec<u8>,
-    exit: String,
-    circuit_id: CircuitId,
-    data_key: chacha20poly1305::Key,
-    link: LinkRef,
-    healthy: Arc<std::sync::atomic::AtomicBool>,
-    lease_epoch: u64,
-    send_gate: Arc<std::sync::atomic::AtomicBool>,
-    send_budget: Arc<AtomicUsize>,
-}
-
-fn set_binding_health(
-    healthy: &AtomicBool,
-    next: bool,
-    circuit_opens: &CircuitOpenManager,
-) -> bool {
-    let changed = healthy.swap(next, Ordering::Relaxed) != next;
-    if changed {
-        circuit_opens.request_reconcile();
-    }
-    changed
-}
-
-async fn run_secure_sender_worker(
-    mut receiver: mpsc::Receiver<QueuedSecurePacket>,
-    _identity: Arc<SigningKey>,
-    _sessions: SessionManager,
-    circuit_opens: CircuitOpenManager,
-    cancellation: CancellationToken,
-    metrics: Arc<Observability>,
-    supervisor: DaemonSupervisor,
-) {
-    tracing::info!("secure sender worker started");
-    let mut sender_sessions =
-        HashMap::<(String, u64, CircuitId), (u64, crypto::SenderSession)>::new();
-    while let Some(queued) = tokio::select! {
-        _ = cancellation.cancelled() => return,
-        packet = receiver.recv() => packet,
-    } {
-        let QueuedSecurePacket {
-            packet,
-            exit,
-            circuit_id,
-            data_key,
-            link,
-            healthy,
-            lease_epoch,
-            send_gate,
-            send_budget,
-        } = queued;
-        if let Some(reason) = secure_sender_rejection(
-            send_gate.load(Ordering::Acquire),
-            packet.len(),
-            send_budget.load(Ordering::Acquire),
-        ) {
-            metrics.reject(reason.metric());
-            continue;
-        }
-        // A successful rebuild changes both the lease epoch and circuit id.
-        // Stale queued packets are rejected by the send gate above, so old
-        // sessions can be discarded once the new binding reaches this worker.
-        // This keeps repeated circuit reconstruction from growing the cache
-        // without bound.
-        sender_sessions.retain(|(session_exit, session_epoch, session_circuit), _| {
-            session_exit != &exit
-                || (*session_epoch == lease_epoch && *session_circuit == circuit_id)
-        });
-        let link_instance = link.instance();
-        let session = sender_sessions
-            .entry((exit.clone(), lease_epoch, circuit_id))
-            .or_insert_with(|| {
-                (
-                    link_instance,
-                    crypto::SenderSession::from_key(circuit_id, data_key),
-                )
-            });
-        if session.0 != link_instance {
-            *session = (
-                link_instance,
-                crypto::SenderSession::from_key(circuit_id, data_key),
-            );
-        }
-        let frame = match session.1.encrypt(&packet) {
-            Ok(frame) => Some(frame),
-            Err(error) => {
-                metrics.reject("session:sequence_exhausted");
-                tracing::warn!(%exit, error = %error, "circuit data sequence exhausted");
-                circuit_opens.request_rebuild(&exit);
-                None
-            }
-        };
-        let Some(frame) = frame else {
-            continue;
-        };
-        let mut backpressure_retries = 0;
-        loop {
-            // The packet may have waited in the queue or during a previous
-            // retry while the active path budget was reduced.  Re-read both
-            // gates immediately before every carrier attempt, including the
-            // first attempt after encryption.
-            if let Some(reason) = secure_sender_rejection(
-                send_gate.load(Ordering::Acquire),
-                packet.len(),
-                send_budget.load(Ordering::Acquire),
-            ) {
-                metrics.reject(reason.metric());
-                break;
-            }
-            match link.send_forward(frame) {
-                Ok(()) => {
-                    link.set_healthy(true);
-                    set_binding_health(healthy.as_ref(), link.is_healthy(), &circuit_opens);
-                    break;
-                }
-                Err(LinkError::DatagramTooLarge { .. }) => {
-                    metrics.reject("packet:exceeds_datagram_limit");
-                    break;
-                }
-                Err(LinkError::AdmissionRejected) => {
-                    // Priority/queue admission is local backpressure, not a
-                    // Link failure. Drop this frame and let the next queued
-                    // frame try again without triggering circuit recovery.
-                    metrics.reject("queue:admission_rejected");
-                    break;
-                }
-                Err(error)
-                    if is_transient_datagram_backpressure(&error) && backpressure_retries < 64 =>
-                {
-                    backpressure_retries += 1;
-                    // A full kernel/QUIC transmit queue is normal under load.
-                    // Wait for the sender to make progress instead of marking
-                    // the route unhealthy and forcing circuit reconstruction.
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-                Err(error) => {
-                    link.set_healthy(false);
-                    // Only schedule one cool-down when flipping healthy → unhealthy.
-                    // Sustained send failures must not accumulate timer tasks.
-                    if set_binding_health(healthy.as_ref(), false, &circuit_opens) {
-                        let healthy_reset = healthy.clone();
-                        let reset_opens = circuit_opens.clone();
-                        let reset_link = link.clone();
-                        supervisor.spawn_background(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            // Route snapshots are rebuilt on every health edge.
-                            // Restoring only the old snapshot's binding would
-                            // leave newly built bindings unhealthy forever.
-                            // A disconnected Link must remain unhealthy: this
-                            // timer belongs to the old instance and must not
-                            // revive a path while reconnect is in progress.
-                            if !reset_link.is_closed() {
-                                reset_link.set_healthy(true);
-                                set_binding_health(
-                                    healthy_reset.as_ref(),
-                                    reset_link.is_healthy(),
-                                    &reset_opens,
-                                );
-                            }
-                        });
-                    }
-                    tracing::warn!(%exit, error = %error, "QUIC DATAGRAM send failed; route marked unhealthy");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn is_transient_datagram_backpressure(error: &LinkError) -> bool {
-    matches!(error, LinkError::WouldBlock)
-}
-
-async fn resolve_overlay_dns(
-    request: crate::fake_ip::OverlayDnsRequest,
-    routes: Arc<RwLock<Arc<RouteSnapshot>>>,
-    client: CircuitDnsClient,
-    opens: CircuitOpenManager,
-    allow_fallback: bool,
-) {
-    let snapshot = routes.read().await.clone();
-    let candidates = snapshot.domain_candidates(&request.domain);
-    if candidates.is_empty() {
-        let hint = crate::fake_ip::FakeRouteHint {
-            domain: request.domain.clone(),
-            preferred_route: None,
-        };
-        for destination in
-            snapshot.ensure_candidates(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Some(&hint))
-        {
-            opens.request_ensure(destination);
-        }
-    }
-    let mut errors = Vec::new();
-    let mut direct_attempted = false;
-    for candidate in candidates {
-        match candidate {
-            DomainResolutionCandidate::Secure {
-                binding,
-                upstream_dns,
-            } => {
-                for upstream in upstream_dns.iter() {
-                    match client.query(&binding, upstream, &request.wire).await {
-                        Ok(wire) if dns_response_is_success(&wire) => {
-                            let _ = request
-                                .response
-                                .send(Ok(crate::fake_ip::OverlayDnsResponse {
-                                    wire,
-                                    preferred_route: crate::fake_ip::RoutePreference::Exit(
-                                        binding.exit,
-                                    ),
-                                }));
-                            return;
-                        }
-                        Ok(_) => errors.push(format!(
-                            "{} via {} returned an unsuccessful DNS response",
-                            upstream.socket_addr(),
-                            binding.exit
-                        )),
-                        Err(error) => errors.push(format!(
-                            "{} via {} failed: {error}",
-                            upstream.socket_addr(),
-                            binding.exit
-                        )),
-                    }
-                }
-            }
-            DomainResolutionCandidate::Direct { .. } => {
-                direct_attempted = true;
-                if let Some(wire) = query_direct_dns(&request, &mut errors).await {
-                    let _ = request
-                        .response
-                        .send(Ok(crate::fake_ip::OverlayDnsResponse {
-                            wire,
-                            preferred_route: crate::fake_ip::RoutePreference::Direct,
-                        }));
-                    return;
-                }
-            }
-        }
-    }
-    if allow_fallback
-        && !direct_attempted
-        && let Some(wire) = query_direct_dns(&request, &mut errors).await
-    {
-        let _ = request
-            .response
-            .send(Ok(crate::fake_ip::OverlayDnsResponse {
-                wire,
-                preferred_route: crate::fake_ip::RoutePreference::Direct,
-            }));
-        return;
-    }
-    let reason = if errors.is_empty() {
-        "no healthy domain route candidate".to_owned()
-    } else {
-        errors.join(" | ")
-    };
-    let _ = request.response.send(Err(reason));
-}
-
-async fn query_direct_dns(
-    request: &crate::fake_ip::OverlayDnsRequest,
-    errors: &mut Vec<String>,
-) -> Option<Vec<u8>> {
-    for upstream in &request.upstreams {
-        match crate::fake_ip::query_upstream(upstream, &request.wire).await {
-            Ok(message) => match message.to_vec() {
-                Ok(wire) if dns_response_is_success(&wire) => return Some(wire),
-                Ok(_) => errors.push(format!(
-                    "{} via local direct returned an unsuccessful DNS response",
-                    upstream.socket_addr()
-                )),
-                Err(error) => errors.push(format!(
-                    "{} via local direct returned invalid DNS: {error}",
-                    upstream.socket_addr()
-                )),
-            },
-            Err(error) => errors.push(format!(
-                "{} via local direct failed: {error}",
-                upstream.socket_addr()
-            )),
-        }
-    }
-    None
-}
-
-fn dns_response_is_success(wire: &[u8]) -> bool {
-    hickory_proto::op::Message::from_vec(wire).is_ok_and(|message| {
-        matches!(
-            message.metadata.response_code,
-            hickory_proto::op::ResponseCode::NoError | hickory_proto::op::ResponseCode::NXDomain
-        )
-    })
-}
-
 trait FakeIpMode: Clone + Send + Sync + 'static {
     fn runtime(&self) -> Option<&Arc<crate::fake_ip::FakeIpRuntime>>;
 
@@ -1411,12 +410,16 @@ impl FakeIpMode for FakeIpEnabled {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Bidirectional TUN bridge for multiple imported routes and exits.
+///
+/// The outbound side performs longest-prefix selection and per-packet health
+/// selection; inbound workers are one-per-link and decrypt packets at the
+/// final node. Relays continue to see only the opaque frame and local circuit
+/// label.
 pub fn spawn_tun_router_secure(
     device: TunDevice,
     snapshot: RouteSnapshot,
     receive_links: Vec<Arc<Link>>,
-    identity: Arc<SigningKey>,
     mut egress: RouterEgress,
     metrics: Arc<Observability>,
     inbound: InboundDispatch,
@@ -1427,7 +430,6 @@ pub fn spawn_tun_router_secure(
             device,
             snapshot,
             receive_links,
-            identity,
             egress,
             metrics,
             inbound,
@@ -1438,7 +440,6 @@ pub fn spawn_tun_router_secure(
             device,
             snapshot,
             receive_links,
-            identity,
             egress,
             metrics,
             inbound,
@@ -1453,7 +454,6 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     device: TunDevice,
     snapshot: RouteSnapshot,
     receive_links: Vec<Arc<Link>>,
-    identity: Arc<SigningKey>,
     egress: RouterEgress,
     metrics: Arc<Observability>,
     inbound: InboundDispatch,
@@ -1465,7 +465,7 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     // transport owns the forward receiver and lifecycle. The route snapshot
     // contributes send-only handles.
     let initial_links = receive_links;
-    let routes = Arc::new(RwLock::new(Arc::new(snapshot)));
+    let routes = SharedRoutes::new(snapshot);
     if let Some(fake_ip) = fake_ip.runtime() {
         let (dns_tx, mut dns_rx) = mpsc::channel(256);
         let allow_fallback = egress.direct.as_ref().is_some_and(|direct| direct.fallback);
@@ -1476,417 +476,35 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
         let dns_supervisor = supervisor.clone();
         supervisor.spawn_background(async move {
             while let Some(request) = dns_rx.recv().await {
-                let routes = dns_routes.clone();
+                let snapshot = dns_routes.load();
                 let client = dns_client.clone();
                 let opens = dns_opens.clone();
                 dns_supervisor.spawn_background(async move {
-                    resolve_overlay_dns(request, routes, client, opens, allow_fallback).await;
+                    resolve_overlay_dns(request, snapshot, client, opens, allow_fallback).await;
                 });
             }
         });
     }
     let (receiver_tx, mut receiver_rx) = mpsc::unbounded_channel::<Arc<Link>>();
 
-    let tx_device = device.clone();
-    let tx_routes = routes.clone();
-    let tx_metrics = metrics.clone();
-    let tx_direct = egress.direct;
-    let tx_fake_ip = fake_ip.clone();
-    let tx_return_flows = egress.return_flows.clone();
-    let tx_clamp_mss = egress.clamp_mss;
-    let tx_cancellation = cancellation.clone();
-    let worker_identity = identity.clone();
-    let worker_sessions = inbound.sessions.clone();
-    let worker_metrics = metrics.clone();
-    let worker_circuit_opens = inbound.circuit_opens.clone();
-    let tx_circuit_opens = inbound.circuit_opens.clone();
-    let sender_supervisor = supervisor.clone();
-    supervisor.spawn_background(async move {
-        let mut workers = HashMap::<String, mpsc::Sender<QueuedSecurePacket>>::new();
-        // Insertion-ordered fallback flows so a full table evicts the oldest
-        // flow in O(log N), not via an O(N) scan or a hash-random victim an
-        // attacker could churn.
-        let mut direct_flows = HashMap::<ConntrackFlowKey, u64>::new();
-        let mut direct_flow_order = BTreeMap::<u64, ConntrackFlowKey>::new();
-        let mut direct_flow_seq: u64 = 0;
-        let mut packet = vec![0u8; 65535];
-        // Rate-limits ICMP Packet-Too-Big messages generated for oversized
-        // TUN packets (see the `packet:exceeds_path_mtu` branch below). Without
-        // a limit a local sender emitting a burst of oversized packets (or an
-        // attacker spoofing source addresses via raw sockets) could turn the
-        // TUN into a PTB amplifier. One PTB per 200ms is ample for PMTUD
-        // (which needs one per RTT) while bounding amplification to 5/sec.
-        let mut last_ptb = Instant::now()
-            .checked_sub(std::time::Duration::from_secs(10))
-            .unwrap_or_else(Instant::now);
-        loop {
-            let size = match tokio::select! {
-                _ = tx_cancellation.cancelled() => return,
-                result = tx_device.recv(&mut packet) => result,
-            } {
-                Ok(size) => size,
-                Err(error) => {
-                    tracing::error!(error = %error, "TUN receive stopped");
-                    return;
-                }
-            };
-            tx_metrics.tun_rx(size);
-            if let Some(translation) = tx_return_flows.translate_return(&mut packet[..size]) {
-                let return_payload = if let Some(fake_destination) = translation.fake_destination {
-                    crate::fake_ip::encode_fake_ip_envelope(&packet[..size], fake_destination)
-                } else {
-                    packet[..size].to_vec()
-                };
-                let Some(frame) = tx_return_flows.encrypt_return(
-                    &translation.target,
-                    &return_payload,
-                ) else {
-                    tx_metrics.reject("return_path:no_session");
-                    continue;
-                };
-                if let Err(error) = translation.target.link.send_forward(&frame) {
-                    tx_metrics.reject("return_path:send_failed");
-                    if translation.target.link.should_log_dataplane_warning() {
-                        tracing::warn!(peer_name = %translation.target.link.peer_name(), peer_identity = %translation.target.link.peer_identity(), error = %error, "return-path DATAGRAM send failed");
-                    }
-                }
-                continue;
-            }
-            // A direct-fallback FakeIP reply reaches the source TUN without
-            // an encrypted return frame. Restore it before ordinary domain
-            // routing can mistake the FakeIP destination for a new request.
-            if tx_fake_ip.restore_direct_return(&mut packet[..size]) {
-                tx_metrics.capture(&packet[..size]);
-                if let Err(error) = tx_device.send(&packet[..size]).await {
-                    tracing::error!(%error, "direct-fallback FakeIP return TUN send stopped");
-                    return;
-                }
-                tx_metrics.tun_tx(size);
-                continue;
-            }
-            let Some(destination) = inspect_ip_destination(&packet[..size]) else {
-                tx_metrics.reject("packet:unsupported_or_malformed");
-                continue;
-            };
-            let route_hint = tx_fake_ip.route_hint(destination);
-            if tx_fake_ip.contains_fake_address(destination) && route_hint.is_none() {
-                tx_metrics.reject("fake_ip:unknown_or_expired");
-                continue;
-            }
-            let snapshot = tx_routes.read().await.clone();
-            let route_started = Instant::now();
-            let selection = snapshot.select_route(destination, route_hint.as_ref());
-            tx_metrics.route_lookup(route_started.elapsed());
-            if selection.is_none() {
-                tx_metrics.reject("route:no_healthy_candidate");
-                for candidate in snapshot.ensure_candidates(destination, route_hint.as_ref()) {
-                    tx_circuit_opens.request_ensure(candidate);
-                }
-            }
-            let direct_selected = matches!(selection, Some(RouteSelection::Direct));
-            if direct_selected || selection.is_none() {
-                let Some(direct) = tx_direct.as_ref().filter(|direct| {
-                    direct_selected || direct.fallback
-                }) else {
-                    if route_hint.is_some() {
-                        tx_metrics.reject("fake_ip:no_healthy_candidate");
-                    }
-                    continue;
-                };
-                if !direct.is_ready() {
-                    tx_metrics.reject("route:direct_not_ready");
-                    continue;
-                }
-                let dscp = direct.dscp;
-                // A packet that already carries the marker DSCP is a
-                // reinjected fallback packet coming back through a local
-                // policy route rather than new traffic: dropping it here is
-                // what bounds the no-fwmark fallback loop. Healthy overlay
-                // traffic is matched before this branch, so a user packet
-                // that legitimately uses the marker DSCP is still forwarded
-                // over a healthy candidate.
-                if packet_dscp(&packet[..size]) == Some(dscp) {
-                    tx_metrics.reject("route:direct_loop");
-                    continue;
-                }
-                // Kernel-generated control traffic such as IPv6 neighbor
-                // discovery is not eligible for direct fallback. Filter it
-                // before querying conntrack; some kernels reject a tuple for
-                // these messages with EINVAL instead of reporting no entry.
-                if route_hint.is_none()
-                    && let Some(destination) = inspect_ip_destination(&packet[..size])
-                    && !direct_eligible(destination)
-                {
-                    continue;
-                }
-                if let Err(error) = direct
-                    .conntrack
-                    .delete_default(&packet[..size])
-                    .await
-                {
-                    tx_metrics.reject("route:direct_conntrack_failed");
-                    tracing::warn!(%error, "failed to delete first-pass conntrack flow; direct fallback packet dropped");
-                    continue;
-                }
-                if route_hint.is_some()
-                    && !tx_fake_ip.translate_outbound_direct(&mut packet[..size])
-                {
-                    tx_metrics.reject("fake_ip:translation_failed");
-                    continue;
-                }
-                let Some(fallback_destination) = inspect_ip_destination(&packet[..size]) else {
-                    tx_metrics.reject("packet:unsupported_or_malformed");
-                    continue;
-                };
-                // The kernel generates link-local multicast control traffic
-                // (IPv6 MLD/NS, IPv4 IGMP/ARP-less probes) for the TUN
-                // interface itself. Those destinations are never fake-IP
-                // traffic, so reinjecting them would only re-mark and re-route
-                // local control packets; leave them to the ordinary drop path.
-                if !direct_eligible(fallback_destination) {
-                    continue;
-                }
-                let Some(flow_key) = direct.conntrack.flow_key(&packet[..size]) else {
-                    tx_metrics.reject("route:direct_conntrack_failed");
-                    continue;
-                };
-                if !direct_flows.contains_key(&flow_key)
-                    && direct_flows.len() >= MAX_DIRECT_FALLBACK_FLOWS
-                {
-                    let (&oldest_seq, oldest) = direct_flow_order
-                        .iter()
-                        .next()
-                        .expect("non-empty fallback flow set at capacity");
-                    let oldest = oldest.clone();
-                    if let Err(error) = direct.conntrack.delete_fallback(oldest.clone()).await {
-                        tx_metrics.reject("route:direct_capacity_cleanup_failed");
-                        tracing::warn!(%error, "failed to evict direct fallback conntrack flow; new flow dropped");
-                        continue;
-                    }
-                    direct_flows.remove(&oldest);
-                    direct_flow_order.remove(&oldest_seq);
-                }
-                if !set_packet_dscp(&mut packet[..size], dscp) {
-                    tx_metrics.reject("packet:unsupported_or_malformed");
-                    continue;
-                }
-                // FIFO: only mint a sequence for newly tracked flows. Repeat
-                // packets must not mint fresh seqs, or the seq/order 1:1
-                // invariant breaks (orphaned order entries leak and eviction
-                // can delete a live flow's conntrack from under it).
-                if !direct_flows.contains_key(&flow_key) {
-                    direct_flow_seq = direct_flow_seq.wrapping_add(1).max(1);
-                    direct_flows.insert(flow_key.clone(), direct_flow_seq);
-                    direct_flow_order.insert(direct_flow_seq, flow_key.clone());
-                }
-                tx_metrics.capture(&packet[..size]);
-                if let Err(error) = tx_device.send(&packet[..size]).await {
-                    if let Some(seq) = direct_flows.remove(&flow_key) {
-                        direct_flow_order.remove(&seq);
-                    }
-                    if let Err(cleanup_error) =
-                        direct.conntrack.delete_fallback(flow_key).await
-                    {
-                        tracing::warn!(error = %cleanup_error, "failed to clean direct fallback flow after TUN send failure");
-                    }
-                    tx_metrics.reject("route:direct_send_failed");
-                    tracing::error!(error = %error, "direct fallback TUN reinjection stopped");
-                    return;
-                }
-                tx_metrics.tun_tx(size);
-                continue;
-            }
-            let Some(RouteSelection::Secure(binding)) = selection else {
-                unreachable!("direct and empty route selections were handled above")
-            };
-            if let Some(fallback) = tx_direct.as_ref()
-                && let Some(flow_key) = fallback.conntrack.flow_key(&packet[..size])
-                && direct_flows.contains_key(&flow_key)
-            {
-                if let Err(error) = fallback.conntrack.delete_fallback(flow_key.clone()).await {
-                    tx_metrics.reject("route:direct_cleanup_failed");
-                    tracing::warn!(%error, "failed to remove direct fallback flow before overlay recovery");
-                    continue;
-                }
-                if let Some(seq) = direct_flows.remove(&flow_key) {
-                    direct_flow_order.remove(&seq);
-                }
-            }
-            if route_hint.is_none() && inspect_ipv4_flow(&packet[..size]).is_none() {
-                tx_metrics.reject("packet:unsupported_or_malformed");
-                continue;
-            }
-            // Save the pre-translation header for PTB: `translate_outbound`
-            // rewrites the FakeIP destination to the real upstream address, but
-            // the local socket only knows the fake address. A PTB carrying the
-            // real address would not match any socket and be ignored.
-            let pre_translate_ptb_source: Option<Vec<u8>> = if route_hint.is_some() {
-                Some(packet[..size].to_vec())
-            } else {
-                None
-            };
-            if route_hint.is_some() && !tx_fake_ip.translate_outbound(&mut packet[..size])
-            {
-                tx_metrics.reject("fake_ip:translation_failed");
-                continue;
-            }
-            let fake_forward = route_hint.is_some();
-            let envelope_overhead = route_hint
-                .as_ref()
-                .map(|_| crate::fake_ip::fake_ip_envelope_len(destination))
-                .unwrap_or(0);
-            // Use the live send budget for MSS clamping, not the snapshot-time
-            // `binding.mtu` copy. The budget can be tightened by the first-hop
-            // fast path (`update_active_link_capacity`) before the next route
-            // snapshot rebuilds `binding.mtu`; clamping to the stale copy
-            // would advertise an MSS that no longer fits the path, and the
-            // subsequent send check (which uses the live budget) would drop
-            // the very segments the peer was just told to send. Loading once
-            // keeps clamp and drop consistent for this packet.
-            let current_budget = binding.send_budget.load(std::sync::atomic::Ordering::Acquire);
-            let effective_mtu = u16::try_from(
-                current_budget.saturating_sub(envelope_overhead),
-            )
-            .unwrap_or(u16::MAX);
-            clamp_mss_if_enabled(&mut packet[..size], effective_mtu, tx_clamp_mss);
-            if let Some(reason) = source_send_rejection(
-                binding.send_gate.load(std::sync::atomic::Ordering::Acquire),
-                size + envelope_overhead,
-                current_budget,
-            ) {
-                if reason == SendRejection::ExceedsPathMtu {
-                    // A TCP super-packet (for example a GSO coalesced write
-                    // such as a multi-KB hybrid-KEX reply) can exceed the live
-                    // budget while each MSS-sized piece would fit. Split it
-                    // here so bulk transfer does not stall while small
-                    // transfers succeed. Non-TCP oversized still falls through
-                    // to the PTB path below. Segmentation success is not
-                    // counted as a drop.
-                    if let Some(segments) =
-                        segment_tcp_gso(&packet[..size], effective_mtu)
-                    {
-                        tracing::debug!(exit = %binding.exit, packet_bytes = size, segments = segments.len(), user_ip_capacity = current_budget, "segmented TCP super-packet to the live budget");
-                        let sender = if let Some(sender) = workers.get(&binding.exit) {
-                            sender.clone()
-                        } else {
-                            let (sender, receiver) = mpsc::channel(256);
-                            workers.insert(binding.exit.clone(), sender.clone());
-                            sender_supervisor.spawn_background(run_secure_sender_worker(
-                                receiver,
-                                worker_identity.clone(),
-                                worker_sessions.clone(),
-                                worker_circuit_opens.clone(),
-                                tx_cancellation.clone(),
-                                worker_metrics.clone(),
-                                sender_supervisor.clone(),
-                            ));
-                            sender
-                        };
-                        for segment in segments {
-                            tx_metrics.circuit_tx(&binding.exit, segment.len());
-                            tx_metrics.capture(&segment);
-                            let queued_packet = if fake_forward {
-                                crate::fake_ip::encode_fake_ip_envelope(&segment, destination)
-                            } else {
-                                segment
-                            };
-                            if sender
-                                .try_send(QueuedSecurePacket {
-                                    packet: queued_packet,
-                                    exit: binding.exit.clone(),
-                                    circuit_id: binding.circuit_id,
-                                    data_key: binding.data_key,
-                                    link: binding.link.clone(),
-                                    healthy: binding.healthy.clone(),
-                                    lease_epoch: binding.lease_epoch,
-                                    send_gate: binding.send_gate.clone(),
-                                    send_budget: binding.send_budget.clone(),
-                                })
-                                .is_err()
-                            {
-                                tx_metrics.reject("queue:send_drop");
-                                tracing::debug!(exit = %binding.exit, "bounded secure sender queue is full");
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    tx_metrics.reject(reason.metric());
-                    tracing::warn!(exit = %binding.exit, packet_bytes = size, user_ip_capacity = current_budget, "packet exceeds current send budget");
-                    // Tell the local stack to shrink its segments instead of
-                    // silently dropping every full-size retransmit. This is what
-                    // unstalls an established TCP connection after the path MTU
-                    // drops below its negotiated MSS (for example a hybrid-KEX
-                    // reply that needs full-MSS segments while a smaller
-                    // classical-KEX reply still fits): without the PTB the
-                    // sender retries the same oversized size forever when
-                    // `tcp_mtu_probing` is disabled. The PTB advertises the
-                    // live effective budget for this route (inner bytes), not
-                    // the stale snapshot copy, and is rate-limited above. For
-                    // FakeIP routes the PTB must carry the pre-translation
-                    // (fake) addresses the local socket knows.
-                    if last_ptb.elapsed() >= std::time::Duration::from_millis(200) {
-                        let ptb_source: &[u8] = pre_translate_ptb_source
-                            .as_deref()
-                            .unwrap_or(&packet[..size]);
-                        if let Some(ptb) = build_ptb_for_oversize(ptb_source, effective_mtu) {
-                            last_ptb = Instant::now();
-                            tx_metrics.capture(&ptb);
-                            if let Err(error) = tx_device.send(&ptb).await {
-                                tracing::warn!(%error, "PTB TUN send failed");
-                            } else {
-                                tx_metrics.tun_tx(ptb.len());
-                            }
-                        }
-                    }
-                } else {
-                    tx_metrics.reject(reason.metric());
-                    tracing::debug!(exit = %binding.exit, packet_bytes = size, user_ip_capacity = current_budget, "packet deferred until circuit lease is ready");
-                }
-                continue;
-            }
-            tx_metrics.circuit_tx(&binding.exit, size);
-            tx_metrics.capture(&packet[..size]);
-            let sender = if let Some(sender) = workers.get(&binding.exit) {
-                sender.clone()
-            } else {
-                let (sender, receiver) = mpsc::channel(256);
-                workers.insert(binding.exit.clone(), sender.clone());
-                sender_supervisor.spawn_background(run_secure_sender_worker(
-                    receiver,
-                    worker_identity.clone(),
-                    worker_sessions.clone(),
-                    worker_circuit_opens.clone(),
-                    tx_cancellation.clone(),
-                    worker_metrics.clone(),
-                    sender_supervisor.clone(),
-                ));
-                sender
-            };
-            let queued_packet = if fake_forward {
-                crate::fake_ip::encode_fake_ip_envelope(&packet[..size], destination)
-            } else {
-                packet[..size].to_vec()
-            };
-            if sender
-                .try_send(QueuedSecurePacket {
-                    packet: queued_packet,
-                    exit: binding.exit.clone(),
-                    circuit_id: binding.circuit_id,
-                    data_key: binding.data_key,
-                    link: binding.link.clone(),
-                    healthy: binding.healthy.clone(),
-                    lease_epoch: binding.lease_epoch,
-                    send_gate: binding.send_gate.clone(),
-                    send_budget: binding.send_budget.clone(),
-                })
-                .is_err()
-            {
-                tx_metrics.reject("queue:send_drop");
-                tracing::debug!(exit = %binding.exit, "bounded secure sender queue is full");
-            }
-        }
-    });
+    let transmitter = transmit::Transmitter {
+        device: device.clone(),
+        routes: routes.clone(),
+        fake_ip: fake_ip.clone(),
+        return_flows: egress.return_flows.clone(),
+        direct: egress.direct.map(transmit::DirectPath::new),
+        clamp_mss: egress.clamp_mss,
+        senders: transmit::SecureSenders::new(
+            inbound.circuit_opens.clone(),
+            cancellation.clone(),
+            metrics.clone(),
+            supervisor.clone(),
+        ),
+        ptb: Default::default(),
+        circuit_opens: inbound.circuit_opens.clone(),
+        metrics: metrics.clone(),
+    };
+    supervisor.spawn_background(transmitter.run(cancellation.clone()));
 
     let rx_device = device;
     let receiver_identity = inbound.identity;
@@ -1942,314 +560,6 @@ fn spawn_tun_router_secure_mode<F: FakeIpMode>(
     }
 }
 
-pub async fn send_circuit_broken_feedback(
-    link: &Arc<Link>,
-    identity: &SigningKey,
-    circuit_id: CircuitId,
-) {
-    let message = crate::control::ControlMessage::circuit_broken(
-        identity,
-        circuit_id,
-        crate::control::CircuitBrokenReason::UnknownSession.into(),
-    );
-    for attempt in 0..CIRCUIT_BROKEN_FEEDBACK_ATTEMPTS {
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            link.send_control(&message),
-        )
-        .await
-        {
-            Ok(Ok(())) => return,
-            Ok(Err(CarrierError::AdmissionRejected)) | Err(_)
-                if attempt + 1 < CIRCUIT_BROKEN_FEEDBACK_ATTEMPTS =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)))
-                    .await;
-            }
-            Ok(Err(error)) => {
-                tracing::debug!(
-                    peer_name = %link.peer,
-                    peer_identity = %link.peer_identity,
-                    ?circuit_id,
-                    error = %error,
-                    "Circuit invalidation feedback could not be delivered"
-                );
-                return;
-            }
-            Err(_) => {
-                tracing::debug!(
-                    peer_name = %link.peer,
-                    peer_identity = %link.peer_identity,
-                    ?circuit_id,
-                    "Circuit invalidation feedback timed out"
-                );
-                return;
-            }
-        }
-    }
-}
-
-async fn receive_secure_link<F: FakeIpMode>(
-    device: TunDevice,
-    link: Arc<Link>,
-    context: SecureReceiveContext,
-    fake_ip: F,
-) {
-    let Some(mut receiver) = link.take_forward_receiver().await else {
-        tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, "secure Forward receiver was already claimed");
-        return;
-    };
-    let mut reported_circuit_broken = HashMap::new();
-    loop {
-        let Some(frame) = (tokio::select! {
-            _ = link.wait_closed() => return,
-            frame = receiver.recv() => frame,
-        }) else {
-            tracing::info!(peer_name = %link.peer, peer_identity = %link.peer_identity, "physical payload dispatcher stopped");
-            return;
-        };
-        let circuit_id = crypto::frame_circuit_id(frame.as_ref()).ok();
-        let relay = circuit_id
-            .and_then(|circuit_id| context.circuit_router.next_hop(link.instance(), circuit_id));
-        if let Some(outgoing) = relay {
-            if let Err(error) = outgoing.send_forward(frame.as_ref())
-                && link.should_log_dataplane_warning()
-            {
-                tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "relay DATAGRAM forwarding failed (further failures are rate-limited)");
-            }
-            continue;
-        }
-        let opened = context.sessions.open_data(link.instance(), frame.as_ref());
-        let (circuit_id, direction, source, mut packet) = match opened {
-            Ok(opened) => opened,
-            Err(error @ crypto::CryptoError::UnknownSession) => {
-                // Frames from the previous link instance can still be in
-                // flight when a QUIC connection reconnects. They are safely
-                // discarded until OPEN installs the new receiver state; avoid turning this expected transition into
-                // a warning-log I/O hotspot while retaining a metric.
-                context.metrics.reject("crypto:no_session");
-                if let Some(circuit_id) = circuit_id
-                    && should_report_circuit_broken_feedback(
-                        &mut reported_circuit_broken,
-                        circuit_id,
-                        Instant::now(),
-                    )
-                {
-                    // Never block the dataplane receive loop on feedback:
-                    // each miss would otherwise spend up to 3x500ms on
-                    // control admission while attacker-sprayed circuit IDs
-                    // stall legitimate traffic. Background spawns are bounded
-                    // by the 4096-entry deduplication table: a full table of
-                    // fresh entries suppresses further feedback for one TTL.
-                    let feedback_link = link.clone();
-                    let feedback_identity = context.identity.clone();
-                    context.supervisor.spawn_background(async move {
-                        send_circuit_broken_feedback(
-                            &feedback_link,
-                            &feedback_identity,
-                            circuit_id,
-                        )
-                        .await;
-                    });
-                }
-                tracing::debug!(
-                    peer_name = %link.peer,
-                    peer_identity = %link.peer_identity,
-                    error = %error,
-                    "encrypted DATAGRAM dropped before session setup"
-                );
-                continue;
-            }
-            Err(error) => {
-                if link.should_log_dataplane_warning() {
-                    tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, error = %error, "encrypted DATAGRAM rejected (further rejections are rate-limited)");
-                }
-                continue;
-            }
-        };
-        let fake_destination = match crate::fake_ip::decode_fake_ip_envelope(&mut packet) {
-            Ok(fake_destination) => fake_destination,
-            Err(reason) => {
-                context.metrics.reject("fake_ip:malformed_envelope");
-                tracing::debug!(%reason, ?circuit_id, "encrypted DATAGRAM contained a malformed FakeIP envelope");
-                continue;
-            }
-        };
-        let fake_forward =
-            direction == crypto::DataDirection::Forward && fake_destination.is_some();
-        if fake_destination.is_some()
-            && matches!(
-                direction,
-                crypto::DataDirection::DnsForward | crypto::DataDirection::DnsReturn
-            )
-        {
-            context.metrics.reject("fake_ip:envelope_on_dns");
-            continue;
-        }
-        if matches!(
-            direction,
-            crypto::DataDirection::Return | crypto::DataDirection::DnsReturn
-        ) {
-            // Return traffic is bound to an established, E2E-authenticated
-            // circuit (`is_authorized`) and decrypted with the circuit's
-            // directional key. `EgressPolicy` intentionally does not apply
-            // here: it authorizes forwarding *to* the internet/local ports at
-            // the exit, while return packets travel *back* into the source
-            // TUN. Source-address bindings (`bind_addresses`,
-            // `routes[].bind`) still apply below via `source_policy`.
-            if !context
-                .circuit_opens
-                .is_authorized(link.instance(), circuit_id)
-            {
-                context.metrics.reject("return_path:unauthorized_circuit");
-                continue;
-            }
-            if direction == crypto::DataDirection::DnsReturn {
-                if let Err(reason) =
-                    context
-                        .circuit_dns
-                        .complete(link.instance(), circuit_id, &packet)
-                {
-                    context.metrics.reject("dns:return_rejected");
-                    tracing::debug!(%reason, ?circuit_id, "Circuit DNS response rejected");
-                }
-                continue;
-            }
-            if !fake_ip.restore_circuit_return(&mut packet, fake_destination) {
-                context.metrics.reject("fake_ip:return_translation_failed");
-                continue;
-            }
-            if !context.source_policy.authorize(&source, &packet) {
-                continue;
-            }
-            context.metrics.capture(&packet);
-            if let Err(error) = device.send(&packet).await {
-                tracing::error!(error = %error, "return-path TUN send stopped");
-                return;
-            }
-            context.metrics.tun_tx(packet.len());
-            continue;
-        }
-        let key = BindingKey::new(link.instance(), circuit_id);
-        if !context.circuit_router.permits(key, &source) {
-            context.metrics.reject("egress:unopened_circuit");
-            if link.should_log_dataplane_warning() {
-                tracing::warn!(peer_name = %link.peer, peer_identity = %link.peer_identity, circuit_id = ?circuit_id, "encrypted DATAGRAM rejected for unopened circuit (further rejections are rate-limited)");
-            }
-            continue;
-        }
-        if direction == crypto::DataDirection::Forward
-            && !context.source_policy.authorize(&source, &packet)
-        {
-            continue;
-        }
-        context.circuit_router.refresh_binding(key);
-        let source_name = context
-            .egress
-            .names
-            .get(&source)
-            .cloned()
-            .unwrap_or_else(|| link.peer.clone());
-        context.metrics.circuit_rx(&source_name, packet.len());
-        if direction == crypto::DataDirection::DnsForward {
-            let (token, upstream, wire) = match decode_dns_query(&packet) {
-                Ok(query) => query,
-                Err(reason) => {
-                    context.metrics.reject("dns:malformed_query");
-                    tracing::debug!(%reason, ?circuit_id, "Circuit DNS query rejected");
-                    continue;
-                }
-            };
-            if !context
-                .egress
-                .authorize_dns_upstream(&source, upstream.ip())
-            {
-                continue;
-            }
-            let Some(upstream_permit) = context
-                .circuit_dns
-                .try_acquire_upstream(link.instance(), circuit_id)
-            else {
-                context.metrics.reject("dns:upstream_admission");
-                let payload = encode_dns_response(token, 1, 0, 1, b"upstream admission exhausted");
-                if let Some(frame) =
-                    context
-                        .return_flows
-                        .encrypt_dns_return(link.instance(), circuit_id, &payload)
-                {
-                    let _ = link.send_forward(&frame);
-                } else {
-                    context.metrics.reject("dns:return_no_session");
-                }
-                continue;
-            };
-            let wire = wire.to_vec();
-            let response_link = link.clone();
-            let return_flows = context.return_flows.clone();
-            let metrics = context.metrics.clone();
-            context.supervisor.spawn_background(async move {
-                let _upstream_permit = upstream_permit;
-                let result = crate::fake_ip::query_upstream(&upstream, &wire)
-                    .await
-                    .and_then(|message| message.to_vec().map_err(Into::into));
-                let (status, response) = match result {
-                    Ok(response) => (0, response),
-                    Err(error) => (1, error.to_string().into_bytes()),
-                };
-                let total = response.len().div_ceil(DNS_RESPONSE_CHUNK).max(1);
-                let Ok(total) = u16::try_from(total) else {
-                    metrics.reject("dns:response_too_large");
-                    return;
-                };
-                for index in 0..total {
-                    let start = usize::from(index) * DNS_RESPONSE_CHUNK;
-                    let end = (start + DNS_RESPONSE_CHUNK).min(response.len());
-                    let chunk = if start < response.len() {
-                        &response[start..end]
-                    } else {
-                        &[]
-                    };
-                    let payload = encode_dns_response(token, status, index, total, chunk);
-                    let Some(frame) = return_flows.encrypt_dns_return(
-                        response_link.instance(),
-                        circuit_id,
-                        &payload,
-                    ) else {
-                        metrics.reject("dns:return_no_session");
-                        return;
-                    };
-                    if response_link.send_forward(&frame).is_err() {
-                        metrics.reject("dns:return_send_failed");
-                        return;
-                    }
-                }
-            });
-            continue;
-        }
-        context.metrics.capture(&packet);
-        if !context.egress.authorize(&source, &packet).await {
-            continue;
-        }
-        if fake_forward
-            && let Err(reason) = context.return_flows.track_forward(
-                &mut packet,
-                fake_destination,
-                link.clone(),
-                circuit_id,
-            )
-        {
-            context.metrics.reject("return_path:track_failed");
-            tracing::debug!(%reason, ?circuit_id, "FakeIP packet rejected before ambiguous return-path state");
-            continue;
-        }
-        if let Err(error) = device.send(&packet).await {
-            tracing::error!(error = %error, "TUN send stopped");
-            return;
-        }
-        context.metrics.tun_tx(packet.len());
-    }
-}
-
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
 mod mss_tests {
@@ -2293,7 +603,8 @@ mod mss_tests {
         packet[44..].copy_from_slice(b"hello"); // TCP Fast Open-style SYN data
 
         let meta = inspect_packet(&packet).expect("valid IPv4 TCP packet");
-        let checksum = tcp_checksum(&packet, &meta);
+        let checksum =
+            crate::packet::checksum::transport(&packet, meta.transport_offset, crate::packet::TCP);
         packet[36..38].copy_from_slice(&checksum.to_be_bytes());
         assert!(ipv4_tcp_checksum_is_valid(&packet));
 
@@ -2626,238 +937,6 @@ mod acl_tests {
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
-mod circuit_dns_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn dns_response_chunks_reassemble_out_of_order() {
-        let client = CircuitDnsClient::default();
-        let (sender, receiver) = oneshot::channel();
-        client.state.lock().pending.insert(
-            7,
-            PendingDnsQuery {
-                link_instance: 1,
-                circuit_id: CircuitId([2; 16]),
-                sender: Some(sender),
-                chunks: Vec::new(),
-            },
-        );
-        client
-            .complete(
-                1,
-                CircuitId([2; 16]),
-                &encode_dns_response(7, 0, 1, 2, b"world"),
-            )
-            .unwrap();
-        client
-            .complete(
-                1,
-                CircuitId([2; 16]),
-                &encode_dns_response(7, 0, 0, 2, b"hello "),
-            )
-            .unwrap();
-        assert_eq!(receiver.await.unwrap().unwrap(), b"hello world");
-    }
-
-    #[tokio::test]
-    async fn cancelled_dns_query_registration_removes_its_pending_token() {
-        let client = CircuitDnsClient::default();
-        let (sender, _receiver) = oneshot::channel();
-        client.state.lock().pending.insert(
-            6,
-            PendingDnsQuery {
-                link_instance: 1,
-                circuit_id: CircuitId([1; 16]),
-                sender: Some(sender),
-                chunks: Vec::new(),
-            },
-        );
-        let state = client.state.clone();
-        let task = tokio::spawn(async move {
-            let _registration = PendingDnsRegistration::new(state, 6);
-            std::future::pending::<()>().await;
-        });
-        tokio::task::yield_now().await;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(client.state.lock().pending.is_empty());
-    }
-
-    #[test]
-    fn dns_query_codec_preserves_upstream_and_wire() {
-        let server =
-            crate::config::DnsServer::from_socket_addr("[2001:db8::53]:5353".parse().unwrap());
-        let payload = encode_dns_query(9, &server, b"query").unwrap();
-        let (token, decoded, wire) = decode_dns_query(&payload).unwrap();
-        assert_eq!(token, 9);
-        assert_eq!(decoded.socket_addr(), server.socket_addr());
-        assert_eq!(wire, b"query");
-    }
-
-    #[test]
-    fn dns_codecs_reject_bad_magic_family_port_and_chunk_headers() {
-        let server = crate::config::DnsServer::from_socket_addr("203.0.113.53:53".parse().unwrap());
-        let mut query = encode_dns_query(9, &server, b"query").unwrap();
-        assert!(decode_dns_query(&query[..30]).is_err());
-        query[12] = 9;
-        assert!(decode_dns_query(&query).is_err());
-        let mut query = encode_dns_query(9, &server, b"query").unwrap();
-        query[29] = 0;
-        query[30] = 0;
-        assert!(decode_dns_query(&query).is_err());
-        assert!(decode_dns_query(b"bad").is_err());
-
-        let response = encode_dns_response(9, 0, 0, 1, b"ok");
-        assert_eq!(decode_dns_response(&response).unwrap().4, b"ok");
-        assert!(decode_dns_response(&response[..16]).is_err());
-        assert!(decode_dns_response(b"bad").is_err());
-    }
-
-    #[tokio::test]
-    async fn dns_response_errors_fail_pending_queries_and_remove_the_token() {
-        let client = CircuitDnsClient::default();
-        let (sender, receiver) = oneshot::channel();
-        client.state.lock().pending.insert(
-            11,
-            PendingDnsQuery {
-                link_instance: 4,
-                circuit_id: CircuitId([4; 16]),
-                sender: Some(sender),
-                chunks: Vec::new(),
-            },
-        );
-
-        client
-            .complete(
-                4,
-                CircuitId([4; 16]),
-                &encode_dns_response(11, 1, 0, 1, b"upstream failed"),
-            )
-            .unwrap();
-        assert_eq!(receiver.await.unwrap(), Err("upstream failed".into()));
-        assert!(!client.state.lock().pending.contains_key(&11));
-        assert!(
-            client
-                .complete(
-                    4,
-                    CircuitId([4; 16]),
-                    &encode_dns_response(11, 0, 0, 1, b"late")
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn dns_response_range_and_count_errors_keep_state_for_recovery() {
-        let client = CircuitDnsClient::default();
-        let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().pending.insert(
-            12,
-            PendingDnsQuery {
-                link_instance: 5,
-                circuit_id: CircuitId([5; 16]),
-                sender: Some(sender),
-                chunks: Vec::new(),
-            },
-        );
-
-        assert!(
-            client
-                .complete(
-                    5,
-                    CircuitId([5; 16]),
-                    &encode_dns_response(12, 0, 0, 0, b"bad")
-                )
-                .is_err()
-        );
-        assert!(
-            client
-                .complete(
-                    5,
-                    CircuitId([5; 16]),
-                    &encode_dns_response(12, 2, 0, 1, b"bad status")
-                )
-                .is_ok()
-        );
-        assert!(receiver.try_recv().is_ok());
-
-        let (sender, mut receiver) = oneshot::channel();
-        client.state.lock().pending.insert(
-            13,
-            PendingDnsQuery {
-                link_instance: 6,
-                circuit_id: CircuitId([6; 16]),
-                sender: Some(sender),
-                chunks: Vec::new(),
-            },
-        );
-        client
-            .complete(
-                6,
-                CircuitId([6; 16]),
-                &encode_dns_response(13, 0, 0, 2, b"first"),
-            )
-            .unwrap();
-        assert!(
-            client
-                .complete(
-                    6,
-                    CircuitId([6; 16]),
-                    &encode_dns_response(13, 0, 0, 3, b"wrong count")
-                )
-                .is_err()
-        );
-        client.remove_link(6);
-        assert_eq!(
-            receiver.try_recv().unwrap(),
-            Err("Circuit closed before DNS response".into())
-        );
-    }
-
-    #[test]
-    fn dns_pending_queries_are_failed_by_link_or_circuit_cleanup() {
-        let client = CircuitDnsClient::default();
-        let (link_sender, mut link_receiver) = oneshot::channel();
-        let (circuit_sender, mut circuit_receiver) = oneshot::channel();
-        let link_id = CircuitId([7; 16]);
-        let circuit_id = CircuitId([8; 16]);
-        {
-            let mut state = client.state.lock();
-            state.pending.insert(
-                14,
-                PendingDnsQuery {
-                    link_instance: 7,
-                    circuit_id: link_id,
-                    sender: Some(link_sender),
-                    chunks: Vec::new(),
-                },
-            );
-            state.pending.insert(
-                15,
-                PendingDnsQuery {
-                    link_instance: 8,
-                    circuit_id,
-                    sender: Some(circuit_sender),
-                    chunks: Vec::new(),
-                },
-            );
-        }
-        client.remove_link(7);
-        assert_eq!(
-            link_receiver.try_recv().unwrap(),
-            Err("Circuit closed before DNS response".into())
-        );
-        client.remove_circuit(8, circuit_id);
-        assert_eq!(
-            circuit_receiver.try_recv().unwrap(),
-            Err("Circuit closed before DNS response".into())
-        );
-        assert!(client.state.lock().pending.is_empty());
-    }
-}
-
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[cfg(test)]
 mod route_selection_tests {
     use super::*;
 
@@ -2998,25 +1077,7 @@ mod route_selection_tests {
 mod tests {
     use super::*;
     use crate::config::AllowedRoute;
-    use crate::test_support::{node, verifying_key};
-
-    #[tokio::test]
-    async fn circuit_ids_share_a_random_prefix_and_monotonic_counter() {
-        let opens = CircuitOpenManager::default();
-        let first = opens.next_circuit_id();
-        let second = opens.next_circuit_id();
-        let third = opens.clone().next_circuit_id();
-
-        assert_eq!(&first.0[..8], &second.0[..8]);
-        assert_eq!(&second.0[..8], &third.0[..8]);
-        let first_counter = u64::from_be_bytes(first.0[8..].try_into().unwrap());
-        let second_counter = u64::from_be_bytes(second.0[8..].try_into().unwrap());
-        let third_counter = u64::from_be_bytes(third.0[8..].try_into().unwrap());
-        assert_eq!(second_counter, first_counter + 1);
-        assert_eq!(third_counter, second_counter + 1);
-        assert_ne!(first, second);
-        assert_ne!(second, third);
-    }
+    use crate::test_support::verifying_key;
 
     #[test]
     fn direct_priority_must_strictly_exceed_secure_priority() {
@@ -3068,21 +1129,6 @@ mod tests {
         assert!(snapshot.has_healthy_domain_binding());
     }
 
-    #[tokio::test]
-    async fn preserves_inner_packet() {
-        let circuit_id = CircuitId([42; 16]);
-        let key = chacha20poly1305::Key::from([3; 32]);
-        let mut sender = crypto::SenderSession::from_key(circuit_id, key);
-        let frame = sender.encrypt(b"inner-packet").unwrap().to_vec();
-        let sessions = SessionManager::default();
-        let source = crate::identity::generate();
-        sessions.install_open(1, circuit_id, source.verifying_key(), key);
-        let (opened_id, direction, opened_source, packet) = sessions.open_data(1, &frame).unwrap();
-        assert_eq!(opened_id, circuit_id);
-        assert_eq!(direction, crypto::DataDirection::Forward);
-        assert_eq!(opened_source, source.verifying_key());
-        assert_eq!(packet, b"inner-packet");
-    }
     #[test]
     fn parses_ipv4_transport_destination() {
         let mut packet = vec![0u8; 28];
@@ -3091,9 +1137,10 @@ mod tests {
         packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
         packet[20..22].copy_from_slice(&50000u16.to_be_bytes());
         packet[22..24].copy_from_slice(&1234u16.to_be_bytes());
+        let meta = inspect_packet(&packet).unwrap();
         assert_eq!(
-            inspect_ipv4_flow(&packet),
-            Some(("1.1.1.1".parse().unwrap(), Protocol::Udp, 1234))
+            (meta.destination, meta.protocol, meta.destination_port),
+            ("1.1.1.1".parse().unwrap(), Protocol::Udp, 1234)
         );
     }
     #[test]
@@ -3113,7 +1160,6 @@ mod tests {
         assert_eq!(meta.destination, "2001:db8::2".parse::<IpAddr>().unwrap());
         assert_eq!(meta.protocol, Protocol::Udp);
         assert_eq!(meta.destination_port, 443);
-        assert_eq!(inspect_ipv4_flow(&packet).unwrap().1, Protocol::Udp);
     }
     #[test]
     fn clamps_ipv6_syn_mss() {
@@ -3162,36 +1208,6 @@ mod tests {
         assert!(!clamp_mss_if_enabled(&mut packet, 1200, false));
         assert_eq!(packet, original);
     }
-    #[tokio::test]
-    async fn relay_preserves_end_to_end_ciphertext() {
-        let source = crate::identity::generate();
-        let circuit_id = CircuitId([8; 16]);
-        let key = chacha20poly1305::Key::from([9; 32]);
-        let mut sender = crate::crypto::SenderSession::from_key(circuit_id, key);
-        let mut relayed = sender.encrypt(b"ip-packet").unwrap().to_vec();
-        let sessions = SessionManager::default();
-        sessions.install_open(2, circuit_id, source.verifying_key(), key);
-        let (_, _, opened_source, plaintext) = sessions.open_data(2, &relayed).unwrap();
-        assert_eq!(opened_source, source.verifying_key());
-        assert_eq!(plaintext, b"ip-packet");
-        let last = relayed.len() - 1;
-        relayed[last] ^= 1;
-        // The sequence is already consumed, so the cheap pre-decrypt replay
-        // check fires before the AEAD can report the tamper. Either way the
-        // frame is dropped; tamper on a fresh sequence still authenticates.
-        assert_eq!(
-            sessions.open_data(2, &relayed),
-            Err(crypto::CryptoError::Replay)
-        );
-        let mut fresh = sender.encrypt(b"ip-packet-2").unwrap().to_vec();
-        let fresh_last = fresh.len() - 1;
-        fresh[fresh_last] ^= 1;
-        assert_eq!(
-            sessions.open_data(2, &fresh),
-            Err(crypto::CryptoError::Authentication)
-        );
-    }
-
     #[test]
     fn allowed_route_requires_source_and_honours_deny() {
         let route = AllowedRoute {
@@ -3270,806 +1286,6 @@ mod tests {
         packet[16..20].copy_from_slice(&[100, 64, 10, 3]);
         assert!(policy.authorize(&verifying_key("a-key"), &packet).await);
     }
-
-    #[tokio::test]
-    async fn reliable_session_setup_installs_before_datagrams_and_acknowledges() {
-        let source = crate::identity::generate();
-        let circuit_id = CircuitId([77; 16]);
-        let key = chacha20poly1305::Key::from([11; 32]);
-        let mut sender = crypto::SenderSession::from_key(circuit_id, key);
-        let data = sender.encrypt(b"packet").unwrap().to_vec();
-        let sessions = SessionManager::default();
-        sessions.install_open(9, circuit_id, source.verifying_key(), key);
-        let (opened_id, direction, opened_source, packet) = sessions.open_data(9, &data).unwrap();
-        assert_eq!(opened_id, circuit_id);
-        assert_eq!(direction, crypto::DataDirection::Forward);
-        assert_eq!(opened_source, source.verifying_key());
-        assert_eq!(packet, b"packet");
-    }
-
-    #[tokio::test]
-    async fn clear_ack_drops_stale_waiter_so_late_ack_is_ignored() {
-        let sessions = SessionManager::default();
-        let source = crate::identity::generate();
-        let first = CircuitId([3; 16]);
-        let second = CircuitId([4; 16]);
-        let key = chacha20poly1305::Key::from([12; 32]);
-        sessions.install_open(3, first, source.verifying_key(), key);
-        sessions.install_open(3, second, source.verifying_key(), key);
-        sessions.remove_circuit(3, first);
-        let mut sender = crypto::SenderSession::from_key(first, key);
-        let stale = sender.encrypt(b"stale").unwrap().to_vec();
-        assert_eq!(
-            sessions.open_data(3, &stale),
-            Err(crypto::CryptoError::UnknownSession)
-        );
-        let mut current_sender = crypto::SenderSession::from_key(second, key);
-        let current = current_sender.encrypt(b"current").unwrap().to_vec();
-        assert_eq!(sessions.open_data(3, &current).unwrap().3, b"current");
-    }
-
-    #[tokio::test]
-    async fn stale_ack_epoch_does_not_complete_newer_setup() {
-        let sessions = SessionManager::default();
-        let source = crate::identity::generate();
-        let circuit_id = CircuitId([9; 16]);
-        let key = chacha20poly1305::Key::from([13; 32]);
-        sessions.install_open(5, circuit_id, source.verifying_key(), key);
-        let mut sender = crypto::SenderSession::from_key(circuit_id, key);
-        let first = sender.encrypt(b"first").unwrap().to_vec();
-        assert_eq!(sessions.open_data(5, &first).unwrap().3, b"first");
-        sessions.remove_link(5);
-        let second = sender.encrypt(b"second").unwrap().to_vec();
-        assert_eq!(
-            sessions.open_data(5, &second),
-            Err(crypto::CryptoError::UnknownSession)
-        );
-    }
-
-    #[tokio::test]
-    async fn install_init_resend_is_idempotent_and_reackable() {
-        let source = crate::identity::generate();
-        let circuit_id = CircuitId([42; 16]);
-        let key = chacha20poly1305::Key::from([14; 32]);
-        let sessions = SessionManager::default();
-        sessions.install_open(1, circuit_id, source.verifying_key(), key);
-        sessions.install_open(1, circuit_id, source.verifying_key(), key);
-        let mut sender = crypto::SenderSession::from_key(circuit_id, key);
-        let first = sender.encrypt(b"first").unwrap().to_vec();
-        let second = sender.encrypt(b"second").unwrap().to_vec();
-        assert_eq!(sessions.open_data(1, &first).unwrap().3, b"first");
-        assert_eq!(sessions.open_data(1, &second).unwrap().3, b"second");
-    }
-
-    #[tokio::test]
-    async fn open_ack_is_bound_to_link_and_circuit_token() {
-        let opens = CircuitOpenManager::default();
-        let stale_id = CircuitId([11; 16]);
-        let current_id = CircuitId([12; 16]);
-        let stale = opens.register(
-            7,
-            stale_id,
-            verifying_key("exit-key"),
-            Vec::new(),
-            None,
-            crate::link::LinkToken::default(),
-        );
-        opens.clear(7, stale_id);
-        let current = opens.register(
-            7,
-            current_id,
-            verifying_key("exit-key"),
-            Vec::new(),
-            None,
-            crate::link::LinkToken::default(),
-        );
-        assert!(!opens.resolve(
-            7,
-            stale_id,
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        assert!(opens.resolve(
-            7,
-            current_id,
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        assert_eq!(current.await.unwrap(), OpenResult::Acknowledged);
-        drop(stale);
-    }
-
-    #[tokio::test]
-    async fn link_token_revocation_blocks_late_ack_without_tombstone_history() {
-        let opens = CircuitOpenManager::default();
-        let circuit_id = CircuitId([16; 16]);
-        let link_token = crate::link::LinkToken::default();
-        let waiter = opens.register(
-            17,
-            circuit_id,
-            verifying_key("exit-key"),
-            Vec::new(),
-            None,
-            link_token.clone(),
-        );
-
-        opens.remove_link(17, link_token.clone());
-        assert!(waiter.await.is_err());
-        assert!(!opens.resolve(
-            17,
-            circuit_id,
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        assert!(!opens.is_authorized(17, circuit_id));
-
-        // A later Link receives a fresh token and remains independent of the
-        // revoked predecessor; no process-lifetime revoked-link set is needed.
-        let replacement_token = crate::link::LinkToken::default();
-        let replacement = opens.register(
-            18,
-            circuit_id,
-            verifying_key("exit-key"),
-            Vec::new(),
-            None,
-            replacement_token,
-        );
-        assert!(opens.resolve(
-            18,
-            circuit_id,
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        assert_eq!(replacement.await.unwrap(), OpenResult::Acknowledged);
-        assert!(opens.is_authorized(18, circuit_id));
-    }
-
-    #[tokio::test]
-    async fn renew_ack_waiter_requires_the_expected_counter() {
-        let opens = CircuitOpenManager::default();
-        let circuit_id = CircuitId([15; 16]);
-        let waiter = opens.register(
-            7,
-            circuit_id,
-            verifying_key("exit-key"),
-            Vec::new(),
-            Some(2),
-            crate::link::LinkToken::default(),
-        );
-
-        assert!(!opens.resolve(
-            7,
-            circuit_id,
-            &verifying_key("exit-key"),
-            OpenResult::RenewAcknowledged { counter: 1 },
-        ));
-        assert!(opens.resolve(
-            7,
-            circuit_id,
-            &verifying_key("exit-key"),
-            OpenResult::RenewAcknowledged { counter: 2 },
-        ));
-        assert_eq!(
-            waiter.await.unwrap(),
-            OpenResult::RenewAcknowledged { counter: 2 }
-        );
-    }
-
-    #[tokio::test]
-    async fn open_rejection_is_delivered_without_affecting_other_attempts() {
-        let opens = CircuitOpenManager::default();
-        let first_id = CircuitId([12; 16]);
-        let second_id = CircuitId([13; 16]);
-        let first = opens.register(
-            7,
-            first_id,
-            verifying_key("exit-key"),
-            vec![verifying_key("relay-key")],
-            None,
-            crate::link::LinkToken::default(),
-        );
-        let second = opens.register(
-            7,
-            second_id,
-            verifying_key("exit-key"),
-            Vec::new(),
-            None,
-            crate::link::LinkToken::default(),
-        );
-        assert!(opens.resolve(
-            7,
-            first_id,
-            &verifying_key("relay-key"),
-            OpenResult::Rejected {
-                retryable: true,
-                reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
-            },
-        ));
-        assert_eq!(
-            first.await.unwrap(),
-            OpenResult::Rejected {
-                retryable: true,
-                reason_code: crate::control::OpenRejectReason::MissingNextHop.into(),
-            }
-        );
-        assert!(opens.resolve(
-            7,
-            second_id,
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        assert_eq!(second.await.unwrap(), OpenResult::Acknowledged);
-    }
-
-    #[tokio::test]
-    async fn fallback_attempt_commits_when_its_candidate_guard_is_current() {
-        let opens = CircuitOpenManager::default();
-        let circuit_id = CircuitId([42; 16]);
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("exit")],
-            first_hop_link_instance: 7,
-        };
-        opens.set_desired_resolution(
-            "exit",
-            crate::reconcile::DesiredResolution {
-                generation: 2,
-                config_generation: 0,
-                path: Some(crate::reconcile::ResolvedPath {
-                    destination: "exit".into(),
-                    ordered_path: identity.ordered_path.clone(),
-                    first_hop_link_instance: identity.first_hop_link_instance,
-                    candidate_rank: 1,
-                    verified_inner_mtu: 1200,
-                    capacity_vector: CapacityVector::default(),
-                    proof_valid_until: u64::MAX,
-                }),
-                availability: crate::reconcile::Availability::Ready,
-                resolved_at: std::time::SystemTime::now(),
-            },
-        );
-        let attempt = opens
-            .begin_attempt_with_capacity(OpenAttemptInput {
-                destination: "exit".into(),
-                circuit_id,
-                identity,
-                config_generation: 0,
-                link_instance: 7,
-                capacity_vector: CapacityVector::default(),
-                route_overrides: Vec::new(),
-            })
-            .expect("fallback attempt is not blocked by the old preferred attempt");
-        let waiter = opens.register(
-            7,
-            circuit_id,
-            verifying_key("exit-key"),
-            Vec::new(),
-            None,
-            crate::link::LinkToken::default(),
-        );
-        assert!(opens.resolve(
-            7,
-            circuit_id,
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        assert_eq!(waiter.await.unwrap(), OpenResult::Acknowledged);
-        let lease = opens
-            .commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([7; 32]),
-                vec![node("source"), node("exit")],
-                1200,
-            )
-            .expect("current fallback candidate must commit");
-        assert_eq!(lease.path, vec![node("source"), node("exit")]);
-        assert_eq!(lease.link_instance, 7);
-    }
-
-    #[tokio::test]
-    async fn circuit_open_state_machine_covers_rebuild_migration_and_budget_edges() {
-        let opens = CircuitOpenManager::default();
-        assert_eq!(opens.config_generation(), 0);
-        assert_eq!(opens.bump_config_generation(), 1);
-        assert_eq!(opens.bump_config_generation(), 2);
-
-        opens.request_rebuild("exit");
-        assert!(opens.take_rebuild_request("exit"));
-        assert!(!opens.take_rebuild_request("exit"));
-        assert!(!opens.take_rebuild_request("unknown"));
-        opens.request_ensure("exit");
-        assert_eq!(opens.wait_for_ensure_requests().await, vec!["exit"]);
-
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("exit")],
-            first_hop_link_instance: 31,
-        };
-        assert_eq!(opens.migration_snapshot("exit"), None);
-        assert_eq!(
-            opens
-                .migration_readiness(
-                    "exit",
-                    &identity,
-                    true,
-                    std::time::Duration::from_secs(3600)
-                )
-                .map(|readiness| matches!(readiness, MigrationReadiness::PendingUntil(_))),
-            Some(true)
-        );
-        assert!(opens.begin_migration("exit").is_some());
-        opens.migration_error("exit", "replacement timed out");
-        let (preferred, started, error) = opens.migration_snapshot("exit").unwrap();
-        assert_eq!(preferred, identity);
-        assert!(started.is_some());
-        assert_eq!(error.as_deref(), Some("replacement timed out"));
-        assert!(opens.migration_overdue("exit", std::time::Duration::ZERO));
-        assert!(matches!(
-            opens.migration_readiness("exit", &identity, true, std::time::Duration::ZERO),
-            Some(MigrationReadiness::Ready)
-        ));
-        let replacement = crate::reconcile::CircuitIdentity {
-            first_hop_link_instance: 32,
-            ..identity.clone()
-        };
-        assert!(matches!(
-            opens.migration_readiness(
-                "exit",
-                &replacement,
-                true,
-                std::time::Duration::from_secs(3600),
-            ),
-            Some(MigrationReadiness::PendingUntil(_))
-        ));
-        assert_eq!(
-            opens.migration_readiness("exit", &replacement, false, std::time::Duration::ZERO),
-            None
-        );
-        assert!(opens.begin_migration("exit").is_none());
-        opens.clear_migration("exit");
-        opens.reset_migration_readiness("exit");
-
-        let revoked_identity = crate::reconcile::CircuitIdentity {
-            destination: "revoked".into(),
-            ..identity.clone()
-        };
-        opens.set_desired_guard("revoked", Some(revoked_identity.clone()), 2, true);
-        assert!(opens.desired_is_hard_revoked("revoked"));
-        let revoked = opens
-            .begin_attempt(
-                "revoked",
-                CircuitId([61; 16]),
-                revoked_identity.clone(),
-                2,
-                31,
-            )
-            .unwrap();
-        assert!(matches!(
-            opens.commit_if_current(
-                &revoked,
-                chacha20poly1305::Key::from([61; 32]),
-                revoked_identity.ordered_path.clone(),
-                1200,
-            ),
-            Err(CommitError::HardRevoked)
-        ));
-
-        let missing_identity = crate::reconcile::CircuitIdentity {
-            destination: "missing".into(),
-            ordered_path: vec![node("source"), node("missing")],
-            first_hop_link_instance: 33,
-        };
-        let missing = opens
-            .begin_attempt(
-                "missing",
-                CircuitId([62; 16]),
-                missing_identity.clone(),
-                2,
-                33,
-            )
-            .unwrap();
-        assert!(matches!(
-            opens.commit_if_current(
-                &missing,
-                chacha20poly1305::Key::from([62; 32]),
-                missing_identity.ordered_path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-
-        let unauthorized_identity = crate::reconcile::CircuitIdentity {
-            destination: "unauthorized".into(),
-            ..identity.clone()
-        };
-        opens.set_desired_guard(
-            "unauthorized",
-            Some(unauthorized_identity.clone()),
-            2,
-            false,
-        );
-        let unauthorized = opens
-            .begin_attempt(
-                "unauthorized",
-                CircuitId([63; 16]),
-                unauthorized_identity.clone(),
-                2,
-                31,
-            )
-            .unwrap();
-        assert!(matches!(
-            opens.commit_if_current(
-                &unauthorized,
-                chacha20poly1305::Key::from([63; 32]),
-                unauthorized_identity.ordered_path.clone(),
-                1200,
-            ),
-            Err(CommitError::Unauthorized)
-        ));
-
-        let cancelled = opens
-            .begin_attempt("cancelled", CircuitId([64; 16]), identity.clone(), 2, 31)
-            .unwrap();
-        opens.cancel_attempt(&cancelled);
-        opens.cancel_attempt(&cancelled);
-        assert!(opens.active_for_destination("cancelled").is_none());
-
-        let active_id = CircuitId([65; 16]);
-        opens.activate(
-            "budget".into(),
-            active_id,
-            chacha20poly1305::Key::from([65; 32]),
-            65,
-            (vec![node("source"), node("exit")], 1500),
-        );
-        assert!(opens.active_for_destination("budget").is_some());
-        assert!(opens.active_for("budget", 65).is_some());
-        assert_eq!(opens.active_path_inner_mtu("budget", 65), Some(1500));
-        assert_eq!(opens.active_circuits().len(), 1);
-        assert!(!opens.update_active_budget("budget", 66, 1400, 1400));
-        assert!(!opens.update_active_budget_for_lease(
-            (
-                "budget",
-                CircuitId([66; 16]),
-                &[node("source"), node("exit")],
-                65
-            ),
-            1400,
-            1400,
-            CapacityVector::default(),
-        ));
-        assert!(opens.update_active_budget_for_lease(
-            ("budget", active_id, &[node("source"), node("exit")], 65),
-            1400,
-            1400,
-            CapacityVector {
-                edges: vec![CapacityEdge {
-                    from: node("source"),
-                    to: node("exit"),
-                    capacity: 1300,
-                    generation: 1,
-                }],
-            },
-        ));
-        assert_eq!(opens.active_path_inner_mtu("budget", 65), Some(1300));
-        assert!(!opens.update_active_budget_with_vector(
-            "budget",
-            65,
-            1400,
-            1400,
-            CapacityVector {
-                edges: vec![CapacityEdge {
-                    from: node("source"),
-                    to: node("other"),
-                    capacity: 1200,
-                    generation: 2,
-                }],
-            },
-        ));
-        assert_eq!(opens.update_active_link_capacity(66, 1200, 1), 0);
-        assert_eq!(opens.update_active_link_capacity(65, 1200, 1), 0);
-        assert_eq!(opens.update_active_link_capacity(65, 1400, 2), 1);
-        assert_eq!(opens.update_active_link_capacity(65, 1400, 2), 0);
-        assert_eq!(opens.update_active_link_capacity(65, 1300, 1), 0);
-        assert_eq!(opens.active_path_inner_mtu("budget", 65), Some(1400));
-        opens.deactivate("budget", active_id);
-        assert!(opens.active_for_destination("budget").is_none());
-    }
-
-    #[tokio::test]
-    async fn circuit_open_commit_rejects_stale_and_merges_capacity_vectors() {
-        let identity = crate::reconcile::CircuitIdentity {
-            destination: "exit".into(),
-            ordered_path: vec![node("source"), node("exit")],
-            first_hop_link_instance: 70,
-        };
-        let path = identity.ordered_path.clone();
-        let resolution = |capacity_vector: CapacityVector, verified_inner_mtu| {
-            crate::reconcile::DesiredResolution {
-                generation: 1,
-                config_generation: 0,
-                path: Some(crate::reconcile::ResolvedPath {
-                    destination: "exit".into(),
-                    ordered_path: path.clone(),
-                    first_hop_link_instance: 70,
-                    candidate_rank: 0,
-                    verified_inner_mtu,
-                    capacity_vector,
-                    proof_valid_until: u64::MAX,
-                }),
-                availability: crate::reconcile::Availability::Ready,
-                resolved_at: std::time::SystemTime::now(),
-            }
-        };
-        let edge = |capacity, generation| CapacityVector {
-            edges: vec![CapacityEdge {
-                from: node("source"),
-                to: node("exit"),
-                capacity,
-                generation,
-            }],
-        };
-
-        let opens = CircuitOpenManager::default();
-        let nonexistent = OpenAttempt {
-            destination: "never-created".into(),
-            attempt_id: 1,
-            circuit_id: CircuitId([70; 16]),
-            identity: identity.clone(),
-            config_generation: 0,
-            link_instance: 70,
-            capacity_vector: CapacityVector::default(),
-            route_overrides: Vec::new(),
-        };
-        assert!(matches!(
-            opens.commit_if_current(
-                &nonexistent,
-                chacha20poly1305::Key::from([70; 32]),
-                path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-        opens.set_desired_resolution("exit", resolution(CapacityVector::default(), 1200));
-        let cancelled = opens
-            .begin_attempt("exit", CircuitId([71; 16]), identity.clone(), 0, 70)
-            .unwrap();
-        opens.cancel_attempt(&cancelled);
-        assert!(matches!(
-            opens.commit_if_current(
-                &cancelled,
-                chacha20poly1305::Key::from([71; 32]),
-                path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-
-        let malformed = opens
-            .begin_attempt_with_capacity(OpenAttemptInput {
-                destination: "exit".into(),
-                circuit_id: CircuitId([72; 16]),
-                identity: identity.clone(),
-                config_generation: 0,
-                link_instance: 70,
-                capacity_vector: CapacityVector {
-                    edges: vec![CapacityEdge {
-                        from: node("wrong"),
-                        to: node("exit"),
-                        capacity: 1200,
-                        generation: 1,
-                    }],
-                },
-                route_overrides: Vec::new(),
-            })
-            .unwrap();
-        assert!(matches!(
-            opens.commit_if_current(
-                &malformed,
-                chacha20poly1305::Key::from([72; 32]),
-                path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-
-        let attempt_only = opens
-            .begin_attempt_with_capacity(OpenAttemptInput {
-                destination: "exit".into(),
-                circuit_id: CircuitId([73; 16]),
-                identity: identity.clone(),
-                config_generation: 0,
-                link_instance: 70,
-                capacity_vector: edge(1100, 1),
-                route_overrides: Vec::new(),
-            })
-            .unwrap();
-        assert!(matches!(
-            opens.commit_if_current(
-                &attempt_only,
-                chacha20poly1305::Key::from([73; 32]),
-                path.clone(),
-                1200,
-            ),
-            Err(CommitError::Unauthorized)
-        ));
-
-        let guard_wins = CircuitOpenManager::default();
-        guard_wins.set_desired_resolution("exit", resolution(edge(1200, 2), 1400));
-        let attempt = guard_wins
-            .begin_attempt_with_capacity(OpenAttemptInput {
-                destination: "exit".into(),
-                circuit_id: CircuitId([74; 16]),
-                identity: identity.clone(),
-                config_generation: 0,
-                link_instance: 70,
-                capacity_vector: edge(1000, 1),
-                route_overrides: Vec::new(),
-            })
-            .unwrap();
-        let waiter = guard_wins.register_for_attempt(
-            &attempt,
-            verifying_key("exit-key"),
-            Vec::new(),
-            crate::link::LinkToken::default(),
-        );
-        assert!(guard_wins.resolve(
-            70,
-            CircuitId([74; 16]),
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        waiter.await.unwrap();
-        let lease = guard_wins
-            .commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([74; 32]),
-                path.clone(),
-                1500,
-            )
-            .unwrap();
-        assert_eq!(lease.capacity_vector, edge(1200, 2));
-        assert!(!guard_wins.update_active_budget_with_vector(
-            "exit",
-            70,
-            1400,
-            1400,
-            edge(1300, 2)
-        ));
-
-        let attempt_wins = CircuitOpenManager::default();
-        attempt_wins.set_desired_resolution("exit", resolution(edge(1000, 1), 1400));
-        let attempt = attempt_wins
-            .begin_attempt_with_capacity(OpenAttemptInput {
-                destination: "exit".into(),
-                circuit_id: CircuitId([75; 16]),
-                identity: identity.clone(),
-                config_generation: 0,
-                link_instance: 70,
-                capacity_vector: edge(1300, 2),
-                route_overrides: Vec::new(),
-            })
-            .unwrap();
-        let waiter = attempt_wins.register_for_attempt(
-            &attempt,
-            verifying_key("exit-key"),
-            Vec::new(),
-            crate::link::LinkToken::default(),
-        );
-        assert!(attempt_wins.resolve(
-            70,
-            CircuitId([75; 16]),
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        waiter.await.unwrap();
-        assert_eq!(
-            attempt_wins
-                .commit_if_current(
-                    &attempt,
-                    chacha20poly1305::Key::from([75; 32]),
-                    path.clone(),
-                    1500,
-                )
-                .unwrap()
-                .capacity_vector,
-            edge(1300, 2)
-        );
-
-        let conflict = CircuitOpenManager::default();
-        conflict.set_desired_resolution("exit", resolution(edge(1200, 1), 1400));
-        let attempt = conflict
-            .begin_attempt_with_capacity(OpenAttemptInput {
-                destination: "exit".into(),
-                circuit_id: CircuitId([76; 16]),
-                identity: identity.clone(),
-                config_generation: 0,
-                link_instance: 70,
-                capacity_vector: edge(1300, 1),
-                route_overrides: Vec::new(),
-            })
-            .unwrap();
-        assert!(matches!(
-            conflict.commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([76; 32]),
-                path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-
-        let zero = CircuitOpenManager::default();
-        zero.set_desired_resolution("exit", resolution(CapacityVector::default(), 0));
-        let attempt = zero
-            .begin_attempt("exit", CircuitId([77; 16]), identity.clone(), 0, 70)
-            .unwrap();
-        assert!(matches!(
-            zero.commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([77; 32]),
-                path.clone(),
-                1200,
-            ),
-            Err(CommitError::StaleAttempt)
-        ));
-
-        let replacement = CircuitOpenManager::default();
-        replacement.set_desired_resolution("exit", resolution(CapacityVector::default(), 1200));
-        let old_id = CircuitId([78; 16]);
-        replacement.activate(
-            "exit".into(),
-            old_id,
-            chacha20poly1305::Key::from([78; 32]),
-            70,
-            (vec![node("source"), node("exit")], 1200),
-        );
-        let attempt = replacement
-            .begin_attempt("exit", CircuitId([79; 16]), identity.clone(), 0, 70)
-            .unwrap();
-        let old_gate = replacement.active_send_context("exit", 70).unwrap().1;
-        let waiter = replacement.register_for_attempt(
-            &attempt,
-            verifying_key("exit-key"),
-            Vec::new(),
-            crate::link::LinkToken::default(),
-        );
-        assert!(replacement.resolve(
-            70,
-            CircuitId([79; 16]),
-            &verifying_key("exit-key"),
-            OpenResult::Acknowledged
-        ));
-        waiter.await.unwrap();
-        replacement
-            .commit_if_current(
-                &attempt,
-                chacha20poly1305::Key::from([79; 32]),
-                vec![node("source"), node("exit")],
-                1200,
-            )
-            .unwrap();
-        assert!(!old_gate.load(Ordering::Acquire));
-
-        let single = CircuitOpenManager::default();
-        single.activate(
-            "single".into(),
-            CircuitId([80; 16]),
-            chacha20poly1305::Key::from([80; 32]),
-            80,
-            (vec![node("source")], 1200),
-        );
-        assert_eq!(single.update_active_link_capacity(80, 1000, 1), 0);
-    }
-
-    #[tokio::test]
-    async fn only_one_open_worker_can_own_a_destination() {
-        let opens = CircuitOpenManager::default();
-        let claim = opens.claim_worker("exit").expect("first claim");
-        assert!(opens.claim_worker("exit").is_none());
-        drop(claim);
-        assert!(opens.claim_worker("exit").is_some());
-    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -4078,10 +1294,10 @@ mod path_mtu_tests {
     use super::FakeIpMode;
     use super::{
         CircuitDnsClient, DirectEgress, QueuedSecurePacket, RouteSnapshot, SecureRoute,
-        SendRejection, TunRouter, apply_topology, apply_topology_snapshot, encode_dns_response,
-        is_transient_datagram_backpressure, resolve_overlay_dns, run_secure_sender_worker,
-        secure_sender_rejection, send_circuit_broken_feedback, source_send_rejection,
-        user_packet_fits_current_budget,
+        SendRejection, SharedRoutes, TunRouter, apply_topology, apply_topology_snapshot,
+        encode_dns_response, is_transient_datagram_backpressure, resolve_overlay_dns,
+        run_secure_sender_worker, secure_sender_rejection, send_circuit_broken_feedback,
+        source_send_rejection, user_packet_fits_current_budget,
     };
     #[cfg(target_os = "linux")]
     use super::{EgressPolicy, SourceAddressPolicy, spawn_tun_link};
@@ -4201,14 +1417,18 @@ mod path_mtu_tests {
     ) -> QueuedSecurePacket {
         QueuedSecurePacket {
             packet: packet.to_vec(),
-            exit: exit.into(),
-            circuit_id,
-            data_key,
-            link,
-            healthy,
-            lease_epoch,
-            send_gate,
-            send_budget,
+            route: Arc::new(SecureRoute {
+                prefix: "0.0.0.0/0".parse().unwrap(),
+                exit: exit.into(),
+                priority: 0,
+                link,
+                circuit_id,
+                data_key,
+                healthy,
+                lease_epoch,
+                send_gate,
+                send_budget,
+            }),
         }
     }
 
@@ -4283,9 +1503,7 @@ mod path_mtu_tests {
         packet[16..20].copy_from_slice(&[198, 51, 100, 7]);
         packet[20..22].copy_from_slice(&40000_u16.to_be_bytes());
         packet[22..24].copy_from_slice(&443_u16.to_be_bytes());
-        let key = egress
-            .conntrack
-            .flow_key(&packet)
+        let key = crate::platform::ConntrackFlowKey::parse(&packet)
             .expect("valid packet has a conntrack tuple");
         assert!(egress.conntrack.delete_default(&packet).await.is_ok());
         assert!(egress.conntrack.delete_fallback(key).await.is_ok());
@@ -4341,8 +1559,6 @@ mod path_mtu_tests {
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
-            source.clone(),
-            crate::dataplane::SessionManager::default(),
             crate::dataplane::CircuitOpenManager::default(),
             cancellation.clone(),
             metrics.clone(),
@@ -4421,8 +1637,6 @@ mod path_mtu_tests {
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
-            Arc::new(identity::generate()),
-            crate::dataplane::SessionManager::default(),
             crate::dataplane::CircuitOpenManager::default(),
             cancellation,
             metrics.clone(),
@@ -4522,8 +1736,6 @@ mod path_mtu_tests {
         let source = Arc::new(identity::generate());
         let worker = tokio::spawn(run_secure_sender_worker(
             rx,
-            source.clone(),
-            crate::dataplane::SessionManager::default(),
             crate::dataplane::CircuitOpenManager::default(),
             cancellation.clone(),
             metrics.clone(),
@@ -4684,15 +1896,13 @@ mod path_mtu_tests {
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),
         };
-        let routes = Arc::new(tokio::sync::RwLock::new(Arc::new(
-            RouteSnapshot::new_with_domains(
-                Vec::new(),
-                Vec::new(),
-                vec![(set_id, binding.clone(), Arc::from([upstream]))],
-                Vec::new(),
-                Arc::new(loader.finish()),
-            ),
-        )));
+        let routes = Arc::new(RouteSnapshot::new_with_domains(
+            Vec::new(),
+            Vec::new(),
+            vec![(set_id, binding.clone(), Arc::from([upstream]))],
+            Vec::new(),
+            Arc::new(loader.finish()),
+        ));
         let make_request = || {
             let (response, receiver) = tokio::sync::oneshot::channel();
             let mut query = hickory_proto::op::Message::query();
@@ -4885,11 +2095,11 @@ mod path_mtu_tests {
             server_link.instance(),
             circuit_id,
             &verifying_key("peer"),
-            super::OpenResult::Acknowledged,
+            crate::circuit::lease::OpenResult::Acknowledged,
         ));
         assert!(matches!(
             authorization_waiter.await.unwrap(),
-            super::OpenResult::Acknowledged
+            crate::circuit::lease::OpenResult::Acknowledged
         ));
         let metrics = Arc::new(crate::observability::Observability::new(0));
         let context = super::SecureReceiveContext {
@@ -5021,7 +2231,7 @@ mod path_mtu_tests {
         // Exercise the DNS direction's malformed-wire and no-policy guards.
         let mut dns_sender = crypto::SenderSession::dns_from_key(circuit_id, circuit_key);
         server_link.publish_forward(dns_sender.encrypt(b"bad").unwrap().to_vec());
-        let query = super::encode_dns_query(
+        let query = super::dns::encode_dns_query(
             9,
             &crate::config::DnsServer::from_socket_addr("203.0.113.53:53".parse().unwrap()),
             b"bad",
@@ -5141,10 +2351,7 @@ mod path_mtu_tests {
         let (link, _peer, _client_endpoint, _server_endpoint) = connected_full_quic_link().await;
         let (receiver_tx, mut receiver_rx) = mpsc::unbounded_channel();
         let router = TunRouter {
-            routes: Arc::new(tokio::sync::RwLock::new(Arc::new(RouteSnapshot::new(
-                Vec::new(),
-                Vec::new(),
-            )))),
+            routes: SharedRoutes::new(RouteSnapshot::new(Vec::new(), Vec::new())),
             receiver_tx,
             cancellation: CancellationToken::new(),
             sessions: crate::dataplane::SessionManager::default(),
@@ -5162,9 +2369,7 @@ mod path_mtu_tests {
             send_gate: Arc::new(AtomicBool::new(true)),
             send_budget: Arc::new(AtomicUsize::new(1200)),
         };
-        router
-            .replace_routes(RouteSnapshot::new(vec![secure_route.clone()], Vec::new()))
-            .await;
+        router.replace_routes(RouteSnapshot::new(vec![secure_route.clone()], Vec::new()));
         // Route snapshots carry send capabilities only; inbound receive
         // workers are attached explicitly from concrete Links.
         router.attach_link(link.clone());
@@ -5326,278 +2531,6 @@ mod path_mtu_tests {
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[cfg(test)]
-mod dns_resolution_tests {
-    use super::*;
-    use crate::config::DnsServer;
-    use crate::fake_ip::{OverlayDnsRequest, RoutePreference};
-    use hickory_proto::{op::Query, rr::Name};
-
-    fn query_wire(id: u16) -> Vec<u8> {
-        let mut query = hickory_proto::op::Message::query();
-        query.metadata.id = id;
-        query.queries.push(Query::query(
-            Name::from_ascii("example.test.").unwrap(),
-            hickory_proto::rr::RecordType::A,
-        ));
-        query.to_vec().unwrap()
-    }
-
-    fn make_request(
-        upstreams: Vec<DnsServer>,
-    ) -> (
-        OverlayDnsRequest,
-        oneshot::Receiver<Result<crate::fake_ip::OverlayDnsResponse, String>>,
-    ) {
-        let (response, receiver) = oneshot::channel();
-        (
-            OverlayDnsRequest {
-                domain: "example.test".into(),
-                wire: query_wire(7),
-                upstreams,
-                response,
-            },
-            receiver,
-        )
-    }
-
-    #[test]
-    fn dns_response_success_accepts_noerror_and_nxdomain_only() {
-        for code in [
-            hickory_proto::op::ResponseCode::NoError,
-            hickory_proto::op::ResponseCode::NXDomain,
-        ] {
-            let message =
-                hickory_proto::op::Message::error_msg(1, hickory_proto::op::OpCode::Query, code);
-            assert!(dns_response_is_success(&message.to_vec().unwrap()));
-        }
-        let failure = hickory_proto::op::Message::error_msg(
-            1,
-            hickory_proto::op::OpCode::Query,
-            hickory_proto::op::ResponseCode::ServFail,
-        );
-        assert!(!dns_response_is_success(&failure.to_vec().unwrap()));
-        assert!(!dns_response_is_success(&[1, 2, 3]));
-    }
-
-    #[tokio::test]
-    async fn overlay_dns_uses_direct_fallback_and_reports_empty_candidates() {
-        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = upstream.local_addr().unwrap();
-        let upstream_task = tokio::spawn(async move {
-            let mut buffer = [0_u8; 512];
-            let (size, peer) = upstream.recv_from(&mut buffer).await.unwrap();
-            let query = hickory_proto::op::Message::from_vec(&buffer[..size]).unwrap();
-            let mut response =
-                hickory_proto::op::Message::response(query.metadata.id, query.metadata.op_code);
-            response.queries = query.queries;
-            upstream
-                .send_to(&response.to_vec().unwrap(), peer)
-                .await
-                .unwrap();
-        });
-        let routes = Arc::new(RwLock::new(Arc::new(RouteSnapshot::new(
-            Vec::new(),
-            Vec::new(),
-        ))));
-        let (request, response) = make_request(vec![DnsServer::from_socket_addr(address)]);
-        resolve_overlay_dns(
-            request,
-            routes.clone(),
-            CircuitDnsClient::default(),
-            CircuitOpenManager::default(),
-            true,
-        )
-        .await;
-        let response = response.await.unwrap().unwrap();
-        assert_eq!(response.preferred_route, RoutePreference::Direct);
-        upstream_task.await.unwrap();
-
-        let (request, response) = make_request(Vec::new());
-        resolve_overlay_dns(
-            request,
-            routes,
-            CircuitDnsClient::default(),
-            CircuitOpenManager::default(),
-            false,
-        )
-        .await;
-        let result = response.await.unwrap();
-        assert!(matches!(
-            result,
-            Err(reason) if reason == "no healthy domain route candidate"
-        ));
-    }
-
-    #[tokio::test]
-    async fn overlay_dns_reports_unsuccessful_direct_responses() {
-        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = upstream.local_addr().unwrap();
-        let upstream_task = tokio::spawn(async move {
-            let mut buffer = [0_u8; 512];
-            let (size, peer) = upstream.recv_from(&mut buffer).await.unwrap();
-            let query = hickory_proto::op::Message::from_vec(&buffer[..size]).unwrap();
-            let mut response =
-                hickory_proto::op::Message::response(query.metadata.id, query.metadata.op_code);
-            response.queries = query.queries;
-            response.metadata.response_code = hickory_proto::op::ResponseCode::ServFail;
-            upstream
-                .send_to(&response.to_vec().unwrap(), peer)
-                .await
-                .unwrap();
-        });
-        let mut loader = crate::route_sets::RouteSetLoader::new(".");
-        let set_id = loader.load_inline("example.test\n").unwrap();
-        let routes = Arc::new(RwLock::new(Arc::new(
-            RouteSnapshot::new_with_domains(
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Arc::new(loader.finish()),
-            )
-            .with_direct_routes(Vec::new(), vec![(set_id, 100)]),
-        )));
-        let (request, response) = make_request(vec![DnsServer::from_socket_addr(address)]);
-        resolve_overlay_dns(
-            request,
-            routes,
-            CircuitDnsClient::default(),
-            CircuitOpenManager::default(),
-            false,
-        )
-        .await;
-        let result = match response.await.unwrap() {
-            Ok(_) => panic!("SERVFAIL must fail the overlay DNS request"),
-            Err(reason) => reason,
-        };
-        assert!(result.contains("unsuccessful DNS response"));
-        upstream_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn overlay_dns_reports_direct_upstream_failures() {
-        let mut loader = crate::route_sets::RouteSetLoader::new(".");
-        let set_id = loader.load_inline("example.test\n").unwrap();
-        let routes = Arc::new(RwLock::new(Arc::new(
-            RouteSnapshot::new_with_domains(
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Arc::new(loader.finish()),
-            )
-            .with_direct_routes(Vec::new(), vec![(set_id, 100)]),
-        )));
-        // Nothing listens on this port: the connected UDP socket fails the
-        // exchange immediately (or, at worst, at the two-second upstream
-        // timeout), which must surface as a direct-upstream failure.
-        let (request, response) = make_request(vec![DnsServer::from_socket_addr(
-            "127.0.0.1:1".parse().unwrap(),
-        )]);
-        resolve_overlay_dns(
-            request,
-            routes,
-            CircuitDnsClient::default(),
-            CircuitOpenManager::default(),
-            false,
-        )
-        .await;
-        let result = match response.await.unwrap() {
-            Ok(_) => panic!("an unreachable direct upstream must fail the overlay DNS request"),
-            Err(reason) => reason,
-        };
-        assert!(result.contains("via local direct failed"));
-    }
-
-    #[tokio::test]
-    async fn overlay_dns_direct_candidate_succeeds_and_missing_candidates_request_ensure() {
-        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = upstream.local_addr().unwrap();
-        let upstream_task = tokio::spawn(async move {
-            let mut buffer = [0_u8; 512];
-            let (size, peer) = upstream.recv_from(&mut buffer).await.unwrap();
-            let query = hickory_proto::op::Message::from_vec(&buffer[..size]).unwrap();
-            let mut response =
-                hickory_proto::op::Message::response(query.metadata.id, query.metadata.op_code);
-            response.queries = query.queries;
-            upstream
-                .send_to(&response.to_vec().unwrap(), peer)
-                .await
-                .unwrap();
-        });
-        let mut loader = crate::route_sets::RouteSetLoader::new(".");
-        let set_id = loader.load_inline("example.test\n").unwrap();
-        // A direct route candidate is tried before falling back, and its
-        // success is reported with the Direct preference.
-        let routes = Arc::new(RwLock::new(Arc::new(
-            RouteSnapshot::new_with_domains(
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Arc::new(loader.finish()),
-            )
-            .with_direct_routes(Vec::new(), vec![(set_id, 100)]),
-        )));
-        let (request, response) = make_request(vec![DnsServer::from_socket_addr(address)]);
-        resolve_overlay_dns(
-            request,
-            routes,
-            CircuitDnsClient::default(),
-            CircuitOpenManager::default(),
-            false,
-        )
-        .await;
-        let response = response.await.unwrap().unwrap();
-        assert_eq!(response.preferred_route, RoutePreference::Direct);
-        upstream_task.await.unwrap();
-
-        // Domain imports without matching bindings leave no candidates, so
-        // the resolver requests circuit admission for every import node.
-        let mut loader = crate::route_sets::RouteSetLoader::new(".");
-        let set_id = loader.load_inline("example.test\n").unwrap();
-        let routes = Arc::new(RwLock::new(Arc::new(RouteSnapshot::new_with_domains(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![crate::config::DomainRouteImport {
-                set_id,
-                candidates: vec![crate::config::RouteCandidate {
-                    node: "exit".into(),
-                    priority: 100,
-                }],
-            }],
-            Arc::new(loader.finish()),
-        ))));
-        let opens = CircuitOpenManager::default();
-        let (request, response) = make_request(Vec::new());
-        resolve_overlay_dns(
-            request,
-            routes,
-            CircuitDnsClient::default(),
-            opens.clone(),
-            false,
-        )
-        .await;
-        assert_eq!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                opens.wait_for_ensure_requests()
-            )
-            .await
-            .unwrap(),
-            vec!["exit"]
-        );
-        let result = response.await.unwrap();
-        assert!(matches!(
-            result,
-            Err(reason) if reason == "no healthy domain route candidate"
-        ));
-    }
-}
-
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[cfg(test)]
 mod router_lifecycle_tests {
     use super::*;
 
@@ -5605,18 +2538,13 @@ mod router_lifecycle_tests {
     async fn empty_route_snapshots_can_be_replaced_and_shutdown_is_idempotent() {
         let (receiver_tx, mut receiver_rx) = mpsc::unbounded_channel();
         let router = TunRouter {
-            routes: Arc::new(RwLock::new(Arc::new(RouteSnapshot::new(
-                Vec::new(),
-                Vec::new(),
-            )))),
+            routes: SharedRoutes::new(RouteSnapshot::new(Vec::new(), Vec::new())),
             receiver_tx,
             cancellation: CancellationToken::new(),
             sessions: SessionManager::default(),
         };
 
-        router
-            .replace_routes(RouteSnapshot::new(Vec::new(), Vec::new()))
-            .await;
+        router.replace_routes(RouteSnapshot::new(Vec::new(), Vec::new()));
         assert!(receiver_rx.try_recv().is_err());
 
         router.shutdown();

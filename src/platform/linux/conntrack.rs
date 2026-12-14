@@ -339,7 +339,7 @@ fn push_attr(target: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 mod tests {
     use super::*;
     use crate::platform::{
-        DirectConntrack,
+        ConntrackFlowKey, DirectConntrack,
         conntrack::{IPPROTO_ICMP, IPPROTO_UDP, tests::ipv4_udp_packet},
     };
 
@@ -469,8 +469,8 @@ mod tests {
             })),
         };
         let packet = ipv4_udp_packet();
-        let key = conntrack.flow_key(&packet).expect("valid packet parses");
-        assert!(conntrack.flow_key(&[]).is_none());
+        let key = ConntrackFlowKey::parse(&packet).expect("valid packet parses");
+        assert!(ConntrackFlowKey::parse(&[]).is_none());
 
         let error = conntrack
             .delete_default(&[0xff, 0, 0, 0])
@@ -524,7 +524,7 @@ mod tests {
                 thread: Mutex::new(None),
             })),
         };
-        let key = conntrack.flow_key(&ipv4_udp_packet()).unwrap();
+        let key = ConntrackFlowKey::parse(&ipv4_udp_packet()).unwrap();
         let error = conntrack.delete_fallback(key).await.unwrap_err();
         assert!(error.to_string().contains("ctnetlink worker stopped"));
     }
@@ -542,7 +542,7 @@ mod tests {
         // A worker that accepts requests but never answers drops the oneshot
         // sender, which must surface as a stopped-worker error.
         let drainer = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
-        let key = conntrack.flow_key(&ipv4_udp_packet()).unwrap();
+        let key = ConntrackFlowKey::parse(&ipv4_udp_packet()).unwrap();
         let error = conntrack.delete_fallback(key).await.unwrap_err();
         assert!(error.to_string().contains("ctnetlink worker stopped"));
         drop(conntrack);
@@ -556,7 +556,7 @@ mod tests {
         };
         let conntrack = DirectConntrack::open(32124).unwrap();
         let key = conntrack.delete_default(&ipv4_udp_packet()).await.unwrap();
-        assert_eq!(key, conntrack.flow_key(&ipv4_udp_packet()).unwrap());
+        assert_eq!(key, ConntrackFlowKey::parse(&ipv4_udp_packet()).unwrap());
         conntrack.delete_fallback(key).await.unwrap();
     }
 }

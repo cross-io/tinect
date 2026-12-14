@@ -1,6 +1,8 @@
+use super::dns::{decode_dns_response, encode_dns_query};
 use super::*;
 use crate::carrier::{Link, LinkEndpoint};
 use crate::circuit::CircuitId;
+use crate::circuit::lease::OpenResult;
 use crate::config::{CarrierProtocol, TunConfig};
 use crate::identity;
 use crate::link::{LinkError, LinkHandle, LinkRef};
@@ -479,7 +481,6 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
         device.clone(),
         snapshot,
         vec![client_link.clone()],
-        identity.clone(),
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
@@ -506,7 +507,7 @@ async fn secure_router_reads_tun_and_encrypts_selected_route() {
     receiver.install(circuit_id, identity.verifying_key(), data_key);
     let inner = receiver.open_data(&frame).unwrap().3;
     assert_eq!(
-        inspect_ip_destination(&inner),
+        IpView::parse(&inner).map(|view| view.destination),
         Some("192.0.2.7".parse().unwrap())
     );
     assert!(metrics.snapshot().dataplane.tun_rx_packets >= 1);
@@ -585,14 +586,12 @@ struct SenderWorkerFixture {
     worker: tokio::task::JoinHandle<()>,
 }
 
-fn spawn_sender_worker(source: &Arc<SigningKey>, healthy: bool) -> SenderWorkerFixture {
+fn spawn_sender_worker(healthy: bool) -> SenderWorkerFixture {
     let (tx, rx) = mpsc::channel(64);
     let metrics = Arc::new(Observability::new(0));
     let supervisor = DaemonSupervisor::default();
     let worker = tokio::spawn(run_secure_sender_worker(
         rx,
-        source.clone(),
-        SessionManager::default(),
         CircuitOpenManager::default(),
         CancellationToken::new(),
         metrics.clone(),
@@ -609,6 +608,26 @@ fn spawn_sender_worker(source: &Arc<SigningKey>, healthy: bool) -> SenderWorkerF
     }
 }
 
+fn fixture_route(
+    circuit_id: CircuitId,
+    data_key: chacha20poly1305::Key,
+    link: LinkRef,
+    fixture: &SenderWorkerFixture,
+) -> Arc<SecureRoute> {
+    Arc::new(SecureRoute {
+        prefix: "0.0.0.0/0".parse().unwrap(),
+        exit: "exit".into(),
+        priority: 0,
+        link,
+        circuit_id,
+        data_key,
+        healthy: fixture.healthy.clone(),
+        lease_epoch: 1,
+        send_gate: fixture.send_gate.clone(),
+        send_budget: fixture.budget.clone(),
+    })
+}
+
 fn queued_secure(
     packet: &[u8],
     circuit_id: CircuitId,
@@ -618,14 +637,7 @@ fn queued_secure(
 ) -> QueuedSecurePacket {
     QueuedSecurePacket {
         packet: packet.to_vec(),
-        exit: "exit".into(),
-        circuit_id,
-        data_key,
-        link,
-        healthy: fixture.healthy.clone(),
-        lease_epoch: 1,
-        send_gate: fixture.send_gate.clone(),
-        send_budget: fixture.budget.clone(),
+        route: fixture_route(circuit_id, data_key, link, fixture),
     }
 }
 
@@ -682,7 +694,7 @@ async fn secure_sender_drops_frames_on_admission_rejection_without_failing_route
     let source = Arc::new(identity::generate());
     let circuit_id = CircuitId([231; 16]);
     let data_key = chacha20poly1305::Key::from([232; 32]);
-    let fixture = spawn_sender_worker(&source, false);
+    let fixture = spawn_sender_worker(false);
     let link = Arc::new(
         TestLink::new(
             "test-exit",
@@ -757,17 +769,14 @@ async fn secure_sender_rechecks_send_gate_before_every_carrier_attempt() {
     let source = Arc::new(identity::generate());
     let circuit_id = CircuitId([233; 16]);
     let data_key = chacha20poly1305::Key::from([234; 32]);
-    let fixture = spawn_sender_worker(&source, false);
+    let fixture = spawn_sender_worker(false);
     let (mut payloads, reader) =
         spawn_decrypted_payload_reader(server_link, circuit_id, &source, data_key);
 
     let feeder_stop = CancellationToken::new();
     let feeder = {
         let tx = fixture.tx.clone();
-        let link = client_link.clone();
-        let healthy = fixture.healthy.clone();
-        let send_gate = fixture.send_gate.clone();
-        let budget = fixture.budget.clone();
+        let route = fixture_route(circuit_id, data_key, client_link.clone(), &fixture);
         let stop = feeder_stop.clone();
         tokio::spawn(async move {
             let mut index = 0_u32;
@@ -782,14 +791,7 @@ async fn secure_sender_rechecks_send_gate_before_every_carrier_attempt() {
                 if tx
                     .send(QueuedSecurePacket {
                         packet,
-                        exit: "exit".into(),
-                        circuit_id,
-                        data_key,
-                        link: link.clone(),
-                        healthy: healthy.clone(),
-                        lease_epoch: 1,
-                        send_gate: send_gate.clone(),
-                        send_budget: budget.clone(),
+                        route: route.clone(),
                     })
                     .await
                     .is_err()
@@ -851,10 +853,9 @@ async fn secure_sender_rechecks_send_gate_before_every_carrier_attempt() {
 async fn secure_sender_health_reset_timer_does_not_revive_a_closed_link() {
     crate::circuit::backdate_monotonic_epoch();
     let (client_link, _server_link, client_endpoint, server_endpoint) = connected_links().await;
-    let source = Arc::new(identity::generate());
     let circuit_id = CircuitId([235; 16]);
     let data_key = chacha20poly1305::Key::from([236; 32]);
-    let fixture = spawn_sender_worker(&source, true);
+    let fixture = spawn_sender_worker(true);
 
     client_link.close("health reset timer test");
     tokio::time::timeout(Duration::from_secs(2), client_link.wait_closed())
@@ -1661,7 +1662,6 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
         device.clone(),
         snapshot,
         vec![client_link.clone()],
-        identity.clone(),
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
@@ -1728,19 +1728,17 @@ async fn secure_router_fallback_gates_and_return_flow_edges() {
         .send_to(b"fallback-first", "203.0.113.8:443")
         .unwrap();
     wait_for_tun_tx(&metrics, 2).await;
-    router
-        .replace_routes(RouteSnapshot::new(
-            vec![
-                route("192.0.2.0/24", 241, 242),
-                route("203.0.113.8/32", 245, 246),
-            ],
-            vec![
-                import("192.0.2.0/24"),
-                import("203.0.113.0/24"),
-                import("203.0.113.8/32"),
-            ],
-        ))
-        .await;
+    router.replace_routes(RouteSnapshot::new(
+        vec![
+            route("192.0.2.0/24", 241, 242),
+            route("203.0.113.8/32", 245, 246),
+        ],
+        vec![
+            import("192.0.2.0/24"),
+            import("203.0.113.0/24"),
+            import("203.0.113.8/32"),
+        ],
+    ));
     recovery_socket
         .send_to(b"secure-now", "203.0.113.8:443")
         .unwrap();
@@ -2051,7 +2049,6 @@ async fn fake_ip_direct_fallback_round_trip_restores_client_flow() {
         // The snapshot carries no bindings, so the old initial-link set was
         // empty as well.
         Vec::new(),
-        identity.clone(),
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics.clone()),
             source_policy: SourceAddressPolicy::default(),
@@ -2343,7 +2340,6 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
         device_a.clone(),
         snapshot,
         vec![client_link.clone()],
-        identity_a,
         RouterEgress {
             remote: EgressPolicy::allow_all_for_test(metrics_a.clone()),
             source_policy: SourceAddressPolicy::default(),
@@ -2412,15 +2408,13 @@ async fn fake_ip_overlay_dns_over_circuit_and_routes_fake_traffic() {
     );
 
     // Withdrawing the routes leaves the fake hint without any candidate.
-    router_a
-        .replace_routes(RouteSnapshot::new_with_domains(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            registry,
-        ))
-        .await;
+    router_a.replace_routes(RouteSnapshot::new_with_domains(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        registry,
+    ));
     client
         .send_to(b"orphaned", std::net::SocketAddr::new(fake_address, 8080))
         .await

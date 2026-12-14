@@ -55,7 +55,7 @@ impl SourceAddressPolicy {
     /// Authorizes an already authenticated source identity against the inner
     /// IP source. Matching bindings are unioned across overlapping CIDRs.
     pub fn authorize(&self, source: &VerifyingKey, packet: &[u8]) -> bool {
-        let Some(address) = inspect_ip_source(packet) else {
+        let Some(address) = IpView::parse(packet).map(|view| view.source) else {
             self.metrics
                 .reject("source_binding:unsupported_or_malformed");
             return false;

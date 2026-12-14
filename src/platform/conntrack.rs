@@ -8,7 +8,8 @@
 //! Packet parsing is shared; the backend owns the conntrack worker.
 
 use super::{PlatformError, imp};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use crate::packet::{IpView, Transport};
+use std::net::IpAddr;
 
 pub(super) const IPPROTO_TCP: u8 = 6;
 pub(super) const IPPROTO_UDP: u8 = 17;
@@ -19,6 +20,12 @@ pub(super) const IPPROTO_ICMPV6: u8 = 58;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConntrackFlowKey(ConntrackTuple);
+
+impl ConntrackFlowKey {
+    pub fn parse(packet: &[u8]) -> Option<Self> {
+        ConntrackTuple::parse(packet).map(Self)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct ConntrackTuple {
@@ -37,90 +44,23 @@ pub(super) enum TransportTuple {
 
 impl ConntrackTuple {
     pub(super) fn parse(packet: &[u8]) -> Option<Self> {
-        match packet.first().map(|byte| byte >> 4) {
-            Some(4) => Self::parse_ipv4(packet),
-            Some(6) => Self::parse_ipv6(packet),
-            _ => None,
-        }
-    }
-
-    fn parse_ipv4(packet: &[u8]) -> Option<Self> {
-        if packet.len() < 20 {
-            return None;
-        }
-        let header_len = usize::from(packet[0] & 0x0f) * 4;
-        if header_len < 20 || packet.len() < header_len {
-            return None;
-        }
+        let view = IpView::parse(packet)?;
         // Conntrack defragmentation normally makes the TUN packet whole.  Do
         // not guess a tuple if a platform configuration exposes fragments.
-        if u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
-            return None;
-        }
-        let protocol = packet[9];
-        let source = IpAddr::V4(Ipv4Addr::new(
-            packet[12], packet[13], packet[14], packet[15],
-        ));
-        let destination = IpAddr::V4(Ipv4Addr::new(
-            packet[16], packet[17], packet[18], packet[19],
-        ));
+        // An IPv6 AH is walked like any other extension header.
+        let transport = view.unfragmented()?;
         Some(Self {
-            source,
-            destination,
-            protocol,
-            transport: parse_transport(packet, header_len, protocol, false)?,
-        })
-    }
-
-    fn parse_ipv6(packet: &[u8]) -> Option<Self> {
-        if packet.len() < 40 {
-            return None;
-        }
-        let source = IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?));
-        let destination = IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?));
-        let mut protocol = packet[6];
-        let mut offset = 40_usize;
-        for _ in 0..8 {
-            match protocol {
-                // Hop-by-Hop, Routing, and Destination Options.
-                0 | 43 | 60 => {
-                    let header = packet.get(offset..offset + 2)?;
-                    protocol = header[0];
-                    offset = offset.checked_add((usize::from(header[1]) + 1) * 8)?;
-                    if offset > packet.len() {
-                        return None;
-                    }
-                }
-                // Fragment Header.  See the IPv4 comment above.
-                44 => return None,
-                // Authentication Header length is in 32-bit words minus two.
-                51 => {
-                    let header = packet.get(offset..offset + 2)?;
-                    protocol = header[0];
-                    offset = offset.checked_add((usize::from(header[1]) + 2) * 4)?;
-                    if offset > packet.len() {
-                        return None;
-                    }
-                }
-                _ => break,
-            }
-        }
-        Some(Self {
-            source,
-            destination,
-            protocol,
-            transport: parse_transport(packet, offset, protocol, true)?,
+            source: view.source,
+            destination: view.destination,
+            protocol: transport.protocol,
+            transport: parse_transport(packet, transport)?,
         })
     }
 }
 
-fn parse_transport(
-    packet: &[u8],
-    offset: usize,
-    protocol: u8,
-    ipv6: bool,
-) -> Option<TransportTuple> {
-    match protocol {
+fn parse_transport(packet: &[u8], transport: Transport) -> Option<TransportTuple> {
+    let offset = transport.offset;
+    match transport.protocol {
         IPPROTO_TCP | IPPROTO_UDP | IPPROTO_DCCP | IPPROTO_SCTP => {
             let header = packet.get(offset..offset + 4)?;
             Some(TransportTuple::Ports {
@@ -128,7 +68,10 @@ fn parse_transport(
                 destination: u16::from_be_bytes([header[2], header[3]]),
             })
         }
-        protocol if (protocol == IPPROTO_ICMP && !ipv6) || (protocol == IPPROTO_ICMPV6 && ipv6) => {
+        protocol
+            if (protocol == IPPROTO_ICMP && transport.ipv4)
+                || (protocol == IPPROTO_ICMPV6 && !transport.ipv4) =>
+        {
             let header = packet.get(offset..offset + 8)?;
             Some(TransportTuple::Icmp {
                 id: u16::from_be_bytes([header[4], header[5]]),
@@ -160,12 +103,8 @@ impl DirectConntrack {
         })
     }
 
-    pub fn flow_key(&self, packet: &[u8]) -> Option<ConntrackFlowKey> {
-        ConntrackTuple::parse(packet).map(ConntrackFlowKey)
-    }
-
     pub async fn delete_default(&self, packet: &[u8]) -> Result<ConntrackFlowKey, PlatformError> {
-        let key = self.flow_key(packet).ok_or_else(|| {
+        let key = ConntrackFlowKey::parse(packet).ok_or_else(|| {
             PlatformError::Command("packet has no deletable conntrack tuple".into())
         })?;
         self.delete(key.clone(), 0).await?;
@@ -185,6 +124,7 @@ impl DirectConntrack {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     pub(in crate::platform) fn ipv4_udp_packet() -> Vec<u8> {
         let mut packet = vec![0_u8; 28];

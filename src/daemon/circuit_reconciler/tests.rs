@@ -477,15 +477,8 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     let source_key = identity::generate();
     let destination_key = identity::generate();
     let destination_public = destination_key.verifying_key();
-    let (server_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let server_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::QuicFull);
     let server_address = server_endpoint.local_addr().unwrap();
     let client_public = source_key.verifying_key();
     let accept_peers = std::collections::BTreeMap::from([(
@@ -497,39 +490,24 @@ async fn renewal_round_trip_accepts_the_matching_signed_acknowledgement() {
     )]);
     let accept_key = destination_key.clone();
     let server_task = tokio::spawn(async move {
-        crate::carrier::accept_with_bare(
-            &server_endpoint,
-            None,
-            crate::config::CarrierProtocol::QuicFull,
-            &accept_peers,
-            false,
-            &accept_key,
-        )
-        .await
-        .unwrap()
+        server_endpoint
+            .accept(&accept_peers, false, &accept_key, 0)
+            .await
+            .unwrap()
     });
-    let (client_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let client_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::QuicFull);
     let source_link = Arc::new(
-        crate::carrier::connect_with_link_health_and_bare(
-            &client_endpoint,
-            None,
-            server_address,
-            crate::config::CarrierProtocol::QuicFull,
-            "destination",
-            &destination_public,
-            &source_key,
-            &crate::config::LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap(),
+        client_endpoint
+            .connect(
+                server_address,
+                "destination",
+                &destination_public,
+                &source_key,
+                0,
+            )
+            .await
+            .unwrap(),
     );
     let destination_link = Arc::new(server_task.await.unwrap());
     source_link.mark_topology_snapshot_received();
@@ -635,15 +613,8 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     let source_key = identity::generate();
     let destination_key = identity::generate();
     let destination_public = destination_key.verifying_key();
-    let (server_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let server_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::QuicFull);
     let server_address = server_endpoint.local_addr().unwrap();
     let accept_peers = std::collections::BTreeMap::from([(
         "source".to_owned(),
@@ -654,39 +625,24 @@ async fn configured_circuit_commits_a_signed_open_and_installs_fake_ip_return_st
     )]);
     let accept_key = destination_key.clone();
     let server_task = tokio::spawn(async move {
-        crate::carrier::accept_with_bare(
-            &server_endpoint,
-            None,
-            crate::config::CarrierProtocol::QuicFull,
-            &accept_peers,
-            false,
-            &accept_key,
-        )
-        .await
-        .unwrap()
+        server_endpoint
+            .accept(&accept_peers, false, &accept_key, 0)
+            .await
+            .unwrap()
     });
-    let (client_endpoint, _) = crate::carrier::endpoint_with_options_and_bare(
-        crate::config::CarrierProtocol::QuicFull,
-        "127.0.0.1:0".parse().unwrap(),
-        &crate::config::LinkHealthConfig::default(),
-        None,
-        None,
-        Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-    )
-    .unwrap();
+    let client_endpoint =
+        crate::test_support::loopback_endpoint(crate::config::CarrierProtocol::QuicFull);
     let source_link = Arc::new(
-        crate::carrier::connect_with_link_health_and_bare(
-            &client_endpoint,
-            None,
-            server_address,
-            crate::config::CarrierProtocol::QuicFull,
-            "destination",
-            &destination_public,
-            &source_key,
-            &crate::config::LinkHealthConfig::default(),
-        )
-        .await
-        .unwrap(),
+        client_endpoint
+            .connect(
+                server_address,
+                "destination",
+                &destination_public,
+                &source_key,
+                0,
+            )
+            .await
+            .unwrap(),
     );
     let destination_link = Arc::new(server_task.await.unwrap());
     source_link.mark_topology_snapshot_received();

@@ -4103,8 +4103,12 @@ mod path_mtu_tests {
 
     /// A full-QUIC link pair whose forward path has already delivered one
     /// frame, so tests start from an established physical channel.
-    async fn connected_full_quic_link() -> (Arc<Link>, Arc<Link>, quinn::Endpoint, quinn::Endpoint)
-    {
+    async fn connected_full_quic_link() -> (
+        Arc<Link>,
+        Arc<Link>,
+        crate::carrier::LinkEndpoint,
+        crate::carrier::LinkEndpoint,
+    ) {
         let pair = crate::test_support::LinkPairSpec {
             protocol: config::CarrierProtocol::QuicFull,
             ..Default::default()

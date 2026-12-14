@@ -16,6 +16,25 @@ pub enum PriorityClass {
     D2,
 }
 
+/// The stream class of a control message. Both topology classes are S1;
+/// recovery is kept apart so acknowledgements and snapshot requests never
+/// queue behind bulk synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamClass {
+    Control,
+    Topology,
+    TopologyRecovery,
+}
+
+impl StreamClass {
+    pub fn priority(self) -> PriorityClass {
+        match self {
+            Self::Control => PriorityClass::S0,
+            Self::Topology | Self::TopologyRecovery => PriorityClass::S1,
+        }
+    }
+}
+
 const MAX_CONSECUTIVE_S0: u8 = 8;
 const MAX_CONSECUTIVE_STREAM: u8 = 8;
 

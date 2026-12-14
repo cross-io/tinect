@@ -155,7 +155,15 @@ fn sequence_distance(base: u32, value: u32) -> u32 {
     value.wrapping_sub(base)
 }
 
-#[derive(Debug, Clone)]
+/// A source symbol numbered by [`WindowEncoder::prepare`] but not yet in
+/// the window.
+#[derive(Debug)]
+pub struct PreparedSource {
+    esi: u32,
+    vector: Vec<u8>,
+}
+
+#[derive(Debug)]
 pub struct WindowEncoder {
     window: VecDeque<(u32, Vec<u8>)>,
     next_esi: u32,
@@ -266,16 +274,35 @@ impl WindowEncoder {
             .min(MAX_REPAIR_CREDIT_MILLI);
     }
 
-    pub fn push(&mut self, frame: &[u8]) -> Result<(SourceSymbol, Vec<RepairSymbol>), FecError> {
+    /// Number the next source symbol for `frame` without changing the
+    /// encoder. Once the symbol has been sent, [`Self::commit`] adds it to
+    /// the window and returns the repairs now due; dropping the prepared
+    /// source instead leaves the encoder as if `frame` was never offered.
+    pub fn prepare(&self, frame: &[u8]) -> Result<(SourceSymbol, PreparedSource), FecError> {
         let vector = symbol(frame)?;
         if vector.len() > MAX_SYMBOL_BYTES {
             return Err(FecError::SymbolTooLarge);
         }
-        let esi = self.next_esi;
+        let source = SourceSymbol {
+            transmission_sequence: self.next_transmission_sequence,
+            esi: self.next_esi,
+            frame: frame.to_vec(),
+        };
+        Ok((
+            source,
+            PreparedSource {
+                esi: self.next_esi,
+                vector,
+            },
+        ))
+    }
+
+    /// Add a sent source symbol to the window and return the repairs due.
+    pub fn commit(&mut self, prepared: PreparedSource) -> Vec<RepairSymbol> {
+        debug_assert_eq!(prepared.esi, self.next_esi, "sources commit in order");
         self.next_esi = self.next_esi.wrapping_add(1);
-        let transmission_sequence = self.next_transmission_sequence;
         self.next_transmission_sequence = self.next_transmission_sequence.wrapping_add(1);
-        self.window.push_back((esi, vector));
+        self.window.push_back((prepared.esi, prepared.vector));
         while self.window.len() > WINDOW_CAPACITY {
             self.window.pop_front();
         }
@@ -289,19 +316,19 @@ impl WindowEncoder {
         }
         self.tail_pending = true;
 
-        let source = SourceSymbol {
-            transmission_sequence,
-            esi,
-            frame: frame.to_vec(),
-        };
-
         self.add_credit(u64::from(self.rate_milli));
         let mut repairs = Vec::new();
         while self.credit_milli >= 1_000 {
             self.credit_milli -= 1_000;
             repairs.push(self.make_repair(self.window.len()));
         }
-        Ok((source, repairs))
+        repairs
+    }
+
+    #[cfg(test)]
+    pub fn push(&mut self, frame: &[u8]) -> Result<(SourceSymbol, Vec<RepairSymbol>), FecError> {
+        let (source, prepared) = self.prepare(frame)?;
+        Ok((source, self.commit(prepared)))
     }
 
     fn make_repair(&mut self, source_count: usize) -> RepairSymbol {

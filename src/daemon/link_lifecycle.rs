@@ -31,17 +31,14 @@ pub(crate) async fn start_links(
     let dns = runtime.dns.clone();
     let key = key.clone();
     let (carrier_protocol, listen_addr) = c.listen_endpoint()?;
-    let (endpoint, bare_socket) = carrier::endpoint_with_options_and_bare(
-        carrier_protocol,
-        listen_addr,
-        &c.link_health,
-        c.fwmark,
-        c.carrier_interface.as_deref(),
-        c.fake_tcp_reset_key.as_bytes(),
-    )?;
-    let listen_addr = endpoint.local_addr()?;
-    let accept_endpoint = endpoint.clone();
-    let accept_bare_socket = bare_socket.clone();
+    let underlay = carrier::UnderlayOptions {
+        fwmark: c.fwmark,
+        interface: c.carrier_interface.clone(),
+        fake_tcp_reset_key: c.fake_tcp_reset_key.as_bytes().map(<[u8]>::to_vec),
+    };
+    let accept_endpoint =
+        carrier::LinkEndpoint::bind(carrier_protocol, listen_addr, &c.link_health, &underlay)?;
+    let listen_addr = accept_endpoint.local_addr()?;
     let peers = c.peers.clone();
     let accept_connections = c.accept_connections;
     let accept_repair_rate = crate::config::repair_rate_milli(c.repair_rate);
@@ -80,10 +77,7 @@ pub(crate) async fn start_links(
         loop {
             let accepted = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                carrier::accept_with_bare_and_fec(
-                    &accept_endpoint,
-                    accept_bare_socket.as_ref(),
-                    carrier_protocol,
+                accept_endpoint.accept(
                     &peers,
                     accept_connections,
                     accept_key.as_ref(),
@@ -155,9 +149,7 @@ pub(crate) async fn start_links(
         let outbound_runtime = runtime.clone();
         let outbound_control_plane = control_plane.clone();
         let link_health = c.link_health.clone();
-        let outbound_fwmark = c.fwmark;
-        let outbound_interface = c.carrier_interface.clone();
-        let fake_tcp_reset_key = c.fake_tcp_reset_key.clone();
+        let underlay = underlay.clone();
         let dns = dns.clone();
         let outbound_supervisor = supervisor.clone();
         supervisor.spawn(async move {
@@ -213,30 +205,22 @@ pub(crate) async fn start_links(
                         let mut errors = Vec::new();
                         for addr in addresses {
                             // Every active dial gets a fresh client endpoint and an
-                            // ephemeral local port. Keep the endpoint and its bare
-                            // socket together so QUIC streams and bare Physical
-                            // traffic continue to share one underlay socket.
-                            let (dial_endpoint, dial_bare_socket) =
-                                carrier::endpoint_with_options_and_bare(
-                                    outbound_protocol,
-                                    outbound_bind_address(listen_addr, addr),
-                                    &link_health,
-                                    outbound_fwmark,
-                                    outbound_interface.as_deref(),
-                                    fake_tcp_reset_key.as_bytes(),
-                                )?;
-                            match carrier::connect_with_link_health_and_bare_and_fec(
-                                &dial_endpoint,
-                                dial_bare_socket.as_ref(),
-                                addr,
+                            // ephemeral local port.
+                            let dial_endpoint = carrier::LinkEndpoint::bind(
                                 outbound_protocol,
-                                &peer_name,
-                                &public_key,
-                                outbound_key.as_ref(),
+                                outbound_bind_address(listen_addr, addr),
                                 &link_health,
-                                active_repair_rate,
-                            )
-                            .await
+                                &underlay,
+                            )?;
+                            match dial_endpoint
+                                .connect(
+                                    addr,
+                                    &peer_name,
+                                    &public_key,
+                                    outbound_key.as_ref(),
+                                    active_repair_rate,
+                                )
+                                .await
                             {
                                 Ok(link) => return Ok((link, dial_endpoint)),
                                 Err(error) => errors.push(format!("{addr}: {error}")),
@@ -343,13 +327,13 @@ pub(crate) async fn start_links(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CarrierProtocol, LinkHealthConfig};
+    use crate::config::CarrierProtocol;
     use crate::daemon::{
         physical_dispatch::spawn_physical_dispatcher, route_snapshot::build_route_snapshot,
     };
     use crate::identity;
     use crate::physical::PhysicalPayload;
-    use crate::test_support::{LinkPair, LinkPairSpec, wait_until};
+    use crate::test_support::{LinkPair, LinkPairSpec, loopback_endpoint, wait_until};
     use ed25519_dalek::SigningKey;
     use std::time::Duration;
 
@@ -411,31 +395,13 @@ mod tests {
         server_key: &SigningKey,
         dial_key: &SigningKey,
     ) -> (
-        quinn::Endpoint,
+        carrier::LinkEndpoint,
         std::result::Result<carrier::Link, carrier::CarrierError>,
     ) {
-        let health = crate::config::LinkHealthConfig::default();
-        let (endpoint, bare) = carrier::endpoint_with_options_and_bare(
-            CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &health,
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let result = carrier::connect_with_link_health_and_bare_and_fec(
-            &endpoint,
-            bare.as_ref(),
-            addr,
-            CarrierProtocol::Quic,
-            "b",
-            &server_key.verifying_key(),
-            dial_key,
-            &health,
-            0,
-        )
-        .await;
+        let endpoint = loopback_endpoint(CarrierProtocol::Quic);
+        let result = endpoint
+            .connect(addr, "b", &server_key.verifying_key(), dial_key, 0)
+            .await;
         (endpoint, result)
     }
 
@@ -938,28 +904,17 @@ mod tests {
         .await
         .unwrap();
 
-        let (client_endpoint, client_bare) = carrier::endpoint_with_options_and_bare(
-            crate::config::CarrierProtocol::Quic,
-            "127.0.0.1:0".parse().unwrap(),
-            &LinkHealthConfig::default(),
-            None,
-            None,
-            Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-        )
-        .unwrap();
-        let client_link = carrier::connect_with_link_health_and_bare_and_fec(
-            &client_endpoint,
-            client_bare.as_ref(),
-            listen_addr,
-            crate::config::CarrierProtocol::Quic,
-            "server",
-            &server_key.verifying_key(),
-            &client_key,
-            &LinkHealthConfig::default(),
-            0,
-        )
-        .await
-        .unwrap();
+        let client_endpoint = loopback_endpoint(crate::config::CarrierProtocol::Quic);
+        let client_link = client_endpoint
+            .connect(
+                listen_addr,
+                "server",
+                &server_key.verifying_key(),
+                &client_key,
+                0,
+            )
+            .await
+            .unwrap();
 
         let accepted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {

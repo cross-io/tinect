@@ -58,19 +58,7 @@ pub(crate) fn spawn_capacity_event_listener(
 /// authentication; Forward ownership is then transferred through the Link's
 /// bounded single-consumer queue.
 pub(crate) fn spawn_physical_dispatcher(link: Arc<carrier::Link>, supervisor: DaemonSupervisor) {
-    if let Some(worker) = link.take_capacity_monitor() {
-        supervisor.spawn_background(worker);
-    }
-    if let Some(worker) = link.take_bare_pmtu_worker() {
-        supervisor.spawn_background(worker);
-    }
-    if let Some(worker) = link.take_fec_feedback_worker() {
-        supervisor.spawn_background(worker);
-    }
-    if let Some(worker) = link.take_fec_recovery_worker() {
-        supervisor.spawn_background(worker);
-    }
-    if let Some(worker) = link.take_fec_tail_worker() {
+    for worker in link.take_workers() {
         supervisor.spawn_background(worker);
     }
     supervisor.spawn_background(async move {

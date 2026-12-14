@@ -4,7 +4,7 @@
 mod netns;
 
 use crate::{
-    carrier::{self, BareEndpoint, Link},
+    carrier::{Link, LinkEndpoint, UnderlayOptions},
     config::{CarrierProtocol, Config, LinkHealthConfig, Peer, TunConfig},
     control::ControlMessage,
     identity::{self, NodeDirectory, NodeId},
@@ -267,29 +267,15 @@ pub(crate) struct LinkPair {
     pub(crate) server_link: Arc<Link>,
     pub(crate) client_key: SigningKey,
     pub(crate) server_key: SigningKey,
-    pub(crate) client_endpoint: quinn::Endpoint,
-    pub(crate) server_endpoint: quinn::Endpoint,
-    /// The client's shared bare socket; `None` for full-QUIC pairs.
-    pub(crate) client_bare: Option<Arc<BareEndpoint>>,
+    pub(crate) client_endpoint: LinkEndpoint,
+    pub(crate) server_endpoint: LinkEndpoint,
 }
 
 impl LinkPairSpec {
     pub(crate) async fn connect(self) -> LinkPair {
         crate::circuit::backdate_monotonic_epoch();
-        let health = LinkHealthConfig::default();
-        let endpoint = || {
-            carrier::endpoint_with_options_and_bare(
-                self.protocol,
-                "127.0.0.1:0".parse().unwrap(),
-                &health,
-                None,
-                None,
-                Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.as_bytes()),
-            )
-            .unwrap()
-        };
-        let (server_endpoint, server_bare) = endpoint();
-        let (client_endpoint, client_bare) = endpoint();
+        let server_endpoint = loopback_endpoint(self.protocol);
+        let client_endpoint = loopback_endpoint(self.protocol);
         let server_address = server_endpoint.local_addr().unwrap();
         let server_public = self.server_key.verifying_key();
         let client = Peer {
@@ -297,24 +283,12 @@ impl LinkPairSpec {
             ..peer(identity::encode_public(&self.client_key.verifying_key()))
         };
         let peers = BTreeMap::from([(self.client_name.to_owned(), client)]);
-        let accept = carrier::accept_with_bare_and_fec(
-            &server_endpoint,
-            server_bare.as_ref(),
-            self.protocol,
-            &peers,
-            false,
-            &self.server_key,
-            self.repair_rate,
-        );
-        let connect = carrier::connect_with_link_health_and_bare_and_fec(
-            &client_endpoint,
-            client_bare.as_ref(),
+        let accept = server_endpoint.accept(&peers, false, &self.server_key, self.repair_rate);
+        let connect = client_endpoint.connect(
             server_address,
-            self.protocol,
             self.server_name,
             &server_public,
             &self.client_key,
-            &health,
             self.repair_rate,
         );
         let (server_link, client_link) = tokio::join!(accept, connect);
@@ -325,9 +299,23 @@ impl LinkPairSpec {
             server_key: self.server_key,
             client_endpoint,
             server_endpoint,
-            client_bare,
         }
     }
+}
+
+/// A carrier endpoint on an ephemeral loopback port with default link health.
+pub(crate) fn loopback_endpoint(protocol: CarrierProtocol) -> LinkEndpoint {
+    let underlay = UnderlayOptions {
+        fake_tcp_reset_key: Some(crate::config::DEFAULT_FAKE_TCP_RESET_KEY.into()),
+        ..Default::default()
+    };
+    LinkEndpoint::bind(
+        protocol,
+        "127.0.0.1:0".parse().unwrap(),
+        &LinkHealthConfig::default(),
+        &underlay,
+    )
+    .unwrap()
 }
 
 /// A default [`LinkPairSpec`] pair.

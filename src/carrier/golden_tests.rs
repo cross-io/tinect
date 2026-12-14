@@ -5,9 +5,9 @@
 //! is verified against an explicitly pinned transcript: HelloAck is bound to
 //! the Hello nonce even though the nonce is not on its wire.
 
-use super::*;
+use super::handshake::*;
 use crate::test_support::unhex;
-use ed25519_dalek::Verifier;
+use ed25519_dalek::{Signature, SigningKey, Verifier};
 
 const NODE_ID: &str = "c5b940ed3f65c391965de8295fc5d25f";
 const PUBLIC_KEY: &str = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c";
